@@ -165,14 +165,25 @@ pub(crate) async fn open(
     Ok(db)
 }
 
-/// Shipping's next start moves notes from a folder older versions kept them in into the channel's
-/// data folder, under the launch lock this app now holds. This app moves no files, so until
-/// shipping has, it refuses instead of opening half of the library.
-pub(crate) fn unfinished_move(
-    startup: &Startup,
-) -> Option<anlg_desktop_identity::vault::UnfinishedMove> {
-    startup.channel.as_ref()?;
-    anlg_desktop_identity::vault::unfinished_move(startup.vault.as_deref()?)
+pub(crate) fn media_vault(profile: &Profile, startup: &Startup) -> Result<PathBuf> {
+    if let Some(base) = &startup.vault {
+        if startup.channel.is_some()
+            && let Some(configured) = anlg_desktop_identity::vault::configured_media_vault(base)
+        {
+            if !configured.is_absolute() || !configured.is_dir() {
+                return Err(failure(format!(
+                    "The configured media vault is unavailable: {}",
+                    configured.display()
+                )));
+            }
+            return Ok(configured);
+        }
+        return Ok(base.clone());
+    }
+    let parent = profile.database.parent().unwrap_or(&profile.database);
+    Ok(std::fs::canonicalize(parent)
+        .unwrap_or_else(|_| parent.to_path_buf())
+        .join("vault"))
 }
 
 /// A missing marker is retried at the next launch, so failing to write it doesn't stop this one.

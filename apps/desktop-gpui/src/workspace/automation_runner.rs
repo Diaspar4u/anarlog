@@ -609,9 +609,9 @@ pub fn run_starters(
 ) -> Result<Reply<Vec<String>>> {
     // Like `run`, destination requests stay off the database queue.
     runtime.service(move |database| async move {
-        let rows = database
+        let (rows, custom_export) = database
             .submit(|services| async move {
-                services
+                let rows = services
                     .executor
                     .execute(
                         "SELECT id, value_json FROM app_settings WHERE id LIKE 'automation\\_%' ESCAPE '\\'"
@@ -619,7 +619,9 @@ pub fn run_starters(
                         vec![],
                     )
                     .await
-                    .map_err(failure)
+                    .map_err(failure)?;
+                let directory = services.external_vault.then(|| services.vault.join("sessions"));
+                Ok((rows, directory))
             })?
             .receive()
             .await?;
@@ -639,14 +641,21 @@ pub fn run_starters(
             if database.shutdown_requested.is_cancelled() {
                 break;
             }
-            if when != trigger || setting(enabled) != true {
+            let enabled = setting(enabled);
+            let use_custom_export = kind == "markdown_export" && custom_export.is_some();
+            if when != trigger
+                || !(enabled == true || use_custom_export && enabled.is_null())
+            {
                 continue;
             }
             let step = match (kind, setting(target)) {
                 ("markdown_export", Value::String(directory)) if !directory.trim().is_empty() => {
                     json!({"type": kind, "directory": directory.trim()})
                 }
-                ("markdown_export", _) => continue,
+                ("markdown_export", _) => {
+                    let Some(directory) = &custom_export else { continue };
+                    json!({"type": kind, "directory": directory})
+                }
                 _ => match nested(setting(target)) {
                     target if target["id"].is_string() && target["name"].is_string() => {
                         json!({"type": kind, "target": target})

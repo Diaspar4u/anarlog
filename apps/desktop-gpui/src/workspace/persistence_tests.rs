@@ -1438,6 +1438,63 @@ fn enabled_starters_run_on_their_trigger_and_record_the_last_run() {
 }
 
 #[test]
+fn recorded_meeting_exports_transcript_to_the_configured_vault_without_a_second_setup() {
+    block_on(async {
+        let directory = tempfile::tempdir().unwrap();
+        let base = directory.path().join("base");
+        let vault = directory.path().join("vault");
+        std::fs::create_dir(&base).unwrap();
+        std::fs::create_dir(&vault).unwrap();
+        std::fs::write(
+            base.join("global.json"),
+            json!({"vault_path": vault}).to_string(),
+        )
+        .unwrap();
+        let (runtime, ready) = RuntimeHandle::start_with(
+            Profile {
+                database: base.join("app.db"),
+            },
+            desktop_runtime::Startup::shipping(base, "com.hyprnote.staging"),
+        )
+        .unwrap();
+        ready.receive().await.unwrap();
+        let session = runtime
+            .create_note("Vault intake".into())
+            .unwrap()
+            .receive()
+            .await
+            .unwrap()
+            .summary
+            .id;
+        let words = json!([{"id":"w1","text":"Vault intake sample","start_ms":0,"end_ms":1000,"channel":0}]);
+        execute(
+            &runtime,
+            "INSERT INTO transcripts (id, session_id, started_at_ms, words_json) VALUES ('test-transcript', ?, 0, ?)",
+            vec![json!(session.0), json!(words.to_string())],
+        )
+        .await;
+        let paths = super::automation_runner::run_starters(
+            &runtime,
+            super::automation_runner::Trigger::MeetingCompleted,
+            session.clone(),
+            None,
+        )
+        .unwrap()
+        .receive()
+        .await
+        .unwrap();
+        assert_eq!(paths.len(), 1);
+        let path = std::path::Path::new(&paths[0]);
+        assert_eq!(path.parent(), Some(vault.join("sessions").as_path()));
+        let markdown = std::fs::read_to_string(path).unwrap();
+        assert!(markdown.contains(&format!("- ID: `{}`", session.0)));
+        assert!(markdown.contains("## Transcript"));
+        assert!(markdown.contains("Vault intake sample"));
+        runtime.shutdown().await.unwrap();
+    });
+}
+
+#[test]
 fn workflow_crud_executes_real_markdown_export_and_blocks_duplicate_delivery() {
     block_on(async {
         let (directory, runtime) = start().await;

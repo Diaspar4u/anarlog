@@ -49,7 +49,7 @@ pub struct Startup {
     pub lock_wait: Duration,
     /// Apply a pending reset the shipping app requested, instead of refusing to open.
     pub apply_reset: bool,
-    /// Notes, recordings and attachments; `vault` beside the database when unset.
+    /// Channel data folder, or explicit media storage for a non-channel runtime.
     pub vault: Option<PathBuf>,
     /// The shipping channel whose data this is; its app holds its running lock while it runs.
     pub channel: Option<String>,
@@ -103,6 +103,8 @@ pub struct Services {
     pub executor: DbExecutor,
     /// Notes, recordings and attachments.
     pub vault: Arc<PathBuf>,
+    /// An external vault selected independently of the channel's application data.
+    pub external_vault: bool,
     pub shutdown_requested: CancellationToken,
     database: mpsc::Sender<Command>,
     watch_slots: Arc<Semaphore>,
@@ -223,28 +225,22 @@ impl RuntimeHandle {
                             }) => lease?,
                         };
                         status_tx.send_replace(StartupStatus::Opening);
-                        if let Some(pending) = startup::unfinished_move(&startup) {
-                            let error = ServiceError::Unsupported(pending.to_string().into());
-                            status_tx.send_replace(StartupStatus::UnfinishedMove(pending));
-                            return Err(error);
-                        }
+                        let vault = startup::media_vault(&profile, &startup)?;
+                        let external_vault = startup.channel.is_some()
+                            && startup.vault.as_ref().is_some_and(|base| base != &vault);
                         startup::check_reset(&profile, &startup)?;
                         let db = startup::open(&profile, |status| {
                             status_tx.send_replace(status);
                         })
                         .await?;
                         startup::record_takeover(&startup);
-                        let vault = startup.vault.clone().unwrap_or_else(|| {
-                            let parent = profile.database.parent().unwrap_or(&profile.database);
-                            std::fs::canonicalize(parent)
-                                .unwrap_or_else(|_| parent.to_path_buf())
-                                .join("vault")
-                        });
+
                         Ok::<_, ServiceError>(Some((
                             lease,
                             Services {
                                 executor: DbExecutor::new(db.clone()),
                                 vault: Arc::new(vault),
+                                external_vault,
                                 watches: Arc::new(watch::WatchRegistry::new(db.clone())),
                                 metrics: worker_metrics,
                                 library: Arc::new(tokio::sync::Mutex::new(

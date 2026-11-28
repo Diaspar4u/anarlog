@@ -2,7 +2,7 @@
   "plugins": {
     "updater": {
       "endpoints": [
-        "https://desktop.anarlog.so/update/{{target}}-{{arch}}/{{current_version}}?channel=stable"
+        "https://raw.githubusercontent.com/Diaspar4u/anarlog/andrey/anarlog-v1.4.8/latest.json"
       ]
     }
   }

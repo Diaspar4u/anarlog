@@ -77,7 +77,7 @@ serde_qs = "1"
 sha2 = "0.11"
 specta = "2.0.0-rc.22"
 sqlx = { version = "=0.9.0-alpha.1", default-features = false }
-swift-rs = { git = "https://github.com/Brendonovich/swift-rs", rev = "41a1605" }
+swift-rs = { git = "https://github.com/Brendonovich/swift-rs", rev = "207e4bfe5d36fdd0cc08f28d1849ff94ac7e24b8" }
 sys-locale = "0.3.2"
 sysinfo = "0.38"
 tempfile = "3"

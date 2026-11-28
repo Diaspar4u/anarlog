@@ -13,6 +13,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// The explicitly selected media vault. Its configuration remains in the channel data folder.
+pub fn configured_media_vault(base: &Path) -> Option<PathBuf> {
+    anlg_storage::vault::recorded_vault_path(base, base)
+}
+
 /// Notes and recordings that shipping's next start would move from a legacy custom folder into
 /// the base. Until it has, the library is split between the two folders.
 #[derive(Clone, Debug, PartialEq, Eq)]

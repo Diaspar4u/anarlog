@@ -346,7 +346,6 @@ impl ApplicationView {
             }
         })
         .detach();
-        let vault = editor_vault.clone();
         let startup = cx.background_executor().spawn(async move {
             let mut state = startup_runtime.state();
             loop {
@@ -359,6 +358,10 @@ impl ApplicationView {
                 }
                 state.changed().await.map_err(|_| ServiceError::Closed)?;
             }
+            let vault = startup_runtime
+                .service(|services| async move { Ok(services.vault.as_ref().clone()) })?
+                .receive()
+                .await?;
             if let Some(store) = shipping_store {
                 let imported =
                     crate::product::onboarding::import_shipping(&startup_runtime, store).await;
@@ -450,6 +453,7 @@ impl ApplicationView {
                         cx.set_global(voice);
                     }
                     let vault = services.vault.clone();
+                    this.editor_vault = vault.clone();
                     this.start_retention(vault.clone(), services.capture.activities.clone(), cx);
                     this.services = Some(services);
                     let calendar = crate::workspace::calendar_accounts::HostCalendarAccounts::new(
