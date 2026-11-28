@@ -1,11 +1,11 @@
 {
-  "version": "1.4.34-ads.1",
-  "notes": "Maintained Anarlog 1.4.34-ads.1",
-  "pub_date": "2026-10-31T12:26:41Z",
+  "version": "2.0.3-ads.1",
+  "notes": "Native Anarlog 2 with custom vault recording and automatic full Markdown transcript export.",
+  "pub_date": "2026-11-28T17:15:26Z",
   "platforms": {
     "darwin-aarch64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTRHdPV0NlSnkrekJROUNQOXk1VzhKM09VeTNRVWNRelJWa05HRS9zMFBydEU5c1VXYlQ2b1Y1SER5QlJKQjJUYUpvQnVTTlpPWFNMWHNsRXBBL3JBZ3RzS2hYNzBYNWc0PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzkzNDQ5MDU0CWZpbGU6QW5hcmxvZy5hcHAudGFyLmd6Cnl4NHZLWGJEbll4OVFZcGhjcUF6UWp4VVN4MzVEM1JMZlJ0aVY1NzVPTHFETTdJeDJ0U2IyTlRZRHBVZkhPcFBjNDdwOWlBZllnbncrWldWdlRxbUFnPT0K",
-      "url": "https://github.com/Diaspar4u/anarlog/releases/download/anarlog-v1.4.34-ads.1/Anarlog-1.4.34-ads.1-macos-aarch64.app.tar.gz"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTRHdPV0NlSnkrekN1RVpXa1RJSE9hMnJSRzd1WnBocTVyeU9BQlE0eGljRVduOXA2S2F6RVM5LzZVSUxDRkhsb3dJQ1Y5SXBBM0dhY09HSDhiSi9wYjQvUFpRUzQ5dFEwPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk1ODgyNTQ0CWZpbGU6QW5hcmxvZy5hcHAudGFyLmd6CkpVaDZ3cDFBeU12TjdPU1FFYVBFcGN0SkhIU3VndkVaNTc3Wmc3aXFaU1oyNnpjK2ZmazZsNGtDWTgzdFRnRlFOYnJuaU9ZbXhzYWxFeEVmWW13ZkN3PT0K",
+      "url": "https://github.com/Diaspar4u/anarlog/releases/download/anarlog-v2.0.3-ads.1/Anarlog-2.0.3-ads.1-macos-aarch64.app.tar.gz"
     }
   }
 }
