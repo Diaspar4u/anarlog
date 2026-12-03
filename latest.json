@@ -1,11 +1,11 @@
 {
-  "version": "2.0.3-ads.1",
-  "notes": "Native Anarlog 2 with custom vault recording and automatic full Markdown transcript export.",
-  "pub_date": "2026-11-28T17:15:26Z",
+  "version": "2.0.7-ads.1",
+  "notes": "- Keep calendar discovery working when a surviving calendar has older deleted inventory copies, without deleting history or changing existing note links.\n- Refresh the same Markdown file when a meeting summary arrives, including after a title change. Preserve transcript content and saved export-off choices.\n- Keep recordings and attachments in the configured custom vault, with automatic Markdown export to its sessions folder and application state stored separately.\n- Add AssemblyAI STT 3.7 choices and dynamic OpenAI model discovery, plus improved overlapping transcript grouping and stereo bleed suppression.\n- Add recurring-series summary templates, microphone speaker naming, and Enter-to-split transcript speakers.\n- Include safer recording recovery and audio retries, smoother note editing, draggable meeting bars, and configurable recording shortcuts.\n- Preserve the maintained signed updater and disabled telemetry.",
+  "pub_date": "2026-12-03T23:49:58Z",
   "platforms": {
     "darwin-aarch64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTRHdPV0NlSnkrekN1RVpXa1RJSE9hMnJSRzd1WnBocTVyeU9BQlE0eGljRVduOXA2S2F6RVM5LzZVSUxDRkhsb3dJQ1Y5SXBBM0dhY09HSDhiSi9wYjQvUFpRUzQ5dFEwPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk1ODgyNTQ0CWZpbGU6QW5hcmxvZy5hcHAudGFyLmd6CkpVaDZ3cDFBeU12TjdPU1FFYVBFcGN0SkhIU3VndkVaNTc3Wmc3aXFaU1oyNnpjK2ZmazZsNGtDWTgzdFRnRlFOYnJuaU9ZbXhzYWxFeEVmWW13ZkN3PT0K",
-      "url": "https://github.com/Diaspar4u/anarlog/releases/download/anarlog-v2.0.3-ads.1/Anarlog-2.0.3-ads.1-macos-aarch64.app.tar.gz"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHJzaWduIHNlY3JldCBrZXkKUlVTRHdPV0NlSnkrekkxcE8rUGROQlRURUxCMmw3a2t6bzRWeWFLWW9TdDJqcVVUc1dKN2R1cFM0dHRnWGU2RU5nTkNXUEFUY0g3Z3hsa2ptL21LYWd1YXI1RERFS2VCNlFzPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MzQxNTczCWZpbGU6QW5hcmxvZy5hcHAudGFyLmd6CkV6bGF5eFlyWFpnQlJpcUNHY1piMnNsclRKK1grblh1b1lGVkFjbk5WcDBxaWZORHliUjFPK1BISDU1QVdWYkZNemc2bElTSVFibWdhMDdTV2F2QUFnPT0K",
+      "url": "https://github.com/Diaspar4u/anarlog/releases/download/anarlog-v2.0.7-ads.1/Anarlog-2.0.7-ads.1-macos-aarch64.app.tar.gz"
     }
   }
 }
