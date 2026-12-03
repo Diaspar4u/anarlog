@@ -10,6 +10,7 @@ use gpui::{
 use super::{
     CloudServices, ConflictDecision, ConflictReview, ManagementCommand, SecureAuthProvider,
 };
+use crate::i18n;
 use crate::ui::a11y::Accessible;
 use crate::{
     contracts::ProductEvent,
@@ -18,7 +19,7 @@ use crate::{
     },
     ui::{
         input::{InputEvent, TextInput},
-        theme::theme,
+        theme::{radius, theme},
     },
 };
 
@@ -322,6 +323,14 @@ impl Render for CloudView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = theme(window);
         let busy = self.gate.busy();
+        let refresh = i18n::t_resolved(
+            if self.loading {
+                "Refreshing…"
+            } else {
+                "Refresh"
+            },
+            cx,
+        );
         let mut body = div()
             .id("cloud-settings")
             .w_full()
@@ -333,18 +342,11 @@ impl Render for CloudView {
                 div().flex().items_center().justify_end().child(
                     div()
                         .id("refresh-cloud")
-                        .a11y_button(if self.loading {
-                            "Refreshing…"
-                        } else {
-                            "Refresh"
-                        })
+                        .a11y_button(refresh.text)
+                        .a11y_language(refresh.locale)
                         .cursor_pointer()
                         .text_xs()
-                        .child(if self.loading {
-                            "Refreshing…"
-                        } else {
-                            "Refresh"
-                        })
+                        .child(refresh.text)
                         .when(!busy, |view| {
                             view.on_click(cx.listener(|this, _, _, cx| this.reload(cx)))
                         }),
@@ -398,6 +400,7 @@ impl Render for CloudView {
                             let operation = operation.clone();
                             div()
                                 .id(SharedString::from(operation.id.clone()))
+                                .rounded(radius::FULL)
                                 .border_1()
                                 .border_color(colors.border)
                                 .px_3()
@@ -492,6 +495,7 @@ impl Render for CloudView {
                     .map(|(kind, label, action)| {
                         div()
                             .id(kind)
+                            .rounded(radius::FULL)
                             .border_1()
                             .border_color(colors.border)
                             .px_3()
@@ -522,16 +526,17 @@ impl Render for CloudView {
                 .child(snapshot("remote-snapshot", format!("Published: {}", review.remote_title), review.remote_preview)))
                 .child(div().text_xs().child("Both original documents remain intact. Publishing local changes replaces the reviewed web revision; newer edits produce another conflict."))
                 .child(div().flex().gap_3()
-                    .child(div().id("keep-remote").px_3().py_2().border_1().border_color(colors.border).child("Keep web copy; retain local draft")
+                    .child(div().id("keep-remote").px_3().py_2().rounded(radius::FULL).border_1().border_color(colors.border).child("Keep web copy; retain local draft")
                     .a11y_button("Keep web copy; retain local draft")
                         .when(!busy, |view| view.cursor_pointer().on_click(cx.listener(|this, _, _, cx| this.resolve(ConflictDecision::KeepRemote, cx)))))
-                    .child(div().id("publish-local").px_3().py_2().bg(colors.accent).child("Replace reviewed web copy with local draft")
+                    .child(div().id("publish-local").px_3().py_2().rounded(radius::FULL).bg(colors.accent).child("Replace reviewed web copy with local draft")
                     .a11y_button("Replace reviewed web copy with local draft")
                         .when(!busy, |view| view.cursor_pointer().on_click(cx.listener(|this, _, _, cx| this.resolve(ConflictDecision::PublishLocal, cx))))));
         }
         if let Some(operation) = &self.dialog {
             let mut dialog = div()
                 .p_4()
+                .rounded(radius::LG)
                 .border_1()
                 .border_color(colors.border)
                 .flex()
@@ -563,6 +568,7 @@ impl Render for CloudView {
                                         .id(SharedString::from(format!("{}-{choice}", field.id)))
                                         .px_3()
                                         .py_1()
+                                        .rounded(radius::FULL)
                                         .border_1()
                                         .border_color(colors.border)
                                         .when(input.read(cx).buffer.text == choice, |view| {
@@ -590,6 +596,8 @@ impl Render for CloudView {
                     }
                 }
             }
+            let cancel = i18n::t_resolved("Cancel", cx);
+            let confirm = i18n::t_resolved(if busy { "Working…" } else { "Confirm" }, cx);
             body = body.child(
                 dialog.child(
                     div()
@@ -599,10 +607,12 @@ impl Render for CloudView {
                         .child(
                             div()
                                 .id("cancel-cloud-dialog")
-                                .a11y_button("Cancel")
+                                .a11y_button(cancel.text)
+                                .a11y_language(cancel.locale)
                                 .px_3()
                                 .py_2()
-                                .child("Cancel")
+                                .rounded(radius::FULL)
+                                .child(cancel.text)
                                 .when(!busy, |view| {
                                     view.cursor_pointer()
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -615,11 +625,13 @@ impl Render for CloudView {
                         .child(
                             div()
                                 .id("submit-cloud-dialog")
-                                .a11y_button(if busy { "Working…" } else { "Confirm" })
+                                .a11y_button(confirm.text)
+                                .a11y_language(confirm.locale)
                                 .px_3()
                                 .py_2()
+                                .rounded(radius::FULL)
                                 .bg(colors.accent)
-                                .child(if busy { "Working…" } else { "Confirm" })
+                                .child(confirm.text)
                                 .when(!busy, |view| {
                                     view.cursor_pointer()
                                         .on_click(cx.listener(|this, _, _, cx| this.submit(cx)))

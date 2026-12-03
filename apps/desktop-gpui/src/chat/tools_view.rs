@@ -18,7 +18,7 @@ use super::{
 use crate::ui::a11y::Accessible;
 use crate::{
     meeting::ai_view::AiViewServices,
-    ui::theme::{MEDIUM, Theme},
+    ui::theme::{MEDIUM, Theme, radius},
     workspace::{edit_review, navigation::Route},
 };
 
@@ -90,7 +90,7 @@ fn search_input(input: &Value) -> (String, Vec<String>) {
 }
 
 /// `parseMeetingSearchResults`.
-fn search_results(output: &Value) -> Vec<(String, String, String, Value)> {
+fn search_results(output: &Value, untitled: &str) -> Vec<(String, String, String, Value)> {
     output["results"]
         .as_array()
         .or_else(|| output["meetings"].as_array())
@@ -104,12 +104,21 @@ fn search_results(output: &Value) -> Vec<(String, String, String, Value)> {
                 .map(|at| Value::String(at.into()));
             Some((
                 id,
-                result["title"].as_str().unwrap_or("Untitled").to_owned(),
+                result["title"].as_str().unwrap_or(untitled).to_owned(),
                 result["excerpt"].as_str().unwrap_or_default().to_owned(),
                 started.unwrap_or_else(|| result["created_at"].clone()),
             ))
         })
         .collect()
+}
+
+fn unknown_error_text(cx: &gpui::App) -> String {
+    let resolved = crate::i18n::t_resolved("unknown error", cx);
+    if resolved.locale == crate::i18n::SOURCE_LOCALE {
+        "Unknown error".to_owned()
+    } else {
+        resolved.text.to_owned()
+    }
 }
 
 fn search_tool(name: &str) -> bool {
@@ -161,17 +170,20 @@ impl ChatView {
                 .any(|part| matches!(part, Display::Tool(tool) if tool.running()));
         let toggle = id.to_owned();
         let muted = colors.muted_foreground;
+        let activity_label = crate::i18n::t_resolved("Activity", cx);
         Some(
             div()
                 .my_2()
                 .px_2()
                 .py_1()
+                .rounded(radius::LG)
                 .border_1()
                 .border_color(colors.border)
                 .child(
                     div()
                         .id(SharedString::from(format!("chat-activity-{id}")))
-                        .a11y_button("Activity")
+                        .a11y_button(activity_label.text)
+                        .a11y_language(activity_label.locale)
                         .aria_expanded(open)
                         .flex()
                         .items_center()
@@ -193,7 +205,7 @@ impl ChatView {
                                 .flex_1()
                                 .truncate()
                                 .when(open, |view| view.font_weight(MEDIUM))
-                                .child("Activity"),
+                                .child(activity_label.text),
                         )
                         .child(
                             icon("chat/ArrowRight01Icon.svg", 12., muted).when(open, |icon| {
@@ -238,7 +250,7 @@ impl ChatView {
                                     Display::Tool(tool) if search_tool(&tool.name) => {
                                         self.search_row(tool, colors, window, cx)
                                     }
-                                    Display::Tool(tool) => self.generic_row(tool, colors),
+                                    Display::Tool(tool) => self.generic_row(tool, colors, cx),
                                     Display::Text(_) => div(),
                                 };
                                 // Shipping's `my-1.5` rows collapse into a 6px gap.
@@ -281,7 +293,7 @@ impl ChatView {
     }
 
     /// Shipping's `ToolGeneric` inside the activity list.
-    fn generic_row(&self, tool: &ToolPart, colors: &Theme) -> Div {
+    fn generic_row(&self, tool: &ToolPart, colors: &Theme, cx: &gpui::App) -> Div {
         let name = tool_title(&tool.name);
         if tool.running() {
             return div().child(self.flat_title(
@@ -337,7 +349,7 @@ impl ChatView {
                     .when(tool.failed(), |view| {
                         view.child(
                             div().text_color(rgb(0xef4444)).child(
-                                tool.error.clone().unwrap_or_else(|| "Unknown error".into()),
+                                tool.error.clone().unwrap_or_else(|| unknown_error_text(cx)),
                             ),
                         )
                     })
@@ -360,7 +372,7 @@ impl ChatView {
             "output-available" => format!("Searched for: {query}"),
             "output-error" if !tool.input.is_null() => format!("Search failed: {query}"),
             "output-error" => "Search failed".to_owned(),
-            _ => "Search".to_owned(),
+            _ => crate::i18n::t("Search", cx).to_owned(),
         };
         let muted = colors.muted_foreground;
         let detail_lines = (!details.is_empty()).then(|| {
@@ -375,7 +387,7 @@ impl ChatView {
         });
         let body = match tool.state.as_str() {
             "output-available" => {
-                let results = search_results(&tool.output);
+                let results = search_results(&tool.output, crate::i18n::t("Untitled", cx));
                 let content = div().flex().flex_col().gap_2().children(detail_lines);
                 Some(if results.is_empty() {
                     content.child(
@@ -455,6 +467,7 @@ impl ChatView {
                 .child(
                     div()
                         .size_6()
+                        .rounded(radius::FULL)
                         .flex()
                         .items_center()
                         .justify_center()
@@ -498,6 +511,7 @@ impl ChatView {
                                             })
                                             .aria_description(excerpt.to_string())
                                             .h_full()
+                                            .rounded(radius::LG)
                                             .border_1()
                                             .border_color(colors.border)
                                             .bg(colors.muted)
@@ -535,7 +549,8 @@ impl ChatView {
                                                     .child(
                                                         div().truncate().font_weight(MEDIUM).child(
                                                             if title.is_empty() {
-                                                                "Untitled".to_owned()
+                                                                crate::i18n::t("Untitled", cx)
+                                                                    .to_owned()
                                                             } else {
                                                                 title
                                                             },
@@ -630,8 +645,8 @@ impl ChatView {
         let error = (status == Some("error")).then(|| {
             tool.output["message"]
                 .as_str()
-                .unwrap_or("Unknown error")
-                .to_owned()
+                .map(str::to_owned)
+                .unwrap_or_else(|| unknown_error_text(cx))
         });
         let candidates = tool.output["candidates"]
             .as_array()
@@ -648,6 +663,7 @@ impl ChatView {
         div()
             .my(px(10.))
             .overflow_hidden()
+            .rounded(radius::LG)
             .border_1()
             .border_color(if failed {
                 rgb(0xfecaca).into()
@@ -698,6 +714,8 @@ impl ChatView {
                         .py(px(10.))
                         .child(
                             div()
+                                .overflow_hidden()
+                                .rounded(radius::MD)
                                 .border_1()
                                 .border_color(colors.border.opacity(0.8))
                                 .bg(colors.card)
@@ -723,7 +741,7 @@ impl ChatView {
             })
             .when(failed, |card| {
                 card.child(footer_error(
-                    tool.error.clone().unwrap_or_else(|| "Unknown error".into()),
+                    tool.error.clone().unwrap_or_else(|| unknown_error_text(cx)),
                 ))
             })
             .when_some(error, |card, error| {
@@ -735,6 +753,7 @@ impl ChatView {
                                     .flex()
                                     .flex_col()
                                     .gap_1()
+                                    .rounded(radius::MD)
                                     .border_1()
                                     .border_color(colors.border)
                                     .bg(colors.muted)
@@ -769,7 +788,7 @@ impl ChatView {
                         .child(
                             edit_review::button(
                                 format!("chat-edit-decline-{id}"),
-                                "Decline",
+                                crate::i18n::t("Decline", cx),
                                 false,
                                 true,
                                 colors,
@@ -782,9 +801,9 @@ impl ChatView {
                             edit_review::button(
                                 format!("chat-edit-apply-{id}"),
                                 if memo {
-                                    "Apply to memo"
+                                    crate::i18n::t("Apply to memo", cx)
                                 } else {
-                                    "Apply to summary"
+                                    crate::i18n::t("Apply to summary", cx)
                                 },
                                 true,
                                 true,

@@ -19,7 +19,7 @@ use crate::{
     product::{account, cloud::host::Handoff},
     ui::{
         input::{InputEvent, TextInput},
-        theme::{MEDIUM, Theme, monospace_font, system_font, theme},
+        theme::{MEDIUM, Theme, monospace_font, radius, system_font, theme},
     },
 };
 
@@ -287,10 +287,14 @@ impl Instruction {
 
     fn back_button(&self, colors: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let hover = colors.muted.opacity(0.7);
+        let back = crate::i18n::t_resolved("Back", cx);
         div()
             .id("instruction-back")
+            .a11y_button(back.text)
+            .a11y_language(back.locale)
             .h(px(36.))
             .px_3()
+            .rounded(radius::FULL)
             .flex()
             .items_center()
             .gap(px(6.))
@@ -310,19 +314,22 @@ impl Instruction {
                     .text_xs()
                     .line_height(px(16.))
                     .font_weight(MEDIUM)
-                    .child("Back"),
+                    .child(back.text),
             )
     }
 
     /// `Button variant="outline"` with `bg-card text-muted-foreground h-10 w-full`.
-    fn reopen(&self, label: &'static str, url: &Url, colors: &Theme) -> AnyElement {
+    fn reopen(&self, label: crate::i18n::LocalizedText, url: &Url, colors: &Theme) -> AnyElement {
         let url = url.to_string();
         let hover = colors.background;
         div()
             .id("instruction-reopen")
+            .a11y_button(label.text)
+            .a11y_language(label.locale)
             .w_full()
             .h(px(40.))
             .px_4()
+            .rounded(radius::FULL)
             .flex()
             .items_center()
             .justify_center()
@@ -338,7 +345,7 @@ impl Instruction {
             .hover(move |style| style.bg(hover))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(move |_, _, cx| cx.open_url(&url))
-            .child(label)
+            .child(label.text)
             .child(
                 svg()
                     .path("product/ExternalLinkIcon.svg")
@@ -351,8 +358,14 @@ impl Instruction {
     fn paste(&self, window: &Window, colors: &Theme, cx: &mut Context<Self>) -> AnyElement {
         if !self.pasting {
             let hover = colors.muted_foreground;
+            let prompt = crate::i18n::t_resolved(
+                "Browser handoff not working? Paste the callback link instead",
+                cx,
+            );
             return div()
                 .id("instruction-paste")
+                .a11y_button(prompt.text)
+                .a11y_language(prompt.locale)
                 .text_xs()
                 .line_height(px(16.))
                 .font_weight(MEDIUM)
@@ -366,16 +379,9 @@ impl Instruction {
                 }))
                 .child(
                     div().flex().flex_col().items_center().children(
-                        lines(
-                            "Browser handoff not working? Paste the callback link instead",
-                            px(12.),
-                            MEDIUM,
-                            Wrap::Greedy,
-                            window,
-                            cx,
-                        )
-                        .into_iter()
-                        .map(|line| div().underline().child(line)),
+                        lines(prompt.text, px(12.), MEDIUM, Wrap::Greedy, window, cx)
+                            .into_iter()
+                            .map(|line| div().underline().child(line)),
                     ),
                 )
                 .into_any_element();
@@ -383,6 +389,11 @@ impl Instruction {
         let focused = self.callback.focus_handle(cx).is_focused(window);
         let enabled = !self.callback.read(cx).buffer.text.is_empty();
         let hover = colors.primary.opacity(0.9);
+        let submit = crate::i18n::t_resolved("Submit callback URL", cx);
+        let helper = crate::i18n::t_resolved(
+            "Paste the browser URL here if the browser button did not reopen Anarlog.",
+            cx,
+        );
         div()
             .w_full()
             .flex()
@@ -399,7 +410,8 @@ impl Instruction {
                     .child(
                         div()
                             .h(px(40.))
-                            .px_3()
+                            .px_4()
+                            .rounded(radius::FULL)
                             .flex()
                             .items_center()
                             .border_1()
@@ -415,9 +427,11 @@ impl Instruction {
                     .child(
                         div()
                             .id("instruction-submit")
-                            .a11y_button("Submit callback URL")
+                            .a11y_button(submit.text)
+                            .a11y_disabled_language(!enabled, submit.locale)
                             .h(px(40.))
                             .px_4()
+                            .rounded(radius::FULL)
                             .flex()
                             .items_center()
                             .justify_center()
@@ -433,13 +447,13 @@ impl Instruction {
                                     .hover(move |style| style.bg(hover))
                                     .on_click(cx.listener(|this, _, _, cx| this.submit(cx)))
                             })
-                            .child("Submit callback URL"),
+                            .child(submit.text),
                     ),
             )
             .child(
                 text_block(
                     lines(
-                        "Paste the browser URL here if the browser button did not reopen Anarlog.",
+                        helper.text,
                         px(12.),
                         FontWeight::NORMAL,
                         Wrap::Pretty,
@@ -448,6 +462,9 @@ impl Instruction {
                     ),
                     20.,
                 )
+                .id("instruction-paste-helper")
+                .a11y_text(helper.text)
+                .a11y_language(helper.locale)
                 .text_xs()
                 .text_color(colors.muted_foreground),
             )
@@ -457,9 +474,13 @@ impl Instruction {
 
 impl super::ApplicationView {
     /// Call whenever the main window hides (tray Hide, close-to-hide), so it re-shows at its
-    /// saved frame instead of as the hand-off card.
+    /// saved frame instead of as the hand-off card and never leaves global shortcuts paused in a
+    /// hidden shortcut recorder.
     pub fn main_window_hidden(&mut self, cx: &mut Context<Self>) {
         self.instruction.update(cx, |card, cx| card.dismiss(cx));
+        if let Some(product) = &self.product {
+            product.update(cx, |product, cx| product.cancel_shortcut_capture(cx));
+        }
     }
 
     /// The window while the card shows; quitting still works from the keyboard.
@@ -468,7 +489,10 @@ impl super::ApplicationView {
             .size_full()
             .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
                 let modifiers = event.keystroke.modifiers;
-                if event.keystroke.key == "q" && (modifiers.platform || modifiers.control) {
+                if !event.is_held
+                    && event.keystroke.key == "q"
+                    && (modifiers.platform || modifiers.control)
+                {
                     this.request_quit(cx);
                     cx.stop_propagation();
                 }
@@ -541,38 +565,62 @@ impl Render for Instruction {
         let Some((handoff, url)) = self.card.clone() else {
             return div().id("instruction");
         };
-        let (title, description, icon, action, extra): (
-            SharedString,
-            &str,
-            Option<AnyElement>,
-            Option<AnyElement>,
-            Option<AnyElement>,
-        ) = match &handoff {
-            Handoff::SignIn => (
-                "Sign in to your account".into(),
-                "Complete sign-in in your browser, then return to Anarlog.",
-                None,
-                None,
-                Some(self.paste(window, &colors, cx)),
-            ),
-            Handoff::Billing => (
-                "Upgrade to Pro".into(),
-                "Finish checkout in your browser to unlock more, then return to Anarlog.",
-                None,
-                Some(self.reopen("Reopen checkout page", &url, &colors)),
-                None,
-            ),
+        let ((title, title_locale), description, icon, action, extra) = match &handoff {
+            Handoff::SignIn => {
+                let heading = crate::i18n::t_resolved("Sign in to your account", cx);
+                (
+                    (SharedString::from(heading.text), heading.locale),
+                    crate::i18n::t_resolved(
+                        "Complete sign-in in your browser, then return to Anarlog.",
+                        cx,
+                    ),
+                    None,
+                    None,
+                    Some(self.paste(window, &colors, cx)),
+                )
+            }
+            Handoff::Billing => {
+                let heading = crate::i18n::t_resolved("Upgrade to Pro", cx);
+                (
+                    (SharedString::from(heading.text), heading.locale),
+                    crate::i18n::t_resolved(
+                        "Finish checkout in your browser to unlock more, then return to Anarlog.",
+                        cx,
+                    ),
+                    None,
+                    Some(self.reopen(
+                        crate::i18n::t_resolved("Reopen checkout page", cx),
+                        &url,
+                        &colors,
+                    )),
+                    None,
+                )
+            }
             Handoff::Integration(id) => {
                 let known = integration(id, &colors);
+                let title = match known.as_ref() {
+                    Some((name, _)) => {
+                        let (text, locale) =
+                            crate::i18n::tf_resolved("Connect {0}", &[("0", *name)], cx);
+                        (SharedString::from(text), locale)
+                    }
+                    None => {
+                        let heading = crate::i18n::t_resolved("Connect your integration", cx);
+                        (SharedString::from(heading.text), heading.locale)
+                    }
+                };
                 (
-                    known
-                        .as_ref()
-                        .map_or("Connect your integration".into(), |(name, _)| {
-                            format!("Connect {name}").into()
-                        }),
-                    "Authorize access in your browser, then return to Anarlog.",
+                    title,
+                    crate::i18n::t_resolved(
+                        "Authorize access in your browser, then return to Anarlog.",
+                        cx,
+                    ),
                     known.map(|(_, icon)| icon),
-                    Some(self.reopen("Reopen in browser", &url, &colors)),
+                    Some(self.reopen(
+                        crate::i18n::t_resolved("Reopen in browser", cx),
+                        &url,
+                        &colors,
+                    )),
                     None,
                 )
             }
@@ -655,13 +703,16 @@ impl Render for Instruction {
                                             ),
                                             25.3,
                                         )
+                                        .id("instruction-title")
+                                        .a11y_heading(title.clone(), 1)
+                                        .a11y_language(title_locale)
                                         .text_size(px(22.))
                                         .font_weight(FontWeight::SEMIBOLD),
                                     )
                                     .child(
                                         text_block(
                                             lines(
-                                                description,
+                                                description.text,
                                                 px(14.),
                                                 FontWeight::NORMAL,
                                                 Wrap::Pretty,
@@ -670,6 +721,9 @@ impl Render for Instruction {
                                             ),
                                             24.,
                                         )
+                                        .id("instruction-description")
+                                        .a11y_text(description.text)
+                                        .a11y_language(description.locale)
                                         .text_sm()
                                         .text_color(colors.muted_foreground),
                                     ),

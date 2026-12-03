@@ -28,7 +28,7 @@ use crate::{
     },
     ui::{
         input::{InputEvent, TextInput},
-        theme::{Theme, theme},
+        theme::{Theme, radius, theme},
     },
 };
 
@@ -78,15 +78,37 @@ pub struct FoldersView {
     cancel: CancellationToken,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
+    _locale_subscription: Subscription,
 }
 
 impl FoldersView {
     pub fn new(runtime: RuntimeHandle, cx: &mut Context<Self>) -> Self {
-        let search = cx.new(|cx| TextInput::new("Search folders...", cx).inline());
+        let placeholder = crate::i18n::t("Search folders...", cx);
+        let search = cx.new(|cx| TextInput::new(placeholder, cx).inline());
         let subscription = cx.subscribe(&search, |_, _, event, cx| {
             if matches!(event, InputEvent::Changed) {
                 cx.notify();
             }
+        });
+        let locale_subscription = cx.observe_global::<crate::i18n::LocaleState>(|this, cx| {
+            let search_placeholder = crate::i18n::t("Search folders...", cx);
+            this.search.update(cx, |input, cx| {
+                input.set_placeholder(search_placeholder);
+                cx.notify();
+            });
+            if let Some(editor) = &this.editor {
+                let name_placeholder = crate::i18n::t("Folder name", cx);
+                let instructions_placeholder = crate::i18n::t("Add context for this folder", cx);
+                editor.name.update(cx, |input, cx| {
+                    input.set_placeholder(name_placeholder);
+                    cx.notify();
+                });
+                editor.instructions.update(cx, |input, cx| {
+                    input.set_placeholder(instructions_placeholder);
+                    cx.notify();
+                });
+            }
+            cx.notify();
         });
         let shared_library = cx.new(|cx| {
             SharedLibrary::new(runtime.clone(), ResourceKind::Folder, search.clone(), cx)
@@ -109,6 +131,7 @@ impl FoldersView {
             cancel: CancellationToken::new(),
             focus: cx.focus_handle(),
             _subscriptions: vec![subscription],
+            _locale_subscription: locale_subscription,
         }
     }
 
@@ -253,13 +276,15 @@ impl FoldersView {
     }
 
     fn build_editor(&mut self, path: Arc<str>, cx: &mut Context<Self>) -> Editor {
+        let name_placeholder = crate::i18n::t("Folder name", cx);
         let name = cx.new(|cx| {
-            let mut input = TextInput::new("Folder name", cx).inline();
+            let mut input = TextInput::new(name_placeholder, cx).inline();
             input.set_text(folders::display_name(&path).into(), cx);
             input
         });
+        let instructions_placeholder = crate::i18n::t("Add context for this folder", cx);
         let instructions = cx.new(|cx| {
-            TextInput::new("Add context for this folder", cx)
+            TextInput::new(instructions_placeholder, cx)
                 .inline()
                 .multiline()
                 .rows(4, Some(4))
@@ -412,7 +437,7 @@ impl FoldersView {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Add file".into()),
+            prompt: Some(crate::i18n::t_shared("Add file", cx)),
         });
         let runtime = self.runtime.clone();
         self.busy = true;
@@ -598,11 +623,14 @@ impl FoldersView {
                     this.search
                         .update(cx, |input, cx| input.set_text(String::new(), cx));
                 }),
+                cx,
             ))
-            .child(
+            .child({
+                let folders_label = crate::i18n::t_resolved("Folders", cx);
                 div()
                     .id("folders-list")
-                    .a11y_group(gpui::Role::List, "Folders")
+                    .a11y_group(gpui::Role::List, folders_label.text)
+                    .a11y_language(folders_label.locale)
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
@@ -612,9 +640,9 @@ impl FoldersView {
                             view.child(list::empty_list(
                                 "Folder01Icon",
                                 if search.is_empty() {
-                                    "No folders yet"
+                                    crate::i18n::t("No folders yet", cx)
                                 } else {
-                                    "No folders found"
+                                    crate::i18n::t("No folders found", cx)
                                 },
                                 colors,
                             ))
@@ -628,6 +656,7 @@ impl FoldersView {
                                     true,
                                     colors,
                                 )
+                                .rounded(radius::FULL)
                                 .aria_label(path.clone())
                                 .when(selected, |row| row.font_weight(crate::ui::theme::MEDIUM))
                                 .on_click(cx.listener({
@@ -654,8 +683,8 @@ impl FoldersView {
                             }))
                         }
                     })
-                    .child(self.shared_library.clone()),
-            )
+                    .child(self.shared_library.clone())
+            })
             .into_any_element()
     }
 
@@ -699,6 +728,7 @@ impl FoldersView {
                                     .flex()
                                     .items_center()
                                     .justify_center()
+                                    .rounded(radius::FULL)
                                     .cursor_pointer()
                                     .hover(|style| style.bg(colors.accent))
                                     .on_click(cx.listener(|this, _, _, cx| this.open_picker(cx)))
@@ -745,7 +775,7 @@ impl FoldersView {
                             .flex()
                             .items_center()
                             .gap(px(2.))
-                            .child(list::share_button("folder-share", colors).on_click(
+                            .child(list::share_button("folder-share", colors, cx).on_click(
                                 cx.listener(|this, _, _, cx| {
                                     this.share(cx);
                                 }),
@@ -766,7 +796,7 @@ impl FoldersView {
                                                 floating_menu_body(colors).child(
                                                     menu_item(
                                                         "delete-folder",
-                                                        "Delete",
+                                                        crate::i18n::t("Delete", cx),
                                                         true,
                                                         false,
                                                         window,
@@ -808,13 +838,16 @@ impl FoldersView {
                                     .flex()
                                     .flex_col()
                                     .gap(px(6.))
-                                    .child(heading("Context"))
+                                    .child(heading(crate::i18n::t("Context", cx)))
                                     .child(
                                         div()
                                             .text_xs()
                                             .line_height(px(16.))
                                             .text_color(colors.muted_foreground)
-                                            .child("What these notes are usually about"),
+                                            .child(crate::i18n::t(
+                                                "What these notes are usually about",
+                                                cx,
+                                            )),
                                     )
                                     .child(
                                         // `rows={4}` with `px-3 py-2.5 leading-5`.
@@ -823,6 +856,7 @@ impl FoldersView {
                                             .px_3()
                                             .py(px(10.))
                                             .line_height(px(20.))
+                                            .rounded(radius::MD)
                                             .border_1()
                                             .border_color(if instructions_focused {
                                                 colors.ring
@@ -843,7 +877,7 @@ impl FoldersView {
                                     .flex()
                                     .flex_col()
                                     .gap_2()
-                                    .child(heading("Materials"))
+                                    .child(heading(crate::i18n::t("Materials", cx)))
                                     .child(self.render_materials(editor, colors, cx)),
                             ),
                     ),
@@ -866,6 +900,7 @@ impl FoldersView {
                 .items_center()
                 .justify_center()
                 .gap(px(6.))
+                .rounded(radius::LG)
                 .border_1()
                 .border_color(colors.border)
         };
@@ -888,7 +923,7 @@ impl FoldersView {
                             .text_xs()
                             .line_height(px(16.))
                             .font_weight(crate::ui::theme::MEDIUM)
-                            .child("Add file"),
+                            .child(crate::i18n::t("Add file", cx)),
                     ),
             )
             .children(
@@ -922,6 +957,7 @@ impl FoldersView {
                                     .flex()
                                     .items_center()
                                     .justify_center()
+                                    .rounded(radius::FULL)
                                     .cursor_pointer()
                                     .hover(|style| style.bg(colors.accent))
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -943,7 +979,7 @@ impl FoldersView {
         let colors = theme(window);
         let (title, body, confirm): (&str, AnyElement, &str) = match dialog {
             Dialog::Create { input, error } => (
-                "New folder",
+                crate::i18n::t("New folder", cx),
                 div()
                     .child(
                         div()
@@ -951,6 +987,7 @@ impl FoldersView {
                             .px_3()
                             .flex()
                             .items_center()
+                            .rounded(radius::FULL)
                             .border_1()
                             .border_color(if input.focus_handle(cx).is_focused(window) {
                                 colors.ring
@@ -968,22 +1005,25 @@ impl FoldersView {
                                 .text_center()
                                 .text_xs()
                                 .text_color(colors.destructive)
-                                .child(error),
+                                .child(crate::i18n::t(error, cx)),
                         )
                     })
                     .into_any_element(),
-                "Create",
+                crate::i18n::t("Create", cx),
             ),
             Dialog::Delete(_) => (
-                "Delete folder",
+                crate::i18n::t("Delete folder", cx),
                 div()
                     .w_full()
                     .text_center()
                     .text_size(px(13.))
                     .line_height(px(17.7))
-                    .child("Notes stay in All notes. This folder, its nested folders, and all their materials will be deleted.")
+                    .child(crate::i18n::t(
+                        "Notes stay in All notes. Materials in this folder will be deleted.",
+                        cx,
+                    ))
                     .into_any_element(),
-                "Delete folder",
+                crate::i18n::t("Delete folder", cx),
             ),
         };
         let destructive = matches!(dialog, Dialog::Delete(_));
@@ -1019,8 +1059,13 @@ impl FoldersView {
                     .grid_cols(2)
                     .gap_2()
                     .child(
-                        list::dialog_button("dialog-cancel", "Cancel", false, colors)
-                            .on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx))),
+                        list::dialog_button(
+                            "dialog-cancel",
+                            crate::i18n::t("Cancel", cx),
+                            false,
+                            colors,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx))),
                     )
                     .child(
                         list::dialog_button("dialog-confirm", confirm, destructive, colors)
@@ -1072,7 +1117,10 @@ impl Render for FoldersView {
                 .justify_center()
                 .text_sm()
                 .text_color(colors.muted_foreground)
-                .child("No folders yet. Create one to group notes and materials.")
+                .child(crate::i18n::t(
+                    "No folders yet. Create one to group notes and materials.",
+                    cx,
+                ))
                 .into_any_element(),
         };
         div()

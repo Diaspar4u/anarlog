@@ -23,7 +23,7 @@ use crate::{
     product::controls,
     ui::{
         input::{InputEvent, TextInput},
-        theme::{MEDIUM, Theme, monospace_font, theme},
+        theme::{MEDIUM, Theme, monospace_font, radius, theme},
     },
     workspace::resource_list as list,
 };
@@ -328,7 +328,10 @@ impl SyncView {
             let result = state.await;
             let _ = this.update(cx, |this, cx| {
                 match result {
-                    Ok(state) => this.state = Some(Ok(state)),
+                    Ok(state) => {
+                        super::attachments::set_cloud_sync_enabled(state.enabled, cx);
+                        this.state = Some(Ok(state));
+                    }
                     Err(error) => {
                         if !matches!(this.state, Some(Ok(_))) {
                             this.state = Some(Err(error.to_string()));
@@ -451,6 +454,7 @@ impl SyncView {
             let result = state.await;
             let _ = this.update(cx, |this, cx| {
                 if let Ok(state) = result {
+                    super::attachments::set_cloud_sync_enabled(state.enabled, cx);
                     if state.block == Some(SyncBlock::SetupRequired) {
                         this.open_setup(cx);
                     } else if state.enabled {
@@ -901,6 +905,7 @@ impl SyncView {
             .map(|state| state.log.clone())
             .unwrap_or_default();
         div()
+            .rounded(radius::LG)
             .overflow_hidden()
             .border_1()
             .border_color(border)
@@ -1051,6 +1056,7 @@ impl SyncView {
                             .flex_shrink_0()
                             .px_2()
                             .py(px(2.))
+                            .rounded(radius::FULL)
                             .bg(colors.secondary)
                             .text_color(colors.secondary_foreground)
                             .text_xs()
@@ -1069,6 +1075,7 @@ impl SyncView {
                             .flex()
                             .items_center()
                             .justify_center()
+                            .rounded(radius::FULL)
                             .cursor_pointer()
                             .hover(|style| style.bg(colors.accent))
                             .child(controls::icon(
@@ -1240,6 +1247,7 @@ impl SyncView {
             .child(header)
             .child(
                 div()
+                    .rounded(radius::LG)
                     .overflow_hidden()
                     .border_1()
                     .border_color(border)
@@ -1355,6 +1363,7 @@ impl SyncView {
                 .h(px(32.))
                 .px_4()
                 .w_full()
+                .rounded(radius::FULL)
         };
         let body = if let Some(key) = &setup.key {
             div()
@@ -1372,6 +1381,7 @@ impl SyncView {
                 .child(
                     div()
                         .max_h(px(112.))
+                        .rounded(radius::MD)
                         .bg(colors.muted)
                         .p_3()
                         .font_family(monospace_font(cx))
@@ -1537,6 +1547,7 @@ impl SyncView {
             div()
                 .id("e2ee-setup")
                 .w(px(320.))
+                .rounded(radius::XL)
                 .overflow_hidden()
                 .border_1()
                 .border_color(colors.border.opacity(0.45))
@@ -1564,6 +1575,7 @@ impl SyncView {
                                 .flex()
                                 .items_center()
                                 .justify_center()
+                                .rounded(radius::FULL)
                                 .bg(colors.accent)
                                 .child(controls::icon("product/Key01Icon.svg", 16., colors.foreground)),
                         )
@@ -1642,6 +1654,7 @@ fn health(state: &SyncState, colors: &Theme) -> Option<Div> {
     let amber = amber();
     Some(
         div()
+            .rounded(radius::LG)
             .border_1()
             .border_color(amber.opacity(0.4))
             .bg(amber.opacity(0.05))
@@ -1658,6 +1671,7 @@ fn health(state: &SyncState, colors: &Theme) -> Option<Div> {
                             .flex()
                             .items_center()
                             .justify_center()
+                            .rounded(radius::LG)
                             .bg(amber.opacity(0.1))
                             .child(controls::icon("product/TriangleAlertIcon.svg", 16., amber)),
                     )
@@ -1705,6 +1719,7 @@ fn plain_dialog(
             .flex()
             .flex_col()
             .gap_4()
+            .rounded(radius::XL)
             .border_1()
             .border_color(colors.border)
             .bg(colors.background)

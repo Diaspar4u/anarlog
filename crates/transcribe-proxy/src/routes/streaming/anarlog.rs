@@ -19,7 +19,7 @@ use crate::relay::{
 use crate::routes::AppState;
 use crate::routes::model_resolution::resolve_model_live;
 
-use super::session::init_session;
+use super::session::{init_session, session_init_url};
 use super::{AnalyticsContext, ProxyBuildError, build_on_close_callback, parse_param};
 
 fn build_listen_params(params: &QueryParams) -> ListenParams {
@@ -87,7 +87,9 @@ fn build_upstream_url_with_adapter(
         Provider::Fireworks => FireworksAdapter.build_ws_url(api_base, params, channels),
         Provider::OpenAI => OpenAIAdapter::default().build_ws_url(api_base, params, channels),
         Provider::Gladia => GladiaAdapter.build_ws_url(api_base, params, channels),
-        Provider::ElevenLabs => ElevenLabsAdapter.build_ws_url(api_base, params, channels),
+        Provider::ElevenLabs => {
+            ElevenLabsAdapter::default().build_ws_url(api_base, params, channels)
+        }
         Provider::DashScope => DashScopeAdapter.build_ws_url(api_base, params, channels),
         Provider::Mistral => MistralAdapter::default().build_ws_url(api_base, params, channels),
         Provider::AquaVoice => unreachable!("aquavoice only supports batch transcription"),
@@ -136,7 +138,9 @@ fn build_initial_message_with_adapter(
         Provider::Fireworks => FireworksAdapter.initial_message(api_key, params, channels),
         Provider::OpenAI => OpenAIAdapter::default().initial_message(api_key, params, channels),
         Provider::Gladia => GladiaAdapter.initial_message(api_key, params, channels),
-        Provider::ElevenLabs => ElevenLabsAdapter.initial_message(api_key, params, channels),
+        Provider::ElevenLabs => {
+            ElevenLabsAdapter::default().initial_message(api_key, params, channels)
+        }
         Provider::DashScope => DashScopeAdapter.initial_message(api_key, params, channels),
         Provider::Mistral => MistralAdapter::default().initial_message(api_key, params, channels),
         Provider::AquaVoice => unreachable!("aquavoice only supports batch transcription"),
@@ -170,6 +174,7 @@ fn build_response_transformer(
 ) -> impl Fn(&str) -> Option<String> + Send + Sync + 'static {
     let mistral_adapter = MistralAdapter::default();
     let openai_adapter = OpenAIAdapter::default();
+    let elevenlabs_adapter = ElevenLabsAdapter::for_live_model(model);
     let is_deepgram_flux =
         provider == Provider::Deepgram && model.is_some_and(DeepgramFluxAdapter::is_model);
     let dashscope_streaming = dashscope_streaming_sessions(provider, model).map(|[mic, _]| mic);
@@ -187,7 +192,7 @@ fn build_response_transformer(
             Provider::Fireworks => FireworksAdapter.parse_response(raw),
             Provider::OpenAI => openai_adapter.parse_response(raw),
             Provider::Gladia => GladiaAdapter.parse_response(raw),
-            Provider::ElevenLabs => ElevenLabsAdapter.parse_response(raw),
+            Provider::ElevenLabs => elevenlabs_adapter.parse_response(raw),
             Provider::DashScope => DashScopeAdapter.parse_response(raw),
             Provider::Mistral => mistral_adapter.parse_response(raw),
             Provider::AquaVoice => {
@@ -308,7 +313,6 @@ fn build_client_binary_message_mapper(
 }
 
 fn build_proxy_plan(
-    provider: Provider,
     selected: &SelectedProvider,
     channels: u8,
     sample_rate: u32,
@@ -317,6 +321,7 @@ fn build_proxy_plan(
     analytics_ctx: AnalyticsContext,
     dashscope_streaming: Option<&DashScopeStreamingSessions>,
 ) -> Result<StreamingProxyPlan, crate::ProxyError> {
+    let provider = selected.provider();
     let mut plan = StreamingProxyPlan::new(StreamingTransport::for_channels(
         channels,
         provider.supports_native_multichannel()
@@ -432,7 +437,6 @@ pub async fn build_proxy(
     let dashscope_streaming =
         dashscope_streaming_sessions(provider, listen_params.model.as_deref());
     let plan = build_proxy_plan(
-        provider,
         selected,
         channels,
         listen_params.sample_rate,
@@ -446,49 +450,39 @@ pub async fn build_proxy(
         .unwrap_or(provider.default_api_base());
 
     match provider.auth() {
-        Auth::SessionInit { header_name } => {
-            if selected.upstream_url().is_some() {
-                Ok(build_proxy_with_adapter(
-                    &listen_params,
-                    channels,
-                    api_base,
-                    plan,
-                    provider,
-                    selected.api_key(),
-                    dashscope_streaming.as_ref(),
-                )?)
-            } else {
-                let mut session_params = params.clone();
-                session_params.insert(
-                    "channels".to_string(),
-                    QueryValue::Single(plan.upstream_request_channels(channels).to_string()),
-                );
+        Auth::SessionInit { header_name }
+            if session_init_url(&state.config, selected).is_some() =>
+        {
+            let mut session_params = params.clone();
+            session_params.insert(
+                "channels".to_string(),
+                QueryValue::Single(plan.upstream_request_channels(channels).to_string()),
+            );
 
-                let upstream_urls = match plan.upstream_count() {
-                    1 => vec![
-                        init_session(state, selected, header_name, &session_params)
-                            .await
-                            .map_err(ProxyBuildError::SessionInitFailed)?,
-                    ],
-                    2 => {
-                        let (url_mic, url_spk) = tokio::try_join!(
-                            init_session(state, selected, header_name, &session_params),
-                            init_session(state, selected, header_name, &session_params),
-                        )
-                        .map_err(ProxyBuildError::SessionInitFailed)?;
-                        vec![url_mic, url_spk]
-                    }
-                    count => {
-                        return Err(ProxyBuildError::ProxyError(
-                            crate::ProxyError::InvalidRequest(format!(
-                                "unsupported upstream count: {count}"
-                            )),
-                        ));
-                    }
-                };
+            let upstream_urls = match plan.upstream_count() {
+                1 => vec![
+                    init_session(state, selected, header_name, &session_params)
+                        .await
+                        .map_err(ProxyBuildError::SessionInitFailed)?,
+                ],
+                2 => {
+                    let (url_mic, url_spk) = tokio::try_join!(
+                        init_session(state, selected, header_name, &session_params),
+                        init_session(state, selected, header_name, &session_params),
+                    )
+                    .map_err(ProxyBuildError::SessionInitFailed)?;
+                    vec![url_mic, url_spk]
+                }
+                count => {
+                    return Err(ProxyBuildError::ProxyError(
+                        crate::ProxyError::InvalidRequest(format!(
+                            "unsupported upstream count: {count}"
+                        )),
+                    ));
+                }
+            };
 
-                Ok(plan.build_from_upstream_urls(upstream_urls)?)
-            }
+            Ok(plan.build_from_upstream_urls(upstream_urls)?)
         }
         _ => Ok(build_proxy_with_adapter(
             &listen_params,
@@ -659,7 +653,7 @@ mod tests {
     #[test]
     fn initial_message_only_for_providers_that_need_it() {
         let params = ListenParams {
-            model: Some("stt-v5".to_string()),
+            model: Some("stt-v6".to_string()),
             languages: vec![ISO639::En.into()],
             sample_rate: 16000,
             channels: 1,
@@ -678,7 +672,7 @@ mod tests {
         let msg = initial_msg.unwrap();
         assert!(msg.contains("api_key"));
         assert!(msg.contains("test-key"));
-        assert!(msg.contains("stt-rt-v5"));
+        assert!(msg.contains("stt-rt-v6"));
 
         let params = ListenParams {
             model: Some("nova-3".to_string()),

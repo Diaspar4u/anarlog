@@ -15,6 +15,11 @@ use zeroize::Zeroizing;
 
 use super::transport::{Transport, failure};
 
+pub(crate) const SIGN_IN_TO_CONTINUE: &str = "Sign in to continue";
+pub(crate) const SIGN_IN_TO_RENEW: &str = "Sign in again to renew this session";
+pub(crate) const SESSION_EXPIRED_LOCAL: &str = "Session expired";
+pub(crate) const STORED_SESSION_INVALID: &str = "Stored session is invalid. Sign out to clear it";
+
 pub trait SecureStore: Send + Sync {
     fn read(&self, key: String) -> BoxFuture<'static, Result<Option<Zeroizing<String>>>>;
     fn write(&self, key: String, value: Zeroizing<String>) -> BoxFuture<'static, Result<()>>;
@@ -109,8 +114,7 @@ impl SessionStore for KeychainSession {
         Box::pin(async move {
             read.await?
                 .map(|value| {
-                    serde_json::from_str(&value)
-                        .map_err(|_| failure("Stored session is invalid. Sign out to clear it"))
+                    serde_json::from_str(&value).map_err(|_| failure(STORED_SESSION_INVALID))
                 })
                 .transpose()
         })
@@ -365,7 +369,7 @@ impl Auth {
         let session = state
             .session
             .as_ref()
-            .ok_or_else(|| failure("Sign in to continue"))?;
+            .ok_or_else(|| failure(SIGN_IN_TO_CONTINUE))?;
         if needs_refresh(session) {
             // Another app sharing the session, such as the CLI, may have rotated it since it
             // was read; refreshing with the old token would fail and sign this app out.
@@ -378,11 +382,11 @@ impl Auth {
         let session = state
             .session
             .as_ref()
-            .ok_or_else(|| failure("Sign in to continue"))?;
+            .ok_or_else(|| failure(SIGN_IN_TO_CONTINUE))?;
         if needs_refresh(session) {
             let refresh_token = session
                 .refresh_token()
-                .ok_or_else(|| failure("Sign in again to renew this session"))?
+                .ok_or_else(|| failure(SIGN_IN_TO_RENEW))?
                 .to_owned();
             let url = self
                 .transport
@@ -413,9 +417,9 @@ impl Auth {
         let session = state
             .session
             .as_ref()
-            .ok_or_else(|| failure("Sign in to continue"))?;
+            .ok_or_else(|| failure(SIGN_IN_TO_CONTINUE))?;
         if session.expires_soon(SystemTime::now(), Duration::ZERO) {
-            return Err(failure("Session expired"));
+            return Err(failure(SESSION_EXPIRED_LOCAL));
         }
         Ok(AuthLease {
             identity: self.identity(),
@@ -432,6 +436,12 @@ impl Auth {
     /// Shipping's browser hand-off: the web `/auth` page signs in and returns to the app with
     /// tokens and this request's `state`.
     pub async fn begin_sign_in(&self) -> Result<Url> {
+        self.begin_sign_in_with(false).await
+    }
+
+    /// Starts sign-in, optionally requesting a fresh account picker (`account=switch`) when
+    /// switching from a personal email to a work email during onboarding.
+    pub async fn begin_sign_in_with(&self, switch_account: bool) -> Result<Url> {
         let _state = self.state.lock().await;
         let pending = PendingLogin {
             state: uuid::Uuid::new_v4().to_string(),
@@ -447,8 +457,13 @@ impl Auth {
             )
             .await?;
         let mut url = self.transport.config.web_flow("/auth")?;
-        url.query_pairs_mut()
-            .append_pair("desktop_state", &pending.state);
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("desktop_state", &pending.state);
+            if switch_account {
+                pairs.append_pair("account", "switch");
+            }
+        }
         Ok(url)
     }
 

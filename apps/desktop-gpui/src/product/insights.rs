@@ -9,9 +9,10 @@ use desktop_runtime::{CancellationToken, Result, RuntimeHandle, ServiceError};
 use gpui::{Context, Hsla, Render, SharedString, Window, div, prelude::*, px, relative};
 use serde_json::json;
 
-use crate::ui::theme::{Theme, theme};
+use crate::ui::theme::{Theme, radius, theme};
 
 use super::{controls, locale, settings};
+use crate::i18n;
 use crate::ui::a11y::Accessible;
 
 mod badges;
@@ -406,39 +407,47 @@ impl InsightsView {
     }
 
     fn range_filter(&self, colors: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        div().flex().gap_1().p_1().bg(colors.muted).children(
-            [
-                (Range::All, "All time"),
-                (Range::Days30, "30 days"),
-                (Range::Days7, "7 days"),
-            ]
-            .into_iter()
-            .map(|(range, label)| {
-                let selected = range == self.range;
-                div()
-                    .id(label)
-                    .px_3()
-                    .py(px(6.))
-                    .text_xs()
-                    .line_height(px(16.))
-                    .font_weight(crate::ui::theme::MEDIUM)
-                    .cursor_pointer()
-                    .when(selected, |view| {
-                        view.bg(colors.background)
-                            .text_color(colors.foreground)
-                            .shadow_xs()
-                    })
-                    .when(!selected, |view| {
-                        view.text_color(colors.muted_foreground)
-                            .hover(|style| style.text_color(colors.foreground))
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.range = range;
-                        cx.notify();
-                    }))
-                    .child(label)
-            }),
-        )
+        div()
+            .flex()
+            .gap_1()
+            .p_1()
+            .rounded(radius::FULL)
+            .bg(colors.muted)
+            .children(
+                [
+                    (Range::All, "All time"),
+                    (Range::Days30, "30 days"),
+                    (Range::Days7, "7 days"),
+                ]
+                .into_iter()
+                .map(|(range, label)| {
+                    let selected = range == self.range;
+                    let text = i18n::t(label, cx);
+                    div()
+                        .id(label)
+                        .px_3()
+                        .py(px(6.))
+                        .rounded(radius::FULL)
+                        .text_xs()
+                        .line_height(px(16.))
+                        .font_weight(crate::ui::theme::MEDIUM)
+                        .cursor_pointer()
+                        .when(selected, |view| {
+                            view.bg(colors.background)
+                                .text_color(colors.foreground)
+                                .shadow_xs()
+                        })
+                        .when(!selected, |view| {
+                            view.text_color(colors.muted_foreground)
+                                .hover(|style| style.text_color(colors.foreground))
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.range = range;
+                            cx.notify();
+                        }))
+                        .child(text)
+                }),
+            )
     }
 }
 
@@ -451,10 +460,13 @@ fn heading(text: impl Into<SharedString>) -> gpui::Div {
 }
 
 fn panel(colors: &Theme) -> gpui::Div {
-    div().border_1().border_color(colors.border)
+    div()
+        .rounded(radius::LG)
+        .border_1()
+        .border_color(colors.border)
 }
 
-fn patterns(stats: &Stats, colors: &Theme) -> gpui::Div {
+fn patterns(stats: &Stats, colors: &Theme, cx: &gpui::App) -> gpui::Div {
     let peak = stats
         .weekdays
         .iter()
@@ -470,40 +482,59 @@ fn patterns(stats: &Stats, colors: &Theme) -> gpui::Div {
     let total = stats.conversations;
     let (title, body) = if !has_patterns {
         (
-            "A little more history will help".to_owned(),
-            "Capture at least 5 conversations in this period to see patterns.".to_owned(),
+            i18n::t_shared("A little more history will help", cx),
+            i18n::t_shared(
+                "Capture at least 5 conversations in this period to see patterns.",
+                cx,
+            ),
         )
     } else if busiest.len() == 1 {
+        let busiest_day = i18n::t(WEEKDAYS[busiest[0].0 as usize], cx);
+        let share = format!("{}%", (peak as f64 / total as f64 * 100.).round());
         (
-            format!("Most conversations: {}", WEEKDAYS[busiest[0].0 as usize]),
-            format!(
-                "{peak} of {total} conversations ({}%) started on this weekday in the selected period.",
-                (peak as f64 / total as f64 * 100.).round()
-            ),
+            i18n::tf(
+                "Most conversations: {busiestDay}",
+                &[("busiestDay", busiest_day)],
+                cx,
+            )
+            .into(),
+            i18n::tf(
+                "{peakCount} of {total} conversations ({share}) started on this weekday in the selected period.",
+                &[
+                    ("peakCount", &peak.to_string()),
+                    ("total", &total.to_string()),
+                    ("share", &share),
+                ],
+                cx,
+            )
+            .into(),
         )
     } else {
         (
-            "No single busiest day".to_owned(),
-            format!(
-                "Your busiest weekdays are tied at {peak} conversations each in the selected period."
-            ),
+            i18n::t_shared("No single busiest day", cx),
+            i18n::tf(
+                "Your busiest weekdays are tied at {peakCount} conversations each in the selected period.",
+                &[("peakCount", &peak.to_string())],
+                cx,
+            )
+            .into(),
         )
     };
-    let small = |text: String| {
+    let small = |text: SharedString| {
         div()
             .text_xs()
             .line_height(px(16.))
             .text_color(colors.muted_foreground)
             .child(text)
     };
-    let figure = |label: &'static str, value: String, note: String| {
+    let figure = |label: SharedString, value: SharedString, note: SharedString| {
         panel(colors)
             .flex_1()
             .p_4()
             .flex()
             .flex_col()
             .gap_2()
-            .child(small(label.into()))
+            .child(small(label))
             .child(
                 div()
                     .text_2xl()
@@ -517,7 +548,7 @@ fn patterns(stats: &Stats, colors: &Theme) -> gpui::Div {
         .flex()
         .flex_col()
         .gap_8()
-        .child(heading("Your conversation patterns"))
+        .child(heading(i18n::t("Your conversation patterns", cx)))
         .child(
             panel(colors)
                 .p_5()
@@ -562,8 +593,15 @@ fn patterns(stats: &Stats, colors: &Theme) -> gpui::Div {
                             .items_baseline()
                             .justify_between()
                             .gap_2()
-                            .child(heading("Your week at a glance"))
-                            .child(small(format!("Conversations: {total}"))),
+                            .child(heading(i18n::t("Your week at a glance", cx)))
+                            .child(small(
+                                i18n::tf(
+                                    "Conversations: {total}",
+                                    &[("total", &total.to_string())],
+                                    cx,
+                                )
+                                .into(),
+                            )),
                     )
                     .child(div().flex().flex_col().gap_3().children(stats.weekdays.iter().map(
                         |(weekday, count)| {
@@ -579,19 +617,21 @@ fn patterns(stats: &Stats, colors: &Theme) -> gpui::Div {
                                         .w(px(96.))
                                         .flex_shrink_0()
                                         .text_color(colors.muted_foreground)
-                                        .child(WEEKDAYS[*weekday as usize]),
+                                        .child(i18n::t(WEEKDAYS[*weekday as usize], cx)),
                                 )
                                 .child(
                                     div()
                                         .flex_1()
                                         .min_w_0()
                                         .h(px(20.))
+                                        .rounded(radius::SM)
                                         .overflow_hidden()
                                         .bg(colors.muted)
                                         .child(
                                             div()
                                                 .h_full()
                                                 .w(relative(*count as f32 / peak.max(1) as f32))
+                                                .rounded(radius::SM)
                                                 .bg(colors.foreground.opacity(if strong { 0.7 } else { 0.2 })),
                                         ),
                                 )
@@ -605,28 +645,33 @@ fn patterns(stats: &Stats, colors: &Theme) -> gpui::Div {
                         .flex()
                         .gap_3()
                         .child(figure(
-                            "Typical conversation length",
-                            stats
-                                .median_minutes
-                                .map_or("Not available".into(), |minutes| {
-                                    format!("{} min", number(minutes))
-                                }),
-                            format!(
-                                "Median transcribed time. Conversations with timing: {}.",
-                                stats.timed_conversations
+                            i18n::t_shared("Typical conversation length", cx),
+                            stats.median_minutes.map_or_else(
+                                || i18n::t_shared("Not available", cx),
+                                |minutes| {
+                                    let mins = number(minutes);
+                                    i18n::tf("{0} min", &[("0", &mins)], cx).into()
+                                },
                             ),
+                            i18n::tf(
+                                "Median transcribed time. Conversations with timing: {0}.",
+                                &[("0", &stats.timed_conversations.to_string())],
+                                cx,
+                            )
+                            .into(),
                         ))
                         .child(figure(
-                            "Conversations per active day",
-                            number(total as f64 / stats.conversation_days.max(1) as f64),
-                            "Average across the capture days counted above.".into(),
+                            i18n::t_shared("Conversations per active day", cx),
+                            number(total as f64 / stats.conversation_days.max(1) as f64).into(),
+                            i18n::t_shared("Average across the capture days counted above.", cx),
                         )),
                 )
             })
         })
-        .child(small(
-            "Based on captured conversations, including imported transcripts. Each conversation is counted once, on its first capture day in the selected period, using your calendar timezone. Deleted conversations are excluded.".into(),
-        ))
+        .child(small(i18n::t_shared(
+            "Based on captured conversations, including imported transcripts. Each conversation is counted once, on its first capture day in the selected period, using your calendar timezone. Deleted conversations are excluded.",
+            cx,
+        )))
 }
 
 /// The tremor `Tracker` heatmap: one column per week, one square per day.
@@ -697,7 +742,11 @@ fn heatmap(stats: &Stats, monday: bool, colors: &Theme) -> gpui::Div {
                                 .flex_col()
                                 .gap(px(3.))
                                 .children(week.iter().map(|(_, count)| {
-                                    div().w_full().h(px(10.)).bg(shades[(*count).min(4)])
+                                    div()
+                                        .w_full()
+                                        .h(px(10.))
+                                        .rounded(radius::XS)
+                                        .bg(shades[(*count).min(4)])
                                 }))
                         })),
                 ),
@@ -719,14 +768,17 @@ impl InsightsView {
                 return div()
                     .text_sm()
                     .text_color(colors.muted_foreground)
-                    .child("Loading your badges…")
+                    .child(i18n::t("Loading your badges…", cx))
                     .into_any_element();
             }
             Some(Err(_)) => {
                 return div()
                     .text_sm()
                     .text_color(colors.muted_foreground)
-                    .child("Couldn't load your badges. Reopen this page to try again.")
+                    .child(i18n::t(
+                        "Couldn't load your badges. Reopen this page to try again.",
+                        cx,
+                    ))
                     .into_any_element();
             }
             Some(Ok(collection)) => collection,
@@ -746,6 +798,7 @@ impl InsightsView {
                 .flex_col()
                 .items_center()
                 .gap_3()
+                .rounded(radius::LG)
                 .border_1()
                 .border_color(colors.border)
                 .bg(colors.background)
@@ -769,15 +822,16 @@ impl InsightsView {
                                 .text_sm()
                                 .line_height(px(20.))
                                 .font_weight(crate::ui::theme::MEDIUM)
-                                .child(badge.name),
+                                .child(i18n::t(badge.name, cx)),
                         )
                         .child(small(if collected {
-                            "Collected".into()
+                            i18n::t_shared("Collected", cx)
                         } else {
-                            badges::progress_label(badge, value)
+                            badges::progress_label(badge, value, cx)
                         })),
                 )
         });
+        let try_again = i18n::t_resolved("Try again", cx);
         div()
             .flex()
             .flex_col()
@@ -794,24 +848,29 @@ impl InsightsView {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(heading("Your badges"))
-                            .child(small(
-                                "Little steps worth keeping. Collect them at your own pace.".into(),
-                            )),
+                            .child(heading(i18n::t("Your badges", cx)))
+                            .child(small(i18n::t_shared(
+                                "Little steps worth keeping. Collect them at your own pace.",
+                                cx,
+                            ))),
                     )
                     .child(small(
-                        format!(
-                            "{} of {} collected",
-                            collection.collected.len(),
-                            badges::BADGES.len()
+                        i18n::tf(
+                            "{count} of {total} collected",
+                            &[
+                                ("count", &collection.collected.len().to_string()),
+                                ("total", &badges::BADGES.len().to_string()),
+                            ],
+                            cx,
                         )
                         .into(),
                     )),
             )
             .child(div().grid().grid_cols(3).gap_3().children(cards))
-            .child(small(
-                "Collected badges stay yours on this device, even when you delete a note or take a break. Imported transcripts count; the welcome demo doesn't.".into(),
-            ))
+            .child(small(i18n::t_shared(
+                "Collected badges stay yours on this device, even when you delete a note or take a break. Imported transcripts count; the welcome demo doesn't.",
+                cx,
+            )))
             .when(self.collect_failed, |view| {
                 view.child(
                     div()
@@ -820,21 +879,23 @@ impl InsightsView {
                         .gap_3()
                         .text_xs()
                         .text_color(colors.muted_foreground)
-                        .child("Couldn't save your new badges.")
+                        .child(i18n::t("Couldn't save your new badges.", cx))
                         .child(
                             div()
                                 .id("badges-retry")
-                                .a11y_button("Try again")
+                                .a11y_button(try_again.text)
+                                .a11y_language(try_again.locale)
                                 .h_7()
-                                .px_2()
+                                .px_3()
                                 .flex()
                                 .items_center()
+                                .rounded(radius::FULL)
                                 .font_weight(crate::ui::theme::MEDIUM)
                                 .text_color(colors.foreground)
                                 .cursor_pointer()
                                 .hover(|style| style.bg(colors.accent))
                                 .on_click(cx.listener(|this, _, _, cx| this.collect_new(cx)))
-                                .child("Try again"),
+                                .child(try_again.text),
                         ),
                 )
             })
@@ -861,28 +922,30 @@ impl InsightsView {
                 .child(text)
         };
         let status = match collected {
-            Some(at) => small(
-                format!(
-                    "Collected {}",
-                    at.with_timezone(&chrono::Local).format("%b %-d, %Y")
-                )
-                .into(),
-            ),
+            Some(at) => {
+                let date = at
+                    .with_timezone(&chrono::Local)
+                    .format("%b %-d, %Y")
+                    .to_string();
+                small(i18n::tf("Collected {0}", &[("0", &date)], cx).into())
+            }
             None => div()
                 .flex()
                 .flex_col()
                 .gap_3()
-                .child(small(badges::progress_label(badge, value)))
+                .child(small(badges::progress_label(badge, value, cx)))
                 .child(
                     div()
                         .h_2()
                         .w_full()
+                        .rounded(radius::FULL)
                         .overflow_hidden()
                         .bg(colors.muted)
                         .child(
                             div()
                                 .h_full()
                                 .w(relative(value as f32 / badge.target.max(1) as f32))
+                                .rounded(radius::FULL)
                                 .bg(colors.foreground.opacity(0.8)),
                         ),
                 ),
@@ -923,6 +986,7 @@ impl InsightsView {
                                     .flex()
                                     .flex_col()
                                     .gap_4()
+                                    .rounded(radius::XL)
                                     .border_1()
                                     .border_color(colors.border)
                                     .bg(colors.background)
@@ -957,7 +1021,7 @@ impl InsightsView {
                                             .text_lg()
                                             .line_height(px(18.))
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .child(badge.name),
+                                            .child(i18n::t(badge.name, cx)),
                                     )
                                     .child(
                                         div()
@@ -965,7 +1029,7 @@ impl InsightsView {
                                             .text_sm()
                                             .line_height(px(20.))
                                             .text_color(colors.muted_foreground)
-                                            .child(badge.description),
+                                            .child(i18n::t(badge.description, cx)),
                                     )
                                     .child(status),
                             ),
@@ -986,28 +1050,28 @@ impl Render for InsightsView {
             .flex()
             .flex_col()
             .gap_8()
-            .child(controls::page_title("Your insights"));
+            .child(controls::page_title(i18n::t("Your insights", cx)));
         let records = match &self.records {
             None => {
                 return page.child(
                     div()
                         .text_sm()
                         .text_color(colors.muted_foreground)
-                        .child("Loading your insights…"),
+                        .child(i18n::t("Loading your insights…", cx)),
                 );
             }
             Some(Err(_)) => {
-                return page.child(
-                    div()
-                        .text_sm()
-                        .text_color(colors.muted_foreground)
-                        .child("Couldn't load your insights. Reopen this page to try again."),
-                );
+                return page.child(div().text_sm().text_color(colors.muted_foreground).child(
+                    i18n::t(
+                        "Couldn't load your insights. Reopen this page to try again.",
+                        cx,
+                    ),
+                ));
             }
             Some(Ok(records)) => records,
         };
         let stats = summarize(records, Utc::now(), self.zone, self.monday, self.range);
-        let small = |text: String| {
+        let small = |text: SharedString| {
             div()
                 .text_xs()
                 .line_height(px(16.))
@@ -1015,9 +1079,15 @@ impl Render for InsightsView {
                 .child(text)
         };
         let metrics = [
-            ("Conversations", stats.conversations.to_string()),
-            ("Hours transcribed", number(stats.hours)),
-            ("Active days", stats.active_days.to_string()),
+            (
+                i18n::t_shared("Conversations", cx),
+                stats.conversations.to_string(),
+            ),
+            (i18n::t_shared("Hours transcribed", cx), number(stats.hours)),
+            (
+                i18n::t_shared("Active days", cx),
+                stats.active_days.to_string(),
+            ),
         ];
         page.child(
             div()
@@ -1030,7 +1100,7 @@ impl Render for InsightsView {
                         .items_center()
                         .justify_between()
                         .gap_3()
-                        .child(heading("Overview"))
+                        .child(heading(i18n::t("Overview", cx)))
                         .child(self.range_filter(&colors, cx)),
                 )
                 .child(
@@ -1038,22 +1108,18 @@ impl Render for InsightsView {
                         .flex()
                         .gap_3()
                         .children(metrics.into_iter().map(|(label, value)| {
-                            panel(&colors)
-                                .flex_1()
-                                .p_4()
-                                .child(small(label.into()))
-                                .child(
-                                    div()
-                                        .mt_2()
-                                        .text_3xl()
-                                        .line_height(px(36.))
-                                        .font_weight(crate::ui::theme::MEDIUM)
-                                        .child(value),
-                                )
+                            panel(&colors).flex_1().p_4().child(small(label)).child(
+                                div()
+                                    .mt_2()
+                                    .text_3xl()
+                                    .line_height(px(36.))
+                                    .font_weight(crate::ui::theme::MEDIUM)
+                                    .child(value),
+                            )
                         })),
                 ),
         )
-        .child(patterns(&stats, &colors))
+        .child(patterns(&stats, &colors, cx))
         .child(
             div()
                 .flex()
@@ -1066,8 +1132,15 @@ impl Render for InsightsView {
                         .items_baseline()
                         .justify_between()
                         .gap_2()
-                        .child(heading("Activity over the past year"))
-                        .child(small(format!("Weekly streak: {}", stats.streak))),
+                        .child(heading(i18n::t("Activity over the past year", cx)))
+                        .child(small(
+                            i18n::tf(
+                                "Weekly streak: {0}",
+                                &[("0", &stats.streak.to_string())],
+                                cx,
+                            )
+                            .into(),
+                        )),
                 )
                 .child(heatmap(&stats, self.monday, &colors))
                 .child(
@@ -1079,28 +1152,29 @@ impl Render for InsightsView {
                         .gap_3()
                         .text_xs()
                         .text_color(colors.muted_foreground)
-                        .child("Every conversation adds to your story.")
+                        .child(i18n::t("Every conversation adds to your story.", cx))
                         .child(
                             div()
                                 .flex()
                                 .items_center()
                                 .gap(px(6.))
-                                .child("Less")
+                                .child(i18n::t("Less", cx))
                                 .children([0., 0.2, 0.4, 0.6, 0.8].into_iter().map(|alpha| {
-                                    div().size(px(10.)).bg(if alpha == 0. {
+                                    div().size(px(10.)).rounded(radius::XS).bg(if alpha == 0. {
                                         colors.muted
                                     } else {
                                         colors.foreground.opacity(alpha)
                                     })
                                 }))
-                                .child("More"),
+                                .child(i18n::t("More", cx)),
                         ),
                 ),
         )
         .child(self.badge_collection(&colors, cx))
-        .child(small(
-            "Includes imported transcripts. Deleted conversations are excluded.".into(),
-        ))
+        .child(small(i18n::t_shared(
+            "Includes imported transcripts. Deleted conversations are excluded.",
+            cx,
+        )))
         .children(self.badge_dialog(window, cx))
     }
 }

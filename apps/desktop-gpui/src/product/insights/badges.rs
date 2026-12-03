@@ -14,7 +14,7 @@ use gpui::{RenderImage, SharedString, div, img, prelude::*, px};
 use serde_json::{Value, json};
 
 use super::Record;
-use crate::ui::theme::Theme;
+use crate::ui::theme::{Theme, radius};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Metric {
@@ -36,11 +36,7 @@ pub struct Badge {
 
 macro_rules! art {
     ($id:literal) => {
-        include_bytes!(concat!(
-            "../../../../desktop/public/assets/badges/",
-            $id,
-            ".webp"
-        ))
+        include_bytes!(concat!("../../../assets/product/badges/", $id, ".webp"))
     };
 }
 
@@ -325,6 +321,7 @@ pub fn emblem(id: &'static str, collected: bool, large: bool, colors: &Theme) ->
                     .flex()
                     .items_center()
                     .justify_center()
+                    .rounded(radius::FULL)
                     .border_1()
                     .border_color(colors.border)
                     .bg(colors.background)
@@ -338,12 +335,28 @@ pub fn emblem(id: &'static str, collected: bool, large: bool, colors: &Theme) ->
         })
 }
 
-pub fn progress_label(badge: &Badge, value: u32) -> SharedString {
+pub fn progress_label(badge: &Badge, value: u32, cx: &gpui::App) -> SharedString {
     match badge.metric {
-        Metric::Conversations => format!("{value} / {} conversations", badge.target).into(),
-        Metric::Weeks => format!("{value} / {} active weeks", badge.target).into(),
-        Metric::Signup => "Create your account".into(),
-        Metric::Onboarding => "Complete onboarding".into(),
+        Metric::Conversations => crate::i18n::tf(
+            "{value} / {target} conversations",
+            &[
+                ("value", &value.to_string()),
+                ("target", &badge.target.to_string()),
+            ],
+            cx,
+        )
+        .into(),
+        Metric::Weeks => crate::i18n::tf(
+            "{value} / {target} active weeks",
+            &[
+                ("value", &value.to_string()),
+                ("target", &badge.target.to_string()),
+            ],
+            cx,
+        )
+        .into(),
+        Metric::Signup => crate::i18n::t_shared("Create your account", cx),
+        Metric::Onboarding => crate::i18n::t_shared("Complete onboarding", cx),
     }
 }
 

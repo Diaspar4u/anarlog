@@ -28,6 +28,7 @@ import { Route as BlogSlugRouteImport } from './routes/blog/$slug'
 import { Route as ChangelogIndexRouteImport } from './routes/changelog/index'
 import { Route as ChangelogVersionRouteImport } from './routes/changelog/$version'
 import { Route as EnterpriseIndexRouteImport } from './routes/enterprise/index'
+import { Route as EuIndexRouteImport } from './routes/eu/index'
 import { Route as InviteCodeRouteImport } from './routes/invite/$code'
 import { Route as OauthCallbackRouteImport } from './routes/oauth/callback'
 import { Route as OauthConsentRouteImport } from './routes/oauth/consent'
@@ -52,6 +53,7 @@ import { Route as ViewDownloadAppleIntelRouteImport } from './routes/_view/downl
 import { Route as ViewDownloadAppleSiliconRouteImport } from './routes/_view/download/apple-silicon'
 import { Route as ApiCronJobRouteImport } from './routes/api/cron/$job'
 import { Route as ApiTweetIdRouteImport } from './routes/api/tweet.$id'
+import { Route as ApiWebhooksCompanyVisitRouteImport } from './routes/api/webhooks/company-visit'
 import { Route as ChangelogStreamVersionRouteImport } from './routes/changelog/$stream.$version'
 import { Route as GuidesTranscriptionIndexRouteImport } from './routes/guides/transcription/index'
 import { Route as ShareInviteInvitationIdRouteImport } from './routes/share/invite/$invitationId'
@@ -156,6 +158,11 @@ const ChangelogVersionRoute = ChangelogVersionRouteImport.update({
 const EnterpriseIndexRoute = EnterpriseIndexRouteImport.update({
   id: '/enterprise/',
   path: '/enterprise/',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const EuIndexRoute = EuIndexRouteImport.update({
+  id: '/eu/',
+  path: '/eu/',
   getParentRoute: () => rootRouteImport,
 } as any)
 const InviteCodeRoute = InviteCodeRouteImport.update({
@@ -280,6 +287,11 @@ const ApiTweetIdRoute = ApiTweetIdRouteImport.update({
   path: '/api/tweet/$id',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiWebhooksCompanyVisitRoute = ApiWebhooksCompanyVisitRouteImport.update({
+  id: '/api/webhooks/company-visit',
+  path: '/api/webhooks/company-visit',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ChangelogStreamVersionRoute = ChangelogStreamVersionRouteImport.update({
   id: '/changelog/$stream/$version',
   path: '/changelog/$stream/$version',
@@ -363,6 +375,7 @@ export interface FileRoutesByFullPath {
   '/blog/': typeof BlogIndexRoute
   '/changelog/': typeof ChangelogIndexRoute
   '/enterprise/': typeof EnterpriseIndexRoute
+  '/eu/': typeof EuIndexRoute
   '/pricing/': typeof PricingIndexRoute
   '/yc/': typeof YcIndexRoute
   '/app/account': typeof ViewAppAccountRoute
@@ -380,6 +393,7 @@ export interface FileRoutesByFullPath {
   '/download/apple-silicon': typeof ViewDownloadAppleSiliconRoute
   '/api/cron/$job': typeof ApiCronJobRoute
   '/api/tweet/$id': typeof ApiTweetIdRoute
+  '/api/webhooks/company-visit': typeof ApiWebhooksCompanyVisitRoute
   '/changelog/$stream/$version': typeof ChangelogStreamVersionRoute
   '/share/invite/$invitationId': typeof ShareInviteInvitationIdRoute
   '/share/link/$shareId': typeof ShareLinkShareIdRoute
@@ -417,6 +431,7 @@ export interface FileRoutesByTo {
   '/blog': typeof BlogIndexRoute
   '/changelog': typeof ChangelogIndexRoute
   '/enterprise': typeof EnterpriseIndexRoute
+  '/eu': typeof EuIndexRoute
   '/pricing': typeof PricingIndexRoute
   '/yc': typeof YcIndexRoute
   '/app/account': typeof ViewAppAccountRoute
@@ -434,6 +449,7 @@ export interface FileRoutesByTo {
   '/download/apple-silicon': typeof ViewDownloadAppleSiliconRoute
   '/api/cron/$job': typeof ApiCronJobRoute
   '/api/tweet/$id': typeof ApiTweetIdRoute
+  '/api/webhooks/company-visit': typeof ApiWebhooksCompanyVisitRoute
   '/changelog/$stream/$version': typeof ChangelogStreamVersionRoute
   '/share/invite/$invitationId': typeof ShareInviteInvitationIdRoute
   '/share/link/$shareId': typeof ShareLinkShareIdRoute
@@ -474,6 +490,7 @@ export interface FileRoutesById {
   '/blog/': typeof BlogIndexRoute
   '/changelog/': typeof ChangelogIndexRoute
   '/enterprise/': typeof EnterpriseIndexRoute
+  '/eu/': typeof EuIndexRoute
   '/pricing/': typeof PricingIndexRoute
   '/yc/': typeof YcIndexRoute
   '/_view/app/account': typeof ViewAppAccountRoute
@@ -491,6 +508,7 @@ export interface FileRoutesById {
   '/_view/download/apple-silicon': typeof ViewDownloadAppleSiliconRoute
   '/api/cron/$job': typeof ApiCronJobRoute
   '/api/tweet/$id': typeof ApiTweetIdRoute
+  '/api/webhooks/company-visit': typeof ApiWebhooksCompanyVisitRoute
   '/changelog/$stream/$version': typeof ChangelogStreamVersionRoute
   '/share/invite/$invitationId': typeof ShareInviteInvitationIdRoute
   '/share/link/$shareId': typeof ShareLinkShareIdRoute
@@ -531,6 +549,7 @@ export interface FileRouteTypes {
     | '/blog/'
     | '/changelog/'
     | '/enterprise/'
+    | '/eu/'
     | '/pricing/'
     | '/yc/'
     | '/app/account'
@@ -548,6 +567,7 @@ export interface FileRouteTypes {
     | '/download/apple-silicon'
     | '/api/cron/$job'
     | '/api/tweet/$id'
+    | '/api/webhooks/company-visit'
     | '/changelog/$stream/$version'
     | '/share/invite/$invitationId'
     | '/share/link/$shareId'
@@ -585,6 +605,7 @@ export interface FileRouteTypes {
     | '/blog'
     | '/changelog'
     | '/enterprise'
+    | '/eu'
     | '/pricing'
     | '/yc'
     | '/app/account'
@@ -602,6 +623,7 @@ export interface FileRouteTypes {
     | '/download/apple-silicon'
     | '/api/cron/$job'
     | '/api/tweet/$id'
+    | '/api/webhooks/company-visit'
     | '/changelog/$stream/$version'
     | '/share/invite/$invitationId'
     | '/share/link/$shareId'
@@ -641,6 +663,7 @@ export interface FileRouteTypes {
     | '/blog/'
     | '/changelog/'
     | '/enterprise/'
+    | '/eu/'
     | '/pricing/'
     | '/yc/'
     | '/_view/app/account'
@@ -658,6 +681,7 @@ export interface FileRouteTypes {
     | '/_view/download/apple-silicon'
     | '/api/cron/$job'
     | '/api/tweet/$id'
+    | '/api/webhooks/company-visit'
     | '/changelog/$stream/$version'
     | '/share/invite/$invitationId'
     | '/share/link/$shareId'
@@ -697,10 +721,12 @@ export interface RootRouteChildren {
   BlogIndexRoute: typeof BlogIndexRoute
   ChangelogIndexRoute: typeof ChangelogIndexRoute
   EnterpriseIndexRoute: typeof EnterpriseIndexRoute
+  EuIndexRoute: typeof EuIndexRoute
   PricingIndexRoute: typeof PricingIndexRoute
   YcIndexRoute: typeof YcIndexRoute
   ApiCronJobRoute: typeof ApiCronJobRoute
   ApiTweetIdRoute: typeof ApiTweetIdRoute
+  ApiWebhooksCompanyVisitRoute: typeof ApiWebhooksCompanyVisitRoute
   ChangelogStreamVersionRoute: typeof ChangelogStreamVersionRoute
   ShareInviteInvitationIdRoute: typeof ShareInviteInvitationIdRoute
   ShareLinkShareIdRoute: typeof ShareLinkShareIdRoute
@@ -846,6 +872,13 @@ declare module '@tanstack/react-router' {
       path: '/enterprise'
       fullPath: '/enterprise/'
       preLoaderRoute: typeof EnterpriseIndexRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/eu/': {
+      id: '/eu/'
+      path: '/eu'
+      fullPath: '/eu/'
+      preLoaderRoute: typeof EuIndexRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/invite/$code': {
@@ -1016,6 +1049,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiTweetIdRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/webhooks/company-visit': {
+      id: '/api/webhooks/company-visit'
+      path: '/api/webhooks/company-visit'
+      fullPath: '/api/webhooks/company-visit'
+      preLoaderRoute: typeof ApiWebhooksCompanyVisitRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/changelog/$stream/$version': {
       id: '/changelog/$stream/$version'
       path: '/changelog/$stream/$version'
@@ -1174,10 +1214,12 @@ const rootRouteChildren: RootRouteChildren = {
   BlogIndexRoute: BlogIndexRoute,
   ChangelogIndexRoute: ChangelogIndexRoute,
   EnterpriseIndexRoute: EnterpriseIndexRoute,
+  EuIndexRoute: EuIndexRoute,
   PricingIndexRoute: PricingIndexRoute,
   YcIndexRoute: YcIndexRoute,
   ApiCronJobRoute: ApiCronJobRoute,
   ApiTweetIdRoute: ApiTweetIdRoute,
+  ApiWebhooksCompanyVisitRoute: ApiWebhooksCompanyVisitRoute,
   ChangelogStreamVersionRoute: ChangelogStreamVersionRoute,
   ShareInviteInvitationIdRoute: ShareInviteInvitationIdRoute,
   ShareLinkShareIdRoute: ShareLinkShareIdRoute,

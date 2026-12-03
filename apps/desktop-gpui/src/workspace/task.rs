@@ -1,7 +1,7 @@
 //! Shipping's Task tab (`task/*`): the GitHub issues and pull requests linked from a note,
 //! opened by clicking their chips (`editor-bridge/app-link-view.tsx`).
 
-use std::{collections::HashMap, rc::Rc, sync::Arc};
+use std::{collections::HashMap, sync::Arc};
 
 use desktop_runtime::{Result, RuntimeHandle, ServiceError};
 use futures::future::BoxFuture;
@@ -15,7 +15,7 @@ use super::navigation::Route;
 use crate::{
     chat::markdown,
     editor::document::Document,
-    ui::theme::{MEDIUM, Theme, monospace_font, theme},
+    ui::theme::{MEDIUM, Theme, monospace_font, radius, theme},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -344,8 +344,12 @@ fn label_color(hex: &str, alpha: u8) -> Hsla {
     gpui::rgba((value << 8) | alpha as u32).into()
 }
 
-fn plural(count: usize) -> &'static str {
-    if count == 1 { "comment" } else { "comments" }
+fn plural(count: usize, cx: &App) -> &'static str {
+    if count == 1 {
+        crate::i18n::t("comment", cx)
+    } else {
+        crate::i18n::t("comments", cx)
+    }
 }
 
 impl TaskView {
@@ -360,8 +364,8 @@ impl TaskView {
             menu: None,
             copied: None,
             selection: None,
-            texts: Rc::default(),
             streaming: false,
+            locale: crate::i18n::current_locale(cx),
         };
         div()
             .mt_1()
@@ -370,7 +374,7 @@ impl TaskView {
             .into_any_element()
     }
 
-    fn badge(issue: &Issue) -> Div {
+    fn badge(issue: &Issue, cx: &App) -> Div {
         // Tailwind's purple/red/green 100 and 700.
         let (label, background, foreground, path) = if issue.pull && issue.merged {
             ("Merged", 0xf3e8ff, 0x8200db, "product/GitMergeIcon.svg")
@@ -391,13 +395,14 @@ impl TaskView {
             .gap_1()
             .px(px(10.))
             .py(px(2.))
+            .rounded(radius::FULL)
             .text_xs()
             .line_height(px(16.))
             .font_weight(MEDIUM)
             .bg(rgb(background))
             .text_color(rgb(foreground))
             .child(icon(path, 14., rgb(foreground).into()))
-            .child(label)
+            .child(crate::i18n::t(label, cx))
     }
 
     fn resource(
@@ -421,12 +426,12 @@ impl TaskView {
             Some(Load::Ready(issue, comments)) => (issue, comments),
             Some(Load::Failed) => {
                 return view.child(centered(if resource.pull {
-                    "Failed to load pull request"
+                    crate::i18n::t("Failed to load pull request", cx)
                 } else {
-                    "Failed to load issue"
+                    crate::i18n::t("Failed to load issue", cx)
                 }));
             }
-            _ => return view.child(centered("Loading...")),
+            _ => return view.child(centered(crate::i18n::t("Loading...", cx))),
         };
         let pull = resource.pull || issue.pull;
         let url = format!(
@@ -467,6 +472,7 @@ impl TaskView {
                             .id(SharedString::from(format!("task-open-{index}")))
                             .flex_none()
                             .p(px(6.))
+                            .rounded(radius::FULL)
                             .cursor_pointer()
                             .hover(move |style| style.bg(accent))
                             .on_click(move |_: &ClickEvent, _, cx| cx.open_url(&url))
@@ -482,17 +488,21 @@ impl TaskView {
                     .text_sm()
                     .line_height(px(20.))
                     .text_color(muted)
-                    .child(Self::badge(issue))
+                    .child(Self::badge(issue, cx))
                     .child(format!(
-                        "{} opened on {}",
-                        issue.author.clone().unwrap_or_default(),
+                        "{} {}",
+                        crate::i18n::tf(
+                            "{0} opened on",
+                            &[("0", issue.author.as_deref().unwrap_or_default())],
+                            cx,
+                        ),
                         date(&issue.created_at)
                     ))
                     .when(issue.comments > 0, |view| {
                         view.child(format!(
                             "· {} {}",
                             issue.comments,
-                            plural(issue.comments as usize)
+                            plural(issue.comments as usize, cx)
                         ))
                     }),
             );
@@ -518,6 +528,7 @@ impl TaskView {
                     div()
                         .px(px(10.))
                         .py(px(2.))
+                        .rounded(radius::FULL)
                         .border_1()
                         .border_color(border)
                         .bg(background)
@@ -536,7 +547,11 @@ impl TaskView {
                 .gap_2()
                 .text_sm()
                 .text_color(muted)
-                .child(div().font_weight(MEDIUM).child("Assignees:"))
+                .child(
+                    div()
+                        .font_weight(MEDIUM)
+                        .child(crate::i18n::t("Assignees:", cx)),
+                )
                 .children(
                     issue
                         .assignees
@@ -556,7 +571,7 @@ impl TaskView {
                     .text_sm()
                     .italic()
                     .text_color(muted)
-                    .child("No description provided."),
+                    .child(crate::i18n::t("No description provided.", cx)),
             });
         let comments = comments
             .as_ref()
@@ -577,11 +592,13 @@ impl TaskView {
                             .font_weight(MEDIUM)
                             .text_color(muted)
                             .child(icon("product/Message01Icon.svg", 16., muted))
-                            .child(format!("{} {}", comments.len(), plural(comments.len()))),
+                            .child(format!("{} {}", comments.len(), plural(comments.len(), cx))),
                     )
                     .child(div().flex().flex_col().gap_4().children(
                         comments.iter().enumerate().map(|(position, comment)| {
                             div()
+                                .rounded(radius::LG)
+                                .overflow_hidden()
                                 .border_1()
                                 .border_color(colors.border)
                                 .bg(colors.muted.opacity(0.5))
@@ -618,7 +635,7 @@ impl TaskView {
                                             .text_sm()
                                             .italic()
                                             .text_color(muted)
-                                            .child("No content."),
+                                            .child(crate::i18n::t("No content.", cx)),
                                     }
                                 }))
                         }),

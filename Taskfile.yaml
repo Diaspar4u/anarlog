@@ -16,42 +16,13 @@ tasks:
 
   stat: btop -f anarlog -u 500 --preset 1
 
-  clean-plugins:
-    cmds:
-      - find plugins -mindepth 1 -maxdepth 1 -type d ! -exec test -f {}/Cargo.toml \; -exec rm -rf {} \;
-
   diff:
     vars:
       DIFF_FROM: "desktop_v0.0.79"
       DIFF_TO: "desktop_v0.0.80"
-      PATHS: "apps/desktop/src-tauri plugins crates"
+      PATHS: "apps/desktop-gpui crates"
     cmds:
       - git diff {{.DIFF_FROM}} {{.DIFF_TO}} -- {{.PATHS}} | diff2html -i stdin
-
-  jsonschema:
-    cmds:
-      - |
-          jsonschema validate ./plugins/db/seed/schema.json ./plugins/db/seed/onboarding.json
-          jsonschema validate ./plugins/db/seed/schema.json ./plugins/db/seed/dev.json
-
-  i18n:
-    cmds:
-      - |
-          pnpm -F desktop lingui:extract |
-          awk -F '│' '($2 ~ /[^ ]/ && $3 ~ /[0-9-]/) {
-            gsub(/^ *| *$/, "", $2);
-            gsub(/[^0-9-]/, "", $3);
-            gsub(/^ *| *$/, "", $4);
-            printf "{\"language\":\"%s\",\"total\":%d,\"missing\":%d}\n",
-              $2,
-              ($3 == "-" ? 0: $3),
-              ($4 == "-" ? 0: $4)
-          }'
-
-  stt:
-    cmds:
-      - chmod +x ./apps/desktop/src-tauri/resources/stt-aarch64-apple-darwin
-      - chmod +x ./apps/desktop/src-tauri/resources/passthrough-aarch64-apple-darwin
 
   db:
     env:
@@ -148,7 +119,7 @@ tasks:
             storage.buckets.{{.SUPABASE_STORAGE_AUDIO_FILES_BUCKET}}.allowed_mime_types '[]' \
             storage.buckets.{{.SUPABASE_STORAGE_AUDIO_FILES_BUCKET}}.objects_path '"{{.SUPABASE_STORAGE_AUDIO_FILES_DIR}}"'
 
-  # infisical run --env=dev --projectId=87dad7b5-72a6-4791-9228-b3b86b169db1 --path="/supabase" -- task supabase-start
+  # infisical run --env=dev --projectId=2c657781-c315-4082-b5e1-33ab5755cfcf --path="/supabase" -- task supabase-start
   supabase-start:
     cmds:
       - cp supabase/config.default.toml supabase/config.toml
@@ -157,7 +128,7 @@ tasks:
       # - '[ ! -f supabase/signing_keys.json ] && pnpm exec supabase gen signing-key --algorithm ES256 | jq -s ''.'' > supabase/signing_keys.json || true'
       # - cargo xtask toml-set supabase/config.toml auth.signing_keys_path '"./signing_keys.json"'
       - pnpm exec dprint fmt supabase/config.toml
-      - pnpm exec supabase start -x realtime,logflare
+      - pnpm exec supabase start -x realtime,logflare,vector
       - task: supabase-env
       - pnpm exec supabase migration up --local
 

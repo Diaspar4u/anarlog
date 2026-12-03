@@ -18,7 +18,7 @@ use crate::ui::a11y::Accessible;
 use crate::{
     ui::{
         input::{InputEvent, TextInput},
-        theme::{Theme, theme},
+        theme::{Theme, radius, theme},
     },
     workspace::sidebar::{floating_panel, floating_panel_body},
 };
@@ -29,6 +29,14 @@ struct Menu {
     kind: Kind,
     id: SharedString,
     pinned: bool,
+    is_self: bool,
+}
+
+#[derive(Clone, Copy)]
+enum MenuAction {
+    TogglePin,
+    ToggleSelf,
+    Delete,
 }
 
 #[derive(Clone)]
@@ -43,6 +51,7 @@ impl Render for Dragged {
         text_sm(div())
             .px_3()
             .py_2()
+            .rounded(radius::MD)
             .bg(colors.accent)
             .font_weight(crate::ui::theme::MEDIUM)
             .child(self.label.clone())
@@ -68,11 +77,26 @@ pub struct ContactsList {
 impl ContactsList {
     pub fn new(contacts: WeakEntity<Contacts>, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| {
-            TextInput::new("Search contacts...", cx)
+            TextInput::new(crate::i18n::t("Search contacts...", cx), cx)
                 .inline()
                 .label("Search contacts")
         });
         let subscription = cx.observe(&search, |_, _, cx| cx.notify());
+        let locale_subscription = cx.observe_global::<crate::i18n::LocaleState>(|this, cx| {
+            let search_placeholder = crate::i18n::t("Search contacts...", cx);
+            this.search.update(cx, |input, cx| {
+                input.set_placeholder(search_placeholder);
+                cx.notify();
+            });
+            if let Some((input, _)) = &this.new_person {
+                let add_placeholder = crate::i18n::t("Add person", cx);
+                input.update(cx, |input, cx| {
+                    input.set_placeholder(add_placeholder);
+                    cx.notify();
+                });
+            }
+            cx.notify();
+        });
         Self {
             contacts,
             search,
@@ -85,7 +109,7 @@ impl ContactsList {
             hovered: None,
             pressing_pin: None,
             scroll: ScrollHandle::new(),
-            _subscriptions: vec![subscription],
+            _subscriptions: vec![subscription, locale_subscription],
         }
     }
 
@@ -125,7 +149,7 @@ impl ContactsList {
         if self.new_person.is_some() {
             return;
         }
-        let input = cx.new(|cx| TextInput::new("Add person", cx).inline());
+        let input = cx.new(|cx| TextInput::new(crate::i18n::t("Add person", cx), cx).inline());
         let subscription = cx.subscribe(&input, |this, input, event, cx| match event {
             InputEvent::Submitted => {
                 let name = input.read(cx).buffer.text.trim().to_owned();
@@ -185,6 +209,7 @@ impl ContactsList {
         title: SharedString,
         subtitle: Option<SharedString>,
         pinned: bool,
+        is_self: bool,
         read_only: bool,
         active: bool,
         colors: Theme,
@@ -202,6 +227,7 @@ impl ContactsList {
         let release_out_id = id.clone();
         let hover_id = id.clone();
         let text_selector_id = id.clone();
+        let badge_selector_id = id.clone();
         let pin_selector_id = id.clone();
         let menu_id = id.clone();
         let is_hovered = self.hovered.as_ref() == Some(&(kind, id.clone()));
@@ -233,6 +259,7 @@ impl ContactsList {
             .w_full()
             .px_3()
             .py_2()
+            .rounded(radius::LG)
             .flex()
             .items_center()
             .gap_2()
@@ -268,6 +295,7 @@ impl ContactsList {
                             kind,
                             id: menu_id.clone(),
                             pinned,
+                            is_self,
                         });
                         cx.notify();
                     }),
@@ -281,9 +309,35 @@ impl ContactsList {
                     .min_w_0()
                     .child(
                         div()
-                            .font_weight(crate::ui::theme::MEDIUM)
-                            .truncate()
-                            .child(title),
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_weight(crate::ui::theme::MEDIUM)
+                                    .child(title),
+                            )
+                            .when(is_self, |view| {
+                                view.child(
+                                    div()
+                                        .debug_selector(move || {
+                                            format!("contact-self-badge-{badge_selector_id}")
+                                        })
+                                        .flex_shrink_0()
+                                        .px_1p5()
+                                        .py(px(1.))
+                                        .rounded(radius::FULL)
+                                        .bg(colors.secondary)
+                                        .text_color(colors.secondary_foreground)
+                                        .text_size(px(10.))
+                                        .line_height(px(14.))
+                                        .font_weight(crate::ui::theme::MEDIUM)
+                                        .child(crate::i18n::t("You", cx)),
+                                )
+                            }),
                     )
                     .when_some(subtitle, |view, subtitle| {
                         view.child(
@@ -305,6 +359,7 @@ impl ContactsList {
                             .group(SharedString::from(format!("pin-{id}")))
                             .flex_shrink_0()
                             .p_1()
+                            .rounded(radius::FULL)
                             .when(!read_only, |pin| {
                                 pin.cursor_pointer()
                                     .on_mouse_down(
@@ -401,19 +456,12 @@ impl ContactsList {
         &self,
         human: &Human,
         read_only: bool,
+        is_self: bool,
         active: bool,
         colors: Theme,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        let title = if human.name.is_empty() {
-            if human.email.is_empty() {
-                "Unnamed".into()
-            } else {
-                human.email.clone()
-            }
-        } else {
-            human.name.clone()
-        };
+        let title = human.localized_display_name(cx);
         let subtitle =
             (!human.name.is_empty() && !human.email.is_empty()).then(|| human.email.clone());
         self.row(
@@ -423,6 +471,7 @@ impl ContactsList {
             title,
             subtitle,
             read_only || human.pinned,
+            is_self,
             read_only,
             active,
             colors,
@@ -451,6 +500,7 @@ impl ContactsList {
             organization.name.clone(),
             None,
             read_only || organization.pinned,
+            false,
             read_only,
             active,
             colors,
@@ -461,12 +511,13 @@ impl ContactsList {
     fn item(
         &self,
         item: Item,
+        is_self: bool,
         active: bool,
         colors: Theme,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         match item {
-            Item::Person(human) => self.person(human, false, active, colors, cx),
+            Item::Person(human) => self.person(human, false, is_self, active, colors, cx),
             Item::Organization(organization) => {
                 self.organization(organization, false, active, colors, cx)
             }
@@ -489,18 +540,20 @@ impl ContactsList {
                     .flex()
                     .items_center()
                     .gap_1()
-                    .child(
+                    .child({
+                        let go_home = crate::i18n::t_resolved("Go home", cx);
                         icon_button(
                             "contacts-back",
                             "workspace/ArrowLeft02Icon.svg",
                             16.,
                             colors,
                         )
-                        .a11y_button("Go home")
+                        .a11y_button(go_home.text)
+                        .a11y_language(go_home.locale)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.contacts(cx, |_, cx| cx.emit(ContactsEvent::Back))
-                        })),
-                    ),
+                        }))
+                    }),
             )
             .child(
                 div()
@@ -510,6 +563,7 @@ impl ContactsList {
                     .items_center()
                     .when(self.show_sort, |view| {
                         let sort = self.sort;
+                        let sort_options = crate::i18n::t_resolved("Sort options", cx);
                         view.child(
                             div()
                                 .relative()
@@ -521,7 +575,8 @@ impl ContactsList {
                                         self.sort_open,
                                         colors,
                                     )
-                                    .a11y_button("Sort options")
+                                    .a11y_button(sort_options.text)
+                                    .a11y_language(sort_options.locale)
                                     .aria_expanded(self.sort_open)
                                     .on_click(cx.listener(
                                         |this, event, _, cx| {
@@ -538,7 +593,8 @@ impl ContactsList {
                                         32.,
                                         floating_panel(128., colors)
                                             .id("contacts-sort-menu")
-                                            .a11y_group(gpui::Role::Menu, "Sort options")
+                                            .a11y_group(gpui::Role::Menu, sort_options.text)
+                                            .a11y_language(sort_options.locale)
                                             .occlude()
                                             .on_mouse_down_out(cx.listener(|this, event, _, cx| {
                                                 this.sort_open = false;
@@ -552,7 +608,7 @@ impl ContactsList {
                                                             SharedString::from(format!(
                                                                 "sort-{label}"
                                                             )),
-                                                            label,
+                                                            option.localized_label(cx),
                                                             sort == option,
                                                             true,
                                                             colors,
@@ -587,6 +643,7 @@ impl ContactsList {
                 .h(px(32.))
                 .w_full()
                 .px_3()
+                .rounded(radius::FULL)
                 .flex()
                 .items_center()
                 .gap_2()
@@ -609,10 +666,12 @@ impl ContactsList {
                 )
                 .child(div().flex_1().min_w_0().child(self.search.clone()))
                 .when(!empty, |view| {
+                    let clear = crate::i18n::t_resolved("Clear search", cx);
                     view.child(
                         div()
                             .id("clear-contacts-search")
-                            .a11y_button("Clear search")
+                            .a11y_button(clear.text)
+                            .a11y_language(clear.locale)
                             .size(px(16.))
                             .flex_shrink_0()
                             .cursor_pointer()
@@ -650,6 +709,7 @@ impl ContactsList {
                     .h(px(32.))
                     .w_full()
                     .px_3()
+                    .rounded(radius::FULL)
                     .flex()
                     .items_center()
                     .gap_2()
@@ -669,10 +729,12 @@ impl ContactsList {
                     }))
                     .child(div().flex_1().min_w_0().child(input.clone()))
                     .when(ready, |view| {
+                        let add_person = crate::i18n::t_resolved("Add person", cx);
                         view.child(
                             div()
                                 .id("submit-new-person")
-                                .a11y_button("Add person")
+                                .a11y_button(add_person.text)
+                                .a11y_language(add_person.locale)
                                 .flex_shrink_0()
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| this.submit_new_person(cx)))
@@ -691,12 +753,16 @@ impl ContactsList {
     fn context_menu(&self, menu: Menu, colors: Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let noun = match menu.kind {
             Kind::Human => "Contact",
-            Kind::Organization => "Organization",
+            Kind::Organization => crate::i18n::t("Organization", cx),
         };
-        let labels = [
-            format!("{} {noun}", if menu.pinned { "Unpin" } else { "Pin" }),
-            format!("Delete {noun}"),
-        ];
+        let pin = crate::i18n::t(if menu.pinned { "Unpin" } else { "Pin" }, cx);
+        let delete = crate::i18n::t("Delete", cx);
+        let mut items = vec![(MenuAction::TogglePin, format!("{pin} {noun}"))];
+        if menu.kind == Kind::Human {
+            let self_label = crate::i18n::t(if menu.is_self { "Not me" } else { "This is me" }, cx);
+            items.push((MenuAction::ToggleSelf, self_label.to_owned()));
+        }
+        items.push((MenuAction::Delete, format!("{delete} {noun}")));
         deferred(
             anchored().position(menu.position).snap_to_window().child(
                 div()
@@ -704,6 +770,7 @@ impl ContactsList {
                     .role(gpui::Role::Menu)
                     .w(px(224.))
                     .p_1()
+                    .rounded(radius::LG)
                     .bg(colors.card)
                     .border_1()
                     .border_color(colors.border)
@@ -713,31 +780,39 @@ impl ContactsList {
                         this.menu = None;
                         cx.notify();
                     }))
-                    .children(labels.into_iter().enumerate().map(|(index, label)| {
-                        let menu = menu.clone();
-                        text_sm(div())
-                            .id(("contacts-menu-item", index))
-                            .a11y_menu_item(label.clone())
-                            .h(px(30.))
-                            .px_3()
-                            .flex()
-                            .items_center()
-                            .cursor_pointer()
-                            .hover(move |style| style.bg(colors.accent))
-                            .child(label)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.menu = None;
-                                let (kind, id) = (menu.kind, menu.id.clone());
-                                this.contacts(cx, |contacts, cx| {
-                                    if index == 0 {
-                                        contacts.toggle_pin(kind, id, cx)
-                                    } else {
-                                        contacts.delete(kind, id, cx)
-                                    }
-                                });
-                                cx.notify();
-                            }))
-                    })),
+                    .children(
+                        items
+                            .into_iter()
+                            .enumerate()
+                            .map(|(index, (action, label))| {
+                                let menu = menu.clone();
+                                text_sm(div())
+                                    .id(("contacts-menu-item", index))
+                                    .a11y_menu_item(label.clone())
+                                    .h(px(30.))
+                                    .px_3()
+                                    .rounded(radius::FULL)
+                                    .flex()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .hover(move |style| style.bg(colors.accent))
+                                    .child(label)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.menu = None;
+                                        let (kind, id, is_self) =
+                                            (menu.kind, menu.id.clone(), menu.is_self);
+                                        this.contacts(cx, |contacts, cx| match action {
+                                            MenuAction::TogglePin => {
+                                                contacts.toggle_pin(kind, id, cx)
+                                            }
+                                            MenuAction::ToggleSelf => contacts
+                                                .set_self_human((!is_self).then_some(id), cx),
+                                            MenuAction::Delete => contacts.delete(kind, id, cx),
+                                        });
+                                        cx.notify();
+                                    }))
+                            }),
+                    ),
             ),
         )
     }
@@ -787,7 +862,8 @@ impl Render for ContactsList {
                     .track_scroll(&self.scroll)
                     .when_some(me, |view, me| {
                         let is_active = active(Selection::Person(me.id.clone()));
-                        view.child(self.person(me, true, is_active, colors, cx))
+                        let is_self = data.is_self(&me.id);
+                        view.child(self.person(me, true, is_self, is_active, colors, cx))
                     })
                     .children(self.new_person_form(window, colors, cx))
                     .children(sections.team.iter().map(|organization| {
@@ -795,7 +871,9 @@ impl Render for ContactsList {
                         self.organization(organization, true, is_active, colors, cx)
                     }))
                     .children(sections.pinned.iter().enumerate().map(|(index, item)| {
-                        let row = self.item(*item, active(item.selection()), colors, cx);
+                        let is_self =
+                            matches!(item, Item::Person(human) if data.is_self(&human.id));
+                        let row = self.item(*item, is_self, active(item.selection()), colors, cx);
                         if searching {
                             return row;
                         }
@@ -817,12 +895,11 @@ impl Render for ContactsList {
                     .when(divider, |view| {
                         view.child(div().mx_3().my_1().h(px(1.)).bg(colors.accent))
                     })
-                    .children(
-                        sections
-                            .others
-                            .iter()
-                            .map(|item| self.item(*item, active(item.selection()), colors, cx)),
-                    ),
+                    .children(sections.others.iter().map(|item| {
+                        let is_self =
+                            matches!(item, Item::Person(human) if data.is_self(&human.id));
+                        self.item(*item, is_self, active(item.selection()), colors, cx)
+                    })),
             )
             .when_some(self.menu.clone(), |view, menu| {
                 view.child(self.context_menu(menu, colors, cx))

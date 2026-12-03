@@ -18,7 +18,7 @@ use super::catalog_icons::{self, TEMPLATE_ICONS};
 use crate::ui::a11y::Accessible;
 use crate::ui::{
     input::TextInput,
-    theme::{Theme, is_dark},
+    theme::{Theme, is_dark, radius},
 };
 
 /// Follows a live query until `cancel`, handing each snapshot (or error) to `apply`.
@@ -201,6 +201,7 @@ pub fn sidebar_header(
     actions: impl IntoIterator<Item = AnyElement>,
     cx: &gpui::App,
 ) -> gpui::Div {
+    let go_home = crate::i18n::t_resolved("Go home", cx);
     div()
         .h(px(48.))
         .flex_shrink_0()
@@ -212,7 +213,8 @@ pub fn sidebar_header(
         .child(
             div().flex_1().min_w_0().flex().items_center().child(
                 ghost_icon_button(id, "ArrowLeft02Icon", colors)
-                    .a11y_button("Go home")
+                    .a11y_button(go_home.text)
+                    .a11y_language(go_home.locale)
                     .on_click(on_back),
             ),
         )
@@ -237,6 +239,7 @@ pub fn ghost_icon_button(
         .id(id.clone())
         .group(id.clone())
         .size(px(28.))
+        .rounded(radius::FULL)
         .flex_shrink_0()
         .flex()
         .items_center()
@@ -256,7 +259,9 @@ pub fn search_field(
     has_text: bool,
     colors: Theme,
     on_clear: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+    cx: &gpui::App,
 ) -> gpui::Div {
+    let clear = crate::i18n::t_resolved("Clear search", cx);
     div().pb_2().child(
         div()
             .h(px(32.))
@@ -266,6 +271,7 @@ pub fn search_field(
             .items_center()
             .gap_2()
             .px_3()
+            .rounded(radius::FULL)
             .border_1()
             .border_color(colors.border)
             .bg(if focused {
@@ -279,8 +285,10 @@ pub fn search_field(
                 view.child(
                     div()
                         .id("clear-search")
-                        .a11y_button("Clear search")
+                        .a11y_button(clear.text)
+                        .a11y_language(clear.locale)
                         .size(px(16.))
+                        .rounded(radius::FULL)
                         .flex_shrink_0()
                         .cursor_pointer()
                         .on_click(on_clear)
@@ -310,6 +318,7 @@ pub fn list_row(
         .w_full()
         .px_3()
         .py_2()
+        .rounded(radius::LG)
         .text_sm()
         .line_height(px(20.))
         .cursor_pointer()
@@ -353,6 +362,7 @@ pub fn floating_menu(width: f32, colors: Theme) -> gpui::Div {
     div()
         .w(px(width))
         .p(px(2.))
+        .rounded(radius::XL)
         .border_1()
         .border_color(colors.app_floating_border)
         .bg(colors.app_floating_chrome)
@@ -362,6 +372,7 @@ pub fn floating_menu(width: f32, colors: Theme) -> gpui::Div {
 pub fn floating_menu_body(colors: Theme) -> gpui::Div {
     div()
         .p(px(6.))
+        .rounded(radius::LG)
         .border_1()
         .border_color(colors.app_floating_border)
         .bg(colors.app_floating_panel)
@@ -389,7 +400,8 @@ pub fn menu_item(
         .a11y_menu_item(label)
         .a11y_disabled(disabled)
         .h(px(32.))
-        .px_2()
+        .px_3()
+        .rounded(radius::FULL)
         .flex()
         .items_center()
         .text_sm()
@@ -408,6 +420,7 @@ pub fn context_menu(colors: Theme) -> gpui::Div {
     div()
         .w(px(224.))
         .p_1()
+        .rounded(radius::LG)
         .bg(colors.card)
         .border_1()
         .border_color(colors.border)
@@ -424,6 +437,7 @@ pub fn context_item(
         .a11y_menu_item(label)
         .h(px(30.))
         .px_3()
+        .rounded(radius::FULL)
         .flex()
         .items_center()
         .text_sm()
@@ -516,6 +530,7 @@ pub fn glass_dialog(colors: Theme) -> Stateful<gpui::Div> {
         .role(gpui::Role::Dialog)
         .w(px(320.))
         .p_5()
+        .rounded(radius::XL)
         .flex()
         .flex_col()
         .gap_4()
@@ -543,6 +558,7 @@ pub fn dialog_button(
         .id(id)
         .h(px(32.))
         .px_4()
+        .rounded(radius::FULL)
         .flex()
         .items_center()
         .justify_center()
@@ -572,13 +588,16 @@ pub fn dialog_button(
 }
 
 /// `ResourceShareButton`'s trigger.
-pub fn share_button(id: &'static str, colors: Theme) -> Stateful<gpui::Div> {
+pub fn share_button(id: &'static str, colors: Theme, cx: &gpui::App) -> Stateful<gpui::Div> {
+    let share = crate::i18n::t_resolved("Share", cx);
     div()
         .id(id)
-        .a11y_button("Share")
+        .a11y_button(share.text)
+        .a11y_language(share.locale)
         .group(id)
         .h(px(28.))
-        .px_2()
+        .px_3()
+        .rounded(radius::FULL)
         .flex_shrink_0()
         .flex()
         .items_center()
@@ -593,7 +612,7 @@ pub fn share_button(id: &'static str, colors: Theme) -> Stateful<gpui::Div> {
             icon("Share08Icon", 16., colors.muted_foreground)
                 .group_hover(id, |style| style.text_color(colors.foreground)),
         )
-        .child("Share")
+        .child(share.text)
 }
 
 /// A `toast.warning` with an action, as the app toaster shows it: the action, Dismiss, and the
@@ -626,8 +645,9 @@ impl WarningToast {
             div()
                 .id(id)
                 .min_h(px(28.))
-                .px(px(10.))
+                .px_3()
                 .py_1()
+                .rounded(radius::FULL)
                 .flex()
                 .items_center()
                 .justify_center()
@@ -662,6 +682,7 @@ impl WarningToast {
                 .right(px(16.))
                 .w(px(320.))
                 .overflow_hidden()
+                .rounded(radius::XL)
                 .border_1()
                 .border_color(colors.border.opacity(0.7))
                 .bg(colors.popover)
@@ -703,7 +724,14 @@ impl WarningToast {
                         .items_center()
                         .gap_2()
                         .child(button("toast-action", self.action, true).on_click(on_action))
-                        .child(button("toast-dismiss", "Dismiss", false).on_click(on_dismiss)),
+                        .child(
+                            button(
+                                "toast-dismiss",
+                                crate::i18n::t_static(crate::i18n::active_locale(), "Dismiss"),
+                                false,
+                            )
+                            .on_click(on_dismiss),
+                        ),
                 )
                 .child(
                     div()
@@ -750,7 +778,11 @@ impl WarningToast {
                             div()
                                 .text_color(colors.foreground)
                                 .font_weight(crate::ui::theme::MEDIUM)
-                                .child(if self.paused { "Resume" } else { "Pause" }),
+                                .child(if self.paused {
+                                    crate::i18n::t_static(crate::i18n::active_locale(), "Resume")
+                                } else {
+                                    crate::i18n::t_static(crate::i18n::active_locale(), "Pause")
+                                }),
                         )
                         .child(
                             div()

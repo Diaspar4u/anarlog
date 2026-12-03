@@ -68,7 +68,7 @@ The first channel launch that opens the library writes `gpui-takeover.json` in t
 data folder and never rewrites it (`anlg_desktop_identity::takeover`):
 
 ```json
-{"version":"1.6.0","at":"2026-11-21T09:30:00Z","bundle":"App"}
+{ "version": "1.6.0", "at": "2026-11-21T09:30:00Z", "bundle": "App" }
 ```
 
 `version` is this app's release, `at` when that launch started (RFC 3339, UTC), and `bundle`
@@ -96,11 +96,11 @@ or runtime. `VITE_API_URL` and `VITE_WEB_APP_URL` can select another deployment.
 A sandbox profile keeps its own keyring namespace. Models are stored under the
 isolated profile.
 
-Packaged files are found where Tauri's bundler puts them for the shipping app
-(`src/platform/package.rs`): icons and notification icons in the resource folder
+Packaged files are found in the bundle layout (`src/platform/package.rs`):
+icons and notification icons in the resource folder
 (macOS `Contents/Resources`, the deb's `/usr/lib/<product>`, the AppImage's
 `usr/lib/<product>`, Windows' install folder), and the CLI (`anarlog-cli`) beside
-the executable. Debug builds read icons from `apps/desktop/src-tauri/resources`.
+the executable. Debug builds read icons from `apps/desktop-gpui/packaging/resources`.
 `ANARLOG_NATIVE_RESOURCES` overrides both with one folder in the packaged layout
 (`icons/<name>.icns`, `notification-icons/`, `anarlog-cli`). The release version is
 `APP_VERSION` at build time, as for the shipping app, else Cargo's.
@@ -114,10 +114,9 @@ the app (or in `ANARLOG_NATIVE_RESOURCES`). Argmax also requires `ARGMAX_API_KEY
 Pinned tabs are restored and saved with CAS: a sandbox profile through
 `app_settings.gpui_pinned_tabs`, a channel run through shipping's `store.json`
 `desktop.PinnedTabs`. Malformed persisted pin data disables pin writes.
-Title/editor/product drafts gate navigation and quit. Like shipping, closing the
-main window (or the application-menu Quit) hides it and the app keeps running in
-the tray; the first ⌘Q only shows the quit overlay. A second ⌘Q (or ⌘⇧Q) or a
-confirmed tray "Quit Completely…" quits through the drain: it flushes all note
+Title/editor/product drafts gate navigation and quit. Closing the main window
+hides it and the app keeps running in the tray; Quit (⌘Q / Ctrl+Q, the app
+menu, or the tray) quits immediately through the drain: it flushes all note
 windows, stops/finalizes capture and awaits runtime drain. Failed saves retain
 drafts and keep windows open. OS-forced termination remains outside this
 guarantee; GPUI's generic shutdown callback has a 100 ms timeout.
@@ -139,17 +138,14 @@ move ahead. The repository workspace and its lockfile are unchanged.
 
 ## Package
 
-`packaging/bundle.py` runs Tauri's bundler (`tauri bundle`, the `@tauri-apps/cli`
-in `apps/desktop`) over a prebuilt release binary. The Tauri project is still
-`apps/desktop/src-tauri`, with the same `--config` files as `desktop_cd.yaml`, so the
-bundle ID, executable name, Info.plist, entitlements, resources, sidecars, DMG/NSIS/deb/
-AppImage layout, signing, notarization and updater artifacts come from shipping's
-configuration. `packaging/tauri.gpui.json` holds the only differences: GPUI's Linux
-runtime dependencies and no WebView2 installer on Windows.
+`packaging/bundle.py` packages a prebuilt release binary directly with native platform
+packagers (`hdiutil`/`codesign` on macOS, `dpkg-deb`/`appimagetool` on Linux, `makensis`
+on Windows) using the GPUI-owned configs in `packaging/config/desktop.conf*.json` and
+resources in `packaging/`.
 
 ```sh
 # Stage the sidecars as desktop_cd.yaml does: `cargo xtask prepare-binaries` for the
-# CLI and Chrome host; on macOS also check-permissions (built by shipping's build.rs).
+# CLI and Chrome host.
 # The channel is compiled in; keep it the one you bundle, which verify checks.
 ANARLOG_CHANNEL=staging APP_VERSION=1.5.0-dev.1+abc1234 cargo build --locked --release \
   --target aarch64-apple-darwin
@@ -180,10 +176,10 @@ commands to the package types it names.
 
 ## Updates
 
-A channel build updates itself as shipping does (`src/platform/updater.rs`). Its feed URL and
-signing key are shipping's `plugins.updater` for the channel, compiled in from the same
-`tauri.conf` files CD merges, with `{{target}}`, `{{arch}}` and `{{bundle_type}}` filled in as
-Tauri fills them (`darwin-aarch64`, `linux-x86_64-appimage`, `linux-x86_64-deb`,
+A channel build updates itself (`src/platform/updater.rs`). Its feed URL and
+signing key are compiled in from the channel `desktop.conf*.json` configs in
+`apps/desktop-gpui/packaging/config/`, with `{{target}}`, `{{arch}}` and `{{bundle_type}}`
+filled in (`darwin-aarch64`, `linux-x86_64-appimage`, `linux-x86_64-deb`,
 `windows-x86_64-nsis`). Stable and nightly have a feed; dev and staging have none, as in
 shipping. A `--profile` run of a channel build doesn't update the package it shares.
 `ANARLOG_NATIVE_UPDATE_URL` replaces the feed for rehearsals (also in a `--profile` run); the
@@ -203,7 +199,7 @@ Installing pauses writers and quits through the drain into the new version:
   as in shipping, and no previous copy is kept. The executable path started at launch
   relaunches as the old process quits.
 - AppImage: replaces `$APPIMAGE` the same way and relaunches it.
-- deb: shipping's deb update (`plugins/updater2/src/deb.rs`). An unprivileged
+- deb: deb package update (`src/platform/updater/deb.rs`). An unprivileged
   `apt-get --simulate` refuses an update whose dependencies apt can't install before any
   password prompt; then `apt-get install --no-remove --no-install-recommends` of the
   downloaded deb runs through `pkexec`, else `sudo -S` with a zenity or kdialog password, else
@@ -307,14 +303,19 @@ must retain the dirty draft and expose reload/merge recovery.
 
 ## Visual direction
 
-The native app is intentionally sharper than shipping, like the web app: every corner is
-square (buttons, inputs, menus, dialogs, chips, toggles, avatars, dots and painted shapes),
-and motion is near-instant. Functional transitions, such as a toast entering or leaving,
-the chat panel's reveal and the quit overlay's fade, take 70 ms with linear easing;
-decorative reveals are gone. Continuous indicators (spinners, audio meters, the recording
-pulse and progress) keep their timing. `clippy.toml` disallows GPUI's rounding helpers and
-painted corner radii. The shipping desktop app keeps its rounded look, so parity
-comparisons judge layout, copy and behavior, not radii or easing.
+The native app uses calibrated, consistent corner radii from `ui::theme::radius` (`XS` 2 px,
+`SM` 4 px, `MD` 6 px, `LG` 8 px, `XL` 12 px, `FULL` pill/circle) while leaving full-window
+roots, split-pane dividers, edge-to-edge banners, and hairlines sharp. Single-line interactive
+controls (buttons, icon buttons, single-line inputs/search, selects, segmented controls,
+chips/badges, collapsed chat bar) and single-line nav/menu rows use `radius::FULL`
+(pills/circles), while containers (cards, popovers, dialogs, textareas, multi-line rows) keep
+calibrated rounded-rectangle radii (`SM`–`XL`). `clippy.toml` disallows GPUI's uncalibrated
+Tailwind rounding shortcuts (`rounded_sm`, `rounded_md`, etc.) so rounded surfaces go through
+`ui::theme::radius`. Motion remains near-instant: functional transitions, such as a toast
+entering or leaving and the chat panel's reveal, take 70 ms with linear easing; decorative
+reveals are gone. Continuous indicators (spinners, audio meters, the recording pulse and
+progress) keep their timing. Parity comparisons judge layout, copy and behavior, not exact web
+radii or easing.
 
 ## Visual parity
 
@@ -346,13 +347,13 @@ implementation lanes. Their shared wiring now lives in the host modules above.
 
 ### Path ownership
 
-| Owner | Exclusive paths |
-| --- | --- |
-| Workspace | `apps/desktop-gpui/src/workspace/**` |
-| Editor | `apps/desktop-gpui/src/editor/**` |
-| Meeting | `apps/desktop-gpui/src/meeting/**` |
-| Product | `apps/desktop-gpui/src/product/**` |
-| Runtime | `apps/desktop-gpui/runtime/**`, `apps/desktop-gpui/src/runtime_bridge.rs`, `apps/desktop-gpui/src/platform/**` |
+| Owner            | Exclusive paths                                                                                                                                                                        |
+| ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Workspace        | `apps/desktop-gpui/src/workspace/**`                                                                                                                                                   |
+| Editor           | `apps/desktop-gpui/src/editor/**`                                                                                                                                                      |
+| Meeting          | `apps/desktop-gpui/src/meeting/**`                                                                                                                                                     |
+| Product          | `apps/desktop-gpui/src/product/**`                                                                                                                                                     |
+| Runtime          | `apps/desktop-gpui/runtime/**`, `apps/desktop-gpui/src/runtime_bridge.rs`, `apps/desktop-gpui/src/platform/**`                                                                         |
 | Final integrator | Root/shared manifests and lockfiles, all CI, `apps/desktop-gpui/{Cargo.toml,build.rs,README.md,scripts/**,assets/**}`, `src/{main.rs,lib.rs,contracts.rs,ui/**}`, `runtime/Cargo.toml` |
 
 Workspace can create `workspace/theme.rs` for application-specific layout or
@@ -368,14 +369,13 @@ Imports below are public from the `desktop_gpui` and `desktop_runtime` libraries
 
 ```rust,ignore
 use desktop_gpui::contracts::{
-    LaneContext, EditorInit, EditorEvent, MeetingIntent, MeetingEvent,
-    ProductRoute, ProductEvent, WorkspaceEvent,
+    EditorEvent, EditorInit, LaneContext, MeetingEvent, MeetingIntent, ProductEvent, ProductRoute,
+    WorkspaceEvent,
 };
 use desktop_runtime::{
-    RuntimeHandle, Profile, Reply, Services, CancellationToken, Generation,
-    SessionId, DocumentId, HumanId, AttachmentId,
-    SessionSummary, LibraryQuery, LibraryPage, OpenSession, DocumentSnapshot,
-    RenameSession, SaveDocument, LoadState, ServiceError, QueryWatch,
+    AttachmentId, CancellationToken, DocumentId, DocumentSnapshot, Generation, HumanId,
+    LibraryPage, LibraryQuery, LoadState, OpenSession, Profile, QueryWatch, RenameSession, Reply,
+    RuntimeHandle, SaveDocument, ServiceError, Services, SessionId, SessionSummary,
 };
 ```
 
@@ -417,13 +417,13 @@ Subscribe with `cx.subscribe` and retain the `Subscription`.
 Workspace also implements `Focusable`; use its focus handle for
 `EditorInit::return_focus`.
 
-| Lane | Public constructor |
-| --- | --- |
+| Lane      | Public constructor                                                                       |
+| --------- | ---------------------------------------------------------------------------------------- |
 | Workspace | `workspace::WorkspaceView::new(LaneContext, Reply<()>, &mut Window, &mut Context<Self>)` |
-| Editor | `editor::EditorPane::new(LaneContext, EditorInit, &mut Window, &mut Context<Self>)` |
-| Meeting | `meeting::MeetingPane::new(LaneContext, MeetingIntent, &mut Window, &mut Context<Self>)` |
-| Product | `product::ProductPane::new(LaneContext, ProductRoute, &mut Window, &mut Context<Self>)` |
-| Runtime | `runtime_bridge::start(Profile) -> std::io::Result<(RuntimeHandle, Reply<()>)>` |
+| Editor    | `editor::EditorPane::new(LaneContext, EditorInit, &mut Window, &mut Context<Self>)`      |
+| Meeting   | `meeting::MeetingPane::new(LaneContext, MeetingIntent, &mut Window, &mut Context<Self>)` |
+| Product   | `product::ProductPane::new(LaneContext, ProductRoute, &mut Window, &mut Context<Self>)`  |
+| Runtime   | `runtime_bridge::start(Profile) -> std::io::Result<(RuntimeHandle, Reply<()>)>`          |
 
 The integrator starts the runtime once, gives the readiness reply only to
 workspace, and clones `LaneContext` into every other pane.
@@ -468,9 +468,9 @@ workspace, and clones `LaneContext` into every other pane.
 
 ### Assets and theme
 
-`build.rs` derives all HSL colors from
-`packages/design-system/src/tokens.css`; the radius token is unused (see Visual
-direction). The CSS RGBA keyboard-shadow tokens are not yet native shadow primitives.
+`build.rs` derives all HSL colors from `packages/design-system/src/tokens.css`, while
+`ui::theme::radius` provides the native semantic corner-radius scale (see Visual direction).
+The CSS RGBA keyboard-shadow tokens are not yet native shadow primitives.
 `ui::theme::UiFonts` uses San Francisco and SF Mono on macOS (shipping's `system-ui`
 and `ui-monospace`), and `Segoe UI` or Linux `sans-serif` elsewhere. Use
 `ui::theme::MEDIUM` for `font-medium`: font-kit reads SF's Medium face as weight 530.
@@ -487,7 +487,7 @@ an unrelated icon family or replace the repository font policy.
 
 ## Verification and remaining gates
 
-From `apps/desktop-gpui` (matches `.github/workflows/gpui_ci.yaml`):
+From `apps/desktop-gpui` (matches `.github/workflows/desktop_ci.yaml`):
 
 ```sh
 cargo fmt --check

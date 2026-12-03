@@ -49,7 +49,7 @@ impl StoredTemplate {
     }
 }
 
-fn decode_sections(raw: &str) -> std::result::Result<Vec<Section>, Arc<str>> {
+pub(crate) fn decode_sections(raw: &str) -> std::result::Result<Vec<Section>, Arc<str>> {
     let value = super::mutations::decode_json_text(raw)
         .map_err(|error| Arc::<str>::from(error.to_string()))?;
     let rows = value
@@ -70,7 +70,7 @@ fn decode_sections(raw: &str) -> std::result::Result<Vec<Section>, Arc<str>> {
             })?;
             let description =
                 match row.get("description") {
-                    None => "",
+                    None | Some(Value::Null) => "",
                     Some(Value::String(description)) => description,
                     _ => return Err(
                         "A stored section has an invalid description; stored data is preserved."
@@ -134,6 +134,13 @@ impl Template {
     pub fn display_title(&self) -> &str {
         match self.title.trim() {
             "" => "Untitled",
+            title => title,
+        }
+    }
+
+    pub fn localized_display_title(&self, cx: &gpui::App) -> &str {
+        match self.title.trim() {
+            "" => crate::i18n::t("Untitled", cx),
             title => title,
         }
     }
@@ -247,9 +254,17 @@ pub fn auto_format(stored: &str, default: &str) -> String {
 
 /// What saving Auto's format stores: the default saves as "" and an empty format is refused.
 pub fn stored_format(source: &str, default: &str) -> std::result::Result<String, String> {
+    stored_format_for_locale(source, default, crate::i18n::SOURCE_LOCALE)
+}
+
+pub fn stored_format_for_locale(
+    source: &str,
+    default: &str,
+    locale: &'static str,
+) -> std::result::Result<String, String> {
     let normalized = normalize_format(source);
     if normalized.is_empty() {
-        return Err("Summary format cannot be empty.".into());
+        return Err(crate::i18n::t_for(locale, "Summary format cannot be empty.").into());
     }
     let stored = if normalized == normalize_format(default) {
         String::new()
@@ -501,25 +516,42 @@ pub fn duplicate(runtime: &RuntimeHandle, source: Arc<str>) -> Result<Reply<Arc<
     })
 }
 
-/// Deletes the row and stops pointing the default selection at it.
+/// Deletes the row and stops pointing the default selection and recurring series rules at it.
 pub fn delete(runtime: &RuntimeHandle, id: Arc<str>) -> Result<Reply<()>> {
     runtime.submit(move |services| async move {
-        transaction(
-            &services.executor,
-            vec![
-                statement(
-                    "DELETE FROM templates WHERE id=?".into(),
-                    vec![json!(id)],
-                    Some(1),
-                ),
-                statement(
-                    "UPDATE app_settings SET value_json='\"\"',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id='selected_template_id' AND value_json=?".into(),
-                    vec![json!(json!(id).to_string())],
-                    None,
-                ),
-            ],
-        )
-        .await
+        let rows = services
+            .executor
+            .execute(
+                "SELECT value_json FROM app_settings WHERE id=?".into(),
+                vec![json!(super::calendar_rules::TEMPLATES_ID)],
+            )
+            .await
+            .map_err(failure)?;
+        let stored = rows.first().and_then(|row| row["value_json"].as_str());
+        let mut statements = vec![
+            statement(
+                "DELETE FROM templates WHERE id=?".into(),
+                vec![json!(id)],
+                Some(1),
+            ),
+            statement(
+                "UPDATE app_settings SET value_json='\"\"',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id='selected_template_id' AND value_json=?".into(),
+                vec![json!(json!(id).to_string())],
+                None,
+            ),
+        ];
+        if let Some(next) = super::calendar_rules::template_deleted(stored, &id) {
+            statements.push(statement(
+                "UPDATE app_settings SET value_json=?,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=? AND value_json=?".into(),
+                vec![
+                    json!(next),
+                    json!(super::calendar_rules::TEMPLATES_ID),
+                    json!(stored),
+                ],
+                Some(1),
+            ));
+        }
+        transaction(&services.executor, statements).await
     })
 }
 

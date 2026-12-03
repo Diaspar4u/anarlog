@@ -5,7 +5,10 @@ use gpui::{
 
 use super::ApplicationView;
 use crate::{
-    ui::theme::{system_font, theme},
+    ui::{
+        a11y::Accessible,
+        theme::{radius, system_font, theme},
+    },
     workspace::navigation::Route,
 };
 
@@ -21,7 +24,9 @@ enum Command {
     NewNote,
     Settings,
     Close,
+    Quit,
     Edit(&'static str),
+    Zoom(crate::zoom::Step),
     Sidebar,
     Fullscreen,
     Link(&'static str),
@@ -52,6 +57,11 @@ const MENUS: [(&str, &[Option<Entry>]); 4] = [
                 label: "Close",
                 shortcut: "Alt+F4",
                 command: Command::Close,
+            }),
+            Some(Entry {
+                label: "Quit",
+                shortcut: "Ctrl+Q",
+                command: Command::Quit,
             }),
         ],
     ),
@@ -94,6 +104,22 @@ const MENUS: [(&str, &[Option<Entry>]); 4] = [
     (
         "View",
         &[
+            Some(Entry {
+                label: "Actual Size",
+                shortcut: "Ctrl+0",
+                command: Command::Zoom(crate::zoom::Step::Reset),
+            }),
+            Some(Entry {
+                label: "Zoom In",
+                shortcut: "Ctrl++",
+                command: Command::Zoom(crate::zoom::Step::In),
+            }),
+            Some(Entry {
+                label: "Zoom Out",
+                shortcut: "Ctrl+-",
+                command: Command::Zoom(crate::zoom::Step::Out),
+            }),
+            None,
             Some(Entry {
                 label: "Hide Sidebar",
                 shortcut: "Ctrl+\\",
@@ -166,9 +192,11 @@ impl ApplicationView {
             }
             Command::Settings => self.leave_product(Route::settings("app"), cx),
             Command::Close => self.close_main(window, cx),
+            Command::Quit => self.quit_now(window, cx),
             Command::Edit(key) => window.defer(cx, move |window, cx| {
                 window.dispatch_keystroke(Keystroke::parse(key).expect("menu shortcut"), cx);
             }),
+            Command::Zoom(step) => crate::zoom::apply(step, cx),
             Command::Sidebar => self
                 .workspace
                 .update(cx, |view, cx| view.toggle_sidebar(cx)),
@@ -183,7 +211,7 @@ impl ApplicationView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if cfg!(target_os = "macos") {
+        if !self.has_window_chrome() {
             return false;
         }
         let key = &event.keystroke;
@@ -255,6 +283,7 @@ impl ApplicationView {
                     .ml_2()
                     .size(px(28.))
                     .id("title-sidebar")
+                    .rounded(radius::FULL)
                     .flex()
                     .items_center()
                     .justify_center()
@@ -274,10 +303,14 @@ impl ApplicationView {
             )
             .child(div().ml_2().flex().children(MENUS.iter().enumerate().map(
                 |(index, (label, _))| {
+                    let label = crate::i18n::t_resolved(label, cx);
                     div()
                         .id(("application-menu", index))
+                        .a11y_button(label.text)
+                        .a11y_language(label.locale)
                         .w(px(46.))
                         .h(px(28.))
+                        .rounded(radius::FULL)
                         .flex()
                         .items_center()
                         .justify_center()
@@ -302,7 +335,7 @@ impl ApplicationView {
                                 this.open_menu(index, window, cx);
                             }
                         }))
-                        .child(*label)
+                        .child(label.text)
                 },
             )))
             .child(
@@ -311,11 +344,15 @@ impl ApplicationView {
                     .h_full()
                     .min_w(px(16.))
                     .id("window-drag")
+                    .debug_selector(|| "window-drag".into())
                     .on_mouse_down(MouseButton::Left, |event, window, _| {
                         if event.click_count == 2 {
                             crate::platform::windows::toggle_maximize(window);
                         } else {
+                            #[cfg(not(test))]
                             window.start_window_move();
+                            #[cfg(test)]
+                            let _ = window;
                         }
                     }),
             )
@@ -323,9 +360,12 @@ impl ApplicationView {
                 ["Minimize", "Maximize", "Close"]
                     .into_iter()
                     .enumerate()
-                    .map(|(index, label)| {
+                    .map(|(index, id)| {
+                        let label = crate::i18n::t_resolved(id, cx);
                         div()
-                            .id(label)
+                            .id(id)
+                            .a11y_button(label.text)
+                            .a11y_language(label.locale)
                             .w(px(46.))
                             .h_full()
                             .flex_shrink_0()
@@ -371,6 +411,7 @@ impl ApplicationView {
     pub(super) fn title_menu(&self, window: &Window, cx: &Context<Self>) -> Option<AnyElement> {
         let menu = self.chrome.menu?;
         let colors = theme(window);
+        let menu_title = crate::i18n::t_resolved(MENUS[menu].0, cx);
         Some(
             deferred(
                 anchored()
@@ -379,8 +420,14 @@ impl ApplicationView {
                     .child(
                         div()
                             .id("application-menu-popup")
+                            .debug_selector(move || {
+                                format!("application-menu-{}", MENUS[menu].0.to_ascii_lowercase())
+                            })
+                            .a11y_group(gpui::Role::Menu, menu_title.text)
+                            .a11y_language(menu_title.locale)
                             .w(px(224.))
                             .p_1()
+                            .rounded(radius::LG)
                             .border_1()
                             .border_color(colors.border)
                             .bg(colors.card)
@@ -412,17 +459,23 @@ impl ApplicationView {
                                         .into_any_element();
                                 };
                                 let command = entry.command;
-                                let label = if matches!(command, Command::Sidebar)
-                                    && !self.workspace.read(cx).sidebar_expanded()
-                                {
-                                    "Show Sidebar"
-                                } else {
-                                    entry.label
-                                };
+                                let label = crate::i18n::t_resolved(
+                                    if matches!(command, Command::Sidebar)
+                                        && !self.workspace.read(cx).sidebar_expanded()
+                                    {
+                                        "Show Sidebar"
+                                    } else {
+                                        entry.label
+                                    },
+                                    cx,
+                                );
                                 div()
                                     .id(("application-menu-entry", index))
-                                    .px_2()
+                                    .a11y_menu_item(label.text)
+                                    .a11y_language(label.locale)
+                                    .px_3()
                                     .py(px(6.))
+                                    .rounded(radius::FULL)
                                     .flex()
                                     .items_center()
                                     .justify_between()
@@ -437,7 +490,7 @@ impl ApplicationView {
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.menu_command(command, window, cx)
                                     }))
-                                    .child(label)
+                                    .child(label.text)
                                     .child(
                                         div()
                                             .text_xs()

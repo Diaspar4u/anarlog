@@ -1,8 +1,8 @@
-> **Note:** The team is now building **[char](https://char.com)**. The **anarlog** community application remains open-source, MIT-licensed, and maintained as the local-first meeting notetaker in this repo. Source-visible enterprise components are commercially licensed.
+> **Dual-product note:** **anarlog** is actively developed and commercially supported as Fastrepl's open-source, local-first meeting notetaker (MIT community client + commercially licensed Enterprise controls and customer-hosted capture). **[char](https://char.com)** is Fastrepl's separate AI todo notepad product.
 
 <div align="center">
 
-<img width="110" src="apps/desktop/src-tauri/icons/stable/128x128@2x.png" alt="anarlog icon" />
+<img width="110" src="apps/desktop-gpui/packaging/icons/stable/128x128@2x.png" alt="anarlog icon" />
 
 <h1>anarlog</h1>
 
@@ -14,6 +14,10 @@
 
 <p>
     <a href="https://anarlog.so">Website</a>
+    &nbsp;•&nbsp;
+    <a href="https://anarlog.so/eu">EU &amp; GDPR</a>
+    &nbsp;•&nbsp;
+    <a href="https://anarlog.so/security">Security</a>
     &nbsp;•&nbsp;
     <a href="https://docs.anarlog.so">Docs</a>
     &nbsp;•&nbsp;
@@ -69,7 +73,7 @@ anarlog keeps audio transcription separate from the language model used for summ
 
 | Stage                                       | App setting       | Anarlog Cloud                                                                                                                                            | Local or bring your own                                                                   |
 | ------------------------------------------- | ----------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
-| Audio → transcript                          | **Transcription** | Managed **Pro (Cloud)** prefers Soniox 5 for live and batch transcription, with eligible fallbacks based on language and mode. | Soniqo or Apple Speech when available, or your selected transcription provider and model  |
+| Audio → transcript                          | **Transcription** | Managed **Pro (Cloud)** prefers Soniox 6 for live and batch transcription, with Deepgram Nova 3 as primary fallback and other eligible fallbacks based on language and mode. | Soniqo or Apple Speech when available, or your selected transcription provider and model  |
 | Transcript + memo → summary, title, or chat | **Intelligence**  | Managed **Auto** (also shown as Pro (Cloud)) currently uses the latest Claude Sonnet alias through OpenRouter.                                           | Your selected API, subscription, OpenAI-compatible server, or eligible Apple Intelligence |
 
 The active provider and model are always visible under **Settings → Transcription** and **Settings → Intelligence**. Read [Models and providers](https://docs.anarlog.so/models-and-providers) for the current routes, local model list, and privacy boundaries.
@@ -87,25 +91,24 @@ Product docs live at [docs.anarlog.so](https://docs.anarlog.so). To build the de
 
 | Path               | What lives there                                                                           |
 | ------------------ | ------------------------------------------------------------------------------------------ |
-| `apps/desktop`     | Tauri v2 desktop app: React and TypeScript UI, Rust backend                                |
-| `apps/web`         | anarlog.so website, account portal, and shared-note pages; not the desktop notepad         |
-| `apps/api`         | Optional hosted services for AI, sync, sharing, and integrations                           |
-| `apps/cli`         | Local CLI and MCP server                                                                   |
-| `apps/mobile`      | iOS and Android client, available as a beta through TestFlight and Google Play             |
-| `apps/stripe`      | Billing integration                                                                        |
-| `apps/watch/apple` | watchOS companion source built with the mobile app                                         |
-| `plugins/*`        | Tauri capabilities such as local STT, database access, calendar, export, and notifications |
-| `crates/*`         | Rust libraries for audio capture, transcription, diarization, storage, and services        |
-| `packages/*`       | Shared TypeScript packages for the editor, database, UI, and plugin SDK                    |
-| `supabase/`        | Hosted authentication, sharing, sync, billing, and Cloud API data                          |
-| `skills/anarlog`   | Published agent skill for the CLI and MCP server                                           |
-| `enterprise/`      | Source-visible enterprise components, commercially licensed                                |
+| `apps/desktop-gpui` | Native Rust desktop app built on GPUI                                                      |
+| `apps/web`          | anarlog.so website, account portal, and shared-note pages; not the desktop notepad         |
+| `apps/api`          | Optional hosted services for AI, sync, sharing, and integrations                           |
+| `apps/cli`          | Local CLI and MCP server                                                                   |
+| `apps/mobile`       | iOS and Android client, available as a beta through TestFlight and Google Play             |
+| `apps/stripe`       | Billing integration                                                                        |
+| `apps/watch/apple`  | watchOS companion source built with the mobile app                                         |
+| `crates/*`          | Rust libraries for audio capture, transcription, diarization, storage, and services        |
+| `packages/*`        | Shared TypeScript packages for the editor, mobile DB runtime, Supabase helpers, and UI     |
+| `supabase/`         | Hosted authentication, sharing, sync, billing, and Cloud API data                          |
+| `skills/anarlog`    | Published agent skill for the CLI and MCP server                                           |
+| `enterprise/`       | Source-visible enterprise components, commercially licensed                                |
 
 ## Local development
 
 The local-first desktop app and website start without secrets. Hosted AI, CloudSync, authentication, billing, and connected integrations need their optional local services and configuration.
 
-You need Node.js 22 or later, pnpm 11.1.1, Rust 1.94.0, [process-compose](https://f1bonacc1.github.io/process-compose/installation/) 1.122.0 or later (`brew install process-compose` on macOS), and the [Tauri v2 system dependencies](https://v2.tauri.app/start/prerequisites/). Apple Silicon Macs also need Xcode with its Metal Toolchain component to compile the MLX shader library (Xcode 26 and later: `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild -downloadComponent MetalToolchain`); the Command Line Tools alone are not enough. On Debian or Ubuntu, the repository can install the required toolchains and system packages:
+You need Node.js 22 or later, pnpm 11.1.1, Rust (`rust-toolchain.toml` for the root workspace and `apps/desktop-gpui/rust-toolchain.toml` for the desktop app), and [process-compose](https://f1bonacc1.github.io/process-compose/installation/) 1.122.0 or later (`brew install process-compose` on macOS). Apple Silicon Macs also need Xcode with its Metal Toolchain component to compile the MLX shader library (Xcode 26 and later: `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild -downloadComponent MetalToolchain`); the Command Line Tools alone are not enough. On Debian or Ubuntu, the repository can install the required toolchains and system packages:
 
 ```bash
 bash scripts/setup-linux.sh
@@ -128,9 +131,9 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md) for backend setup, process controls, val
 
 **anarlog** started as **Hyprnote**, then briefly used the **char** name.
 
-We later split the work into two projects. **[char](https://char.com)** is the team's current productivity app. **anarlog** is this open-source, local-first meeting notetaker.
+We later split the work into two products: **[char](https://char.com)** is Fastrepl's agentic todo notepad, and **anarlog** is Fastrepl's open-source, local-first meeting notetaker.
 
-This repository is not the current char codebase, and anarlog is not being retired. Its community application stays MIT-licensed, forkable, buildable from source, and built for local notes you control.
+This repository is actively maintained and commercially supported for teams and enterprises (see [Enterprise](https://anarlog.so/enterprise) and [EU & GDPR](https://anarlog.so/eu)). Its community application stays MIT-licensed, forkable, buildable from source, and built for local notes you control.
 
 If you came here from Granola, welcome. If you came here from Hyprnote, welcome back.
 

@@ -41,9 +41,8 @@ impl Harness {
         Self::open_main(profile, runtime, ready)
     }
 
-    /// The main window over shipping data whose startup refused to open: shipping has yet to
-    /// move notes from an older storage folder.
-    pub fn refused() -> Self {
+    /// The maintained app opens a configured media vault without consolidating it into app data.
+    pub fn configured_vault() -> Self {
         desktop_gpui::platform::os::go_headless();
         let profile = tempfile::tempdir().unwrap();
         let base = profile.path().join("base");
@@ -62,11 +61,12 @@ impl Harness {
             Startup::shipping(base, "com.hyprnote.staging"),
         )
         .unwrap();
-        // A startup that wrongly opens fails the scenario's assertions instead of hanging it.
         let mut state = runtime.state();
         while matches!(*state.borrow_and_update(), RuntimeState::Starting) {
             futures::executor::block_on(state.changed()).unwrap();
         }
+        assert!(matches!(*state.borrow(), RuntimeState::Ready));
+        prepare(&runtime);
         Self::open_main(profile, runtime, ready)
     }
 

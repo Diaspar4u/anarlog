@@ -1,9 +1,0 @@
-{
-  "plugins": {
-    "updater": {
-      "endpoints": [
-        "https://raw.githubusercontent.com/Diaspar4u/anarlog/andrey/anarlog-v1.4.8/latest.json"
-      ]
-    }
-  }
-}

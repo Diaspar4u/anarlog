@@ -2,7 +2,7 @@ use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
 use anlg_listener_core::{TranscriptionMode, actors::SessionParams};
 use anlg_listener2_core::{BatchParams, BatchProvider};
-use desktop_runtime::{Result, RuntimeHandle, SessionId};
+use desktop_runtime::{Result, RuntimeHandle, ServiceError, SessionId};
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
 
@@ -66,6 +66,7 @@ pub struct ProviderServices {
     pub on_device: OnDeviceResolver,
     pub secret: SecretResolver,
     pub secret_write: super::subscription::SecretWriter,
+    pub subscription_coordinator: super::subscription::CredentialCoordinator,
 }
 
 pub struct Connection {
@@ -131,7 +132,7 @@ impl Preferences {
 pub async fn preferences(runtime: &RuntimeHandle) -> Result<Preferences> {
     runtime.submit(|services| async move {
         let rows = services.executor.execute(
-            "SELECT id, CASE WHEN length(CAST(value_json AS BLOB)) <= 524288 THEN value_json END AS value_json, length(CAST(value_json AS BLOB)) > 524288 AS oversized, 0 AS source_rank FROM app_settings WHERE id NOT LIKE 'capture_%' AND id NOT LIKE 'gpui_%' UNION ALL SELECT id, CASE WHEN length(CAST(value_json AS BLOB)) <= 524288 THEN value_json END, length(CAST(value_json AS BLOB)) > 524288, 1 FROM synced_preferences".into(),
+            "SELECT id, CASE WHEN length(CAST(value_json AS BLOB)) <= 524288 THEN value_json END AS value_json, length(CAST(value_json AS BLOB)) > 524288 AS oversized, 0 AS source_rank FROM app_settings WHERE id NOT LIKE 'capture_%' AND id NOT LIKE 'gpui_%' AND id NOT LIKE 'session_audio_retention_exempt:%' UNION ALL SELECT id, CASE WHEN length(CAST(value_json AS BLOB)) <= 524288 THEN value_json END, length(CAST(value_json AS BLOB)) > 524288, 1 FROM synced_preferences".into(),
             vec![],
         ).await.map_err(failure)?;
         let values = settings::decode(&rows)?;
@@ -264,25 +265,31 @@ impl ProviderServices {
             }
             connection.api_key = (self.secret)(kind, connection.provider.clone())
                 .await?
-                .unwrap_or_else(|| config["api_key"].as_str().unwrap_or_default().into());
+                .unwrap_or_else(|| config["api_key"].as_str().unwrap_or_default().into())
+                .trim()
+                .into();
             if connection.api_key.trim().is_empty()
-                && (matches!(kind, ProviderKind::Stt)
-                    || !matches!(
-                        connection.provider.as_str(),
-                        "ollama" | "lmstudio" | "custom" | "apple_foundation"
-                    ))
+                && ((matches!(kind, ProviderKind::Stt)
+                    && !matches!(connection.provider.as_str(), "nvidia" | "custom"))
+                    || (matches!(kind, ProviderKind::Llm)
+                        && !matches!(
+                            connection.provider.as_str(),
+                            "ollama" | "lmstudio" | "custom" | "apple_foundation"
+                        )))
             {
                 return Err(failure("Save this provider's API key in secure settings."));
             }
         }
         let url = reqwest::Url::parse(&connection.base_url)
             .map_err(|_| failure("Invalid provider URL."))?;
-        if !matches!(url.scheme(), "http" | "https")
+        let has_api_key = !connection.api_key.trim().is_empty();
+        let allow_http = crate::product::providers::is_private_network_url(&url) || !has_api_key;
+        if (url.scheme() != "https" && !(allow_http && url.scheme() == "http"))
             || !url.username().is_empty()
             || url.password().is_some()
         {
             return Err(failure(
-                "Provider URL must use HTTP(S) without embedded credentials.",
+                "Provider URL must use HTTPS, or HTTP on a local network, without embedded credentials.",
             ));
         }
         Ok(connection)
@@ -294,13 +301,34 @@ impl ProviderServices {
             .connection(&preferences, ProviderKind::Stt, false)
             .await?;
         let (memo, participants, mut keywords) = self.session_hints(session.clone()).await?;
+        let self_human_id = self
+            .runtime
+            .submit(|services| async move { super::speaker::load_self_identity(&services).await })?
+            .receive()
+            .await?
+            .human_id
+            .or(connection.self_human_id);
         keywords.extend(preferences.strings("personalization_dictionary_terms")?);
         normalize_keywords(&mut keywords);
         let retention = Retention::from_setting(preferences.value("audio_retention"))?;
+        let languages = preferences.languages()?;
+        if connection.provider == "nvidia" && languages.len() > 1 {
+            return Err(ServiceError::Unsupported(
+                "NVIDIA Speech NIM live transcription supports at most one spoken language.".into(),
+            ));
+        }
+        let mut base_url = connection.base_url;
+        if connection.provider == "nvidia"
+            && let Ok(mut parsed) = reqwest::Url::parse(&base_url)
+            && !parsed.query_pairs().any(|(key, _)| key == "provider")
+        {
+            parsed.query_pairs_mut().append_pair("provider", "nvidia");
+            base_url = parsed.into();
+        }
         let mut params = SessionParams {
             session_id: session.0.to_string(),
             retain_audio: Some(retention != Retention::Never),
-            languages: preferences.languages()?,
+            languages,
             onboarding: false,
             transcription_mode: if connection.provider == "local_file"
                 || connection.model == "local-file"
@@ -310,13 +338,15 @@ impl ProviderServices {
                 TranscriptionMode::Live
             },
             model: connection.model,
-            base_url: connection.base_url,
+            base_url,
             api_key: connection.api_key,
             keywords,
             mic_device: Some(preferences.text("microphone_device")).filter(|s| !s.is_empty()),
             participant_human_ids: participants,
-            self_human_id: connection.self_human_id,
+            self_human_id,
             speaker_assignments: Vec::new(),
+            capture_started_at_ms: None,
+            preserve_existing_archive: false,
         };
         params.transcription_mode = params.effective_transcription_mode();
         Ok(CaptureConfig {

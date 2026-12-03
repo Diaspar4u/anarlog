@@ -26,17 +26,67 @@ use crate::{
     product::account,
     ui::{
         input::{InputEvent, TextInput},
-        theme::{system_font, theme},
+        theme::{radius, system_font, theme},
     },
 };
 
 /// Local notes newest first (ties keep shipping's `created_at DESC, id`), then the viewer's
 /// shared notes that are not already a managed local note.
-pub(super) const NOTES_QUERY: &str = "SELECT kind, id, title FROM (
-    SELECT 'session' AS kind, id, substr(title,1,4096) AS title, created_at AS date, 0 AS source
+pub(super) const NOTES_QUERY: &str = "WITH base AS (
+    SELECT id, substr(title,1,4096) AS title, created_at, event_id, owner_user_id, locked,
+        CASE WHEN json_valid(event_json) THEN event_json END AS saved,
+        CASE WHEN event_id <> '' OR event_json <> '' THEN 1 ELSE 0 END AS has_event
     FROM sessions WHERE deleted_at IS NULL
+), linked AS (
+    SELECT base.*, COALESCE(
+        (SELECT e.id FROM events e WHERE e.id = base.event_id AND e.deleted_at IS NULL),
+        (SELECT e.id FROM events e
+            WHERE e.deleted_at IS NULL AND e.tracking_id_event <> ''
+                AND e.calendar_id = COALESCE(json_extract(base.saved, '$.calendar_id'), '')
+                AND e.tracking_id_event = json_extract(base.saved, '$.tracking_id')
+            ORDER BY e.started_at, e.id LIMIT 1)) AS live
+    FROM base
+), local_sessions AS (
+    SELECT linked.id, linked.title, linked.created_at, linked.has_event,
+        COALESCE(CAST(CASE WHEN live IS NULL THEN json_extract(saved, '$.started_at')
+            ELSE (SELECT started_at FROM events WHERE id = live) END AS TEXT), '') AS event_start,
+        COALESCE(CAST(CASE WHEN live IS NULL THEN json_extract(saved, '$.ended_at')
+            ELSE (SELECT ended_at FROM events WHERE id = live) END AS TEXT), '') AS event_end,
+        CASE WHEN linked.locked <> 0
+            OR EXISTS(SELECT 1 FROM session_documents d WHERE d.session_id = linked.id
+                AND d.kind <> 'note' AND d.deleted_at IS NULL)
+            OR EXISTS(SELECT 1 FROM transcripts t WHERE t.session_id = linked.id
+                AND t.deleted_at IS NULL
+                AND (trim(t.memo) <> '' OR (trim(t.words_json) <> '' AND trim(t.words_json) <> '[]')))
+            OR EXISTS(SELECT 1 FROM session_attachments a WHERE a.session_id = linked.id
+                AND a.deleted_at IS NULL)
+            OR EXISTS(SELECT 1 FROM session_participants p WHERE p.session_id = linked.id
+                AND p.source NOT IN ('auto', 'excluded')
+                AND p.human_id <> linked.owner_user_id AND p.deleted_at IS NULL)
+            OR EXISTS(SELECT 1 FROM session_tags st WHERE st.session_id = linked.id
+                AND st.deleted_at IS NULL)
+            OR EXISTS(SELECT 1 FROM app_settings ap
+                WHERE ap.id = 'capture_lifecycle_pending:' || linked.id)
+        THEN 1 ELSE 0 END AS has_related_content
+    FROM linked
+)
+SELECT kind, id, title, created_at, event_start, event_end, has_event, has_related_content, note_body, note_format FROM (
+    SELECT 'session' AS kind, s.id, s.title, s.created_at AS date, 0 AS source,
+        s.created_at, s.event_start, s.event_end, s.has_event, s.has_related_content,
+        CASE WHEN s.has_related_content = 0 THEN COALESCE(
+            (SELECT d.body FROM session_documents d
+                WHERE d.session_id = s.id AND d.kind = 'note' AND d.deleted_at IS NULL
+                ORDER BY CASE WHEN d.id = d.session_id THEN 0 ELSE 1 END, d.created_at, d.id LIMIT 1), '')
+        ELSE '' END AS note_body,
+        CASE WHEN s.has_related_content = 0 THEN COALESCE(
+            (SELECT d.body_format FROM session_documents d
+                WHERE d.session_id = s.id AND d.kind = 'note' AND d.deleted_at IS NULL
+                ORDER BY CASE WHEN d.id = d.session_id THEN 0 ELSE 1 END, d.created_at, d.id LIMIT 1), '')
+        ELSE '' END AS note_format
+    FROM local_sessions s
     UNION ALL
-    SELECT 'shared', c.share_id, substr(c.title,1,4096), c.published_at, 1
+    SELECT 'shared', c.share_id, substr(c.title,1,4096), c.published_at, 1,
+        '', '', '', 0, 1, '', ''
     FROM shared_session_cache c WHERE c.viewer_user_id = ?1
         AND NOT (c.manage_access = 1 AND EXISTS(
             SELECT 1 FROM sessions s WHERE s.id = c.session_id AND s.deleted_at IS NULL))
@@ -61,6 +111,7 @@ pub struct NotePicker {
     /// Until the stored list is read, opened notes are kept in memory and not written back.
     restored: bool,
     viewer: Option<Arc<str>>,
+    active: Option<SessionId>,
     rows: Vec<Row>,
     selected: Option<usize>,
     list: ListState,
@@ -70,6 +121,7 @@ pub struct NotePicker {
     cancel: CancellationToken,
     search_task: Option<Task<()>>,
     _subscription: Subscription,
+    _locale_subscription: Subscription,
 }
 
 impl EventEmitter<PickerEvent> for NotePicker {}
@@ -82,8 +134,9 @@ impl Focusable for NotePicker {
 
 impl NotePicker {
     pub fn new(runtime: RuntimeHandle, cx: &mut Context<Self>) -> Self {
+        let placeholder = crate::i18n::t("Search notes and pages...", cx);
         let input = cx.new(|cx| {
-            TextInput::new("Search notes and pages...", cx)
+            TextInput::new(placeholder, cx)
                 .inline()
                 .label("Search notes and pages")
         });
@@ -91,6 +144,14 @@ impl NotePicker {
             if let InputEvent::Changed = event {
                 this.refilter(false, cx);
             }
+        });
+        let locale_subscription = cx.observe_global::<crate::i18n::LocaleState>(|this, cx| {
+            let placeholder = crate::i18n::t("Search notes and pages...", cx);
+            this.input.update(cx, |input, cx| {
+                input.set_placeholder(placeholder);
+                cx.notify();
+            });
+            this.refilter(true, cx);
         });
         let mut picker = Self {
             runtime,
@@ -100,6 +161,7 @@ impl NotePicker {
             shipping: crate::shipping_store::ShippingStore::get(cx),
             restored: false,
             viewer: None,
+            active: None,
             rows: Vec::new(),
             selected: None,
             list: ListState::new(0, ListAlignment::Top, px(320.)),
@@ -108,6 +170,7 @@ impl NotePicker {
             cancel: CancellationToken::new(),
             search_task: None,
             _subscription: subscription,
+            _locale_subscription: locale_subscription,
         };
         picker.refilter(false, cx);
         picker
@@ -134,8 +197,15 @@ impl NotePicker {
         }
     }
 
-    pub fn open(&mut self, offset: Pixels, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open(
+        &mut self,
+        offset: Pixels,
+        active: Option<SessionId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.offset = offset;
+        self.active = active;
         self.input
             .update(cx, |input, cx| input.set_text(String::new(), cx));
         self.input.focus_handle(cx).focus(window, cx);
@@ -149,6 +219,9 @@ impl NotePicker {
         self.cancel = CancellationToken::new();
         let generation = self.generation.advance();
         let viewer = self.viewer.clone();
+        let active = self.active.clone();
+        let locale = crate::i18n::current_locale(cx).to_owned();
+        let now = chrono::Utc::now();
         let notes = self
             .runtime
             .read(self.cancel.clone(), move |services| async move {
@@ -159,6 +232,32 @@ impl NotePicker {
                     .map_err(failure)?;
                 Ok(rows
                     .iter()
+                    .filter(|row| {
+                        if row["kind"] == "shared" {
+                            return true;
+                        }
+                        let id = row["id"].as_str().unwrap_or_default();
+                        if active.as_ref().is_some_and(|open| open.0.as_ref() == id) {
+                            return true;
+                        }
+                        let has_content = row["has_related_content"].as_i64().unwrap_or(0) != 0
+                            || desktop_runtime::has_note_body_content(
+                                row["note_body"].as_str().unwrap_or_default(),
+                                row["note_format"].as_str().unwrap_or_default(),
+                            );
+                        !super::timeline::is_empty_past_session_fields(
+                            super::timeline::SessionActivity {
+                                title: row["title"].as_str().unwrap_or_default(),
+                                created_at: row["created_at"].as_str().unwrap_or_default(),
+                                event_start: row["event_start"].as_str().unwrap_or_default(),
+                                event_end: row["event_end"].as_str().unwrap_or_default(),
+                                has_event: row["has_event"].as_i64().unwrap_or(0) != 0,
+                                has_content,
+                            },
+                            now,
+                            &locale,
+                        )
+                    })
                     .map(|row| {
                         let id = row["id"].as_str().unwrap_or_default();
                         Note {
@@ -167,11 +266,7 @@ impl NotePicker {
                             } else {
                                 Route::Session(SessionId(id.into()))
                             },
-                            title: row["title"]
-                                .as_str()
-                                .filter(|title| !title.is_empty())
-                                .unwrap_or("Untitled")
-                                .into(),
+                            title: row["title"].as_str().unwrap_or_default().into(),
                         }
                     })
                     .collect::<Arc<[Note]>>())
@@ -242,7 +337,12 @@ impl NotePicker {
     /// selected item when it is still listed.
     fn refilter(&mut self, keep: bool, cx: &mut Context<Self>) {
         let recent = self.recent.iter().cloned().collect::<Vec<_>>();
-        let rows = search::rows(&self.notes, &recent, &self.input.read(cx).buffer.text);
+        let rows = search::rows_for_locale(
+            &self.notes,
+            &recent,
+            &self.input.read(cx).buffer.text,
+            crate::i18n::current_locale(cx),
+        );
         let key = self
             .selected
             .filter(|_| keep)
@@ -374,12 +474,14 @@ impl NotePicker {
     ) -> AnyElement {
         let colors = theme(window);
         let muted = colors.muted_foreground;
-        let (icon, title, hint, locked): (&'static str, SharedString, _, _) =
+        let (icon, title, title_locale, hint, locked): (&'static str, SharedString, _, _, _) =
             match &self.rows[index] {
                 Row::Heading { label, separator } => {
+                    let heading = crate::i18n::t_resolved(label, cx);
                     return div()
                         .id(index)
-                        .a11y_heading(*label, 3)
+                        .a11y_heading(heading.text, 3)
+                        .a11y_language(heading.locale)
                         .w_full()
                         .flex()
                         .flex_col()
@@ -396,44 +498,60 @@ impl NotePicker {
                                 .line_height(px(16.))
                                 .font_weight(crate::ui::theme::MEDIUM)
                                 .text_color(muted)
-                                .children(tracked(&label.to_uppercase(), 12., window, cx)),
+                                .children(tracked(&heading.text.to_uppercase(), 12., window, cx)),
                         )
                         .into_any_element();
                 }
                 Row::Gap => return div().h(px(6.)).into_any_element(),
-                Row::Page(page) => (
-                    page.icon,
-                    page.label.into(),
-                    search::hint(*page),
-                    account::locked(page.id, page.requires_pro, &account::current(cx)),
-                ),
-                Row::Note { note, .. } => (
-                    if matches!(note.route, Route::SharedSession(_)) {
-                        "workspace/UsersIcon.svg"
+                Row::Page(page) => {
+                    let page_label = crate::i18n::t_resolved(page.label, cx);
+                    (
+                        page.icon,
+                        SharedString::new_static(page_label.text),
+                        page_label.locale,
+                        search::hint(*page).map(|hint| crate::i18n::t(hint, cx)),
+                        account::locked(page.id, page.requires_pro, &account::current(cx)),
+                    )
+                }
+                Row::Note { note, .. } => {
+                    let (note_title, locale) = if note.title.is_empty() {
+                        let untitled = crate::i18n::t_resolved("Untitled", cx);
+                        (SharedString::new_static(untitled.text), untitled.locale)
                     } else {
-                        "workspace/FileTextIcon.svg"
-                    },
-                    note.title.clone().into(),
-                    None,
-                    false,
-                ),
+                        (note.title.clone().into(), crate::i18n::SOURCE_LOCALE)
+                    };
+                    (
+                        if matches!(note.route, Route::SharedSession(_)) {
+                            "workspace/UsersIcon.svg"
+                        } else {
+                            "workspace/FileTextIcon.svg"
+                        },
+                        note_title,
+                        locale,
+                        None,
+                        false,
+                    )
+                }
             };
+        let requires_pro = crate::i18n::t("Requires Anarlog Pro", cx);
         div()
             .id(index)
             .a11y_option(
                 if locked {
-                    SharedString::from(format!("{title}, Requires Anarlog Pro"))
+                    SharedString::from(format!("{title}, {requires_pro}"))
                 } else {
                     title.clone()
                 },
                 self.selected == Some(index),
             )
+            .a11y_language(title_locale)
             .w_full()
             .flex()
             .items_center()
             .gap_3()
             .px_3()
             .py(px(10.))
+            .rounded(radius::FULL)
             .text_size(px(14.))
             .line_height(px(20.))
             .text_color(muted)
@@ -616,11 +734,14 @@ impl Render for NotePicker {
                     .items_center()
                     .child(self.input.clone()),
             )
-            .child(
+            .child({
+                let close = crate::i18n::t_resolved("Close", cx);
                 div()
                     .id("close-open-note-dialog")
-                    .a11y_button("Close")
+                    .a11y_button(close.text)
+                    .a11y_language(close.locale)
                     .size(px(20.))
+                    .rounded(radius::FULL)
                     .flex_shrink_0()
                     .flex()
                     .items_center()
@@ -632,22 +753,25 @@ impl Render for NotePicker {
                             .size(px(12.))
                             .text_color(muted),
                     )
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(PickerEvent::Dismiss))),
-            );
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(PickerEvent::Dismiss)))
+            });
         let results = if self.rows.is_empty() {
+            let empty_text = crate::i18n::t_resolved("No results found.", cx);
             div()
                 .p_2()
-                .child(
+                .child(crate::i18n::locale_scope(
+                    "open-note-empty-locale",
+                    empty_text.locale,
                     div()
                         .id("open-note-empty")
-                        .a11y_status("No results found.", false)
+                        .a11y_status(empty_text.text, false)
                         .py_6()
                         .text_center()
                         .text_size(px(14.))
                         .line_height(px(20.))
                         .text_color(muted)
-                        .child("No results found."),
-                )
+                        .child(empty_text.text),
+                ))
                 .into_any_element()
         } else {
             // `max-h-80` around the `p-2` list.
@@ -673,13 +797,18 @@ impl Render for NotePicker {
         // GPUI follows an active descendant only inside the focused element, so a polite live
         // region reads the highlighted row instead.
         let highlighted = self.selected.and_then(|index| match &self.rows[index] {
-            Row::Page(page) => Some(SharedString::from(page.label)),
-            Row::Note { note, .. } => Some(SharedString::from(note.title.clone())),
+            Row::Page(page) => Some(crate::i18n::t_shared(page.label, cx)),
+            Row::Note { note, .. } => Some(if note.title.is_empty() {
+                crate::i18n::t_shared("Untitled", cx)
+            } else {
+                SharedString::from(note.title.clone())
+            }),
             _ => None,
         });
+        let dialog_title = crate::i18n::t_resolved("Search notes and pages...", cx);
         div()
             .id("open-note-dialog")
-            .a11y_dialog("Search notes and pages...")
+            .a11y_dialog(dialog_title.text)
             .absolute()
             .inset_0()
             .occlude()
@@ -714,6 +843,7 @@ impl Render for NotePicker {
                         div()
                             .flex()
                             .flex_col()
+                            .rounded(radius::XL)
                             .overflow_hidden()
                             .border_1()
                             .border_color(colors.border.opacity(0.8))

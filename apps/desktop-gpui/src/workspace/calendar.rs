@@ -19,12 +19,16 @@ use serde_json::{Value, json};
 
 use super::{
     calendar_accounts::{CalendarSync, SyncStatus},
-    calendar_rules::{self, RuleChange, SeriesRules},
+    calendar_rules::{self, RuleChange, SeriesRules, TemplateRuleChange},
     folder_picker::{FolderPicker, FolderPickerEvent},
     mutations::{failure, statement, transaction},
+    series_template_picker::{
+        SeriesTemplatePicker, SeriesTemplatePickerEvent, resolve_series_template,
+    },
+    templates::{self, Library as TemplateLibrary},
 };
 use crate::ui::a11y::Accessible;
-use crate::ui::theme::{Theme, monospace_font, theme};
+use crate::ui::theme::{Theme, monospace_font, radius, theme};
 
 const COMPACT_PAST_DAYS: u64 = 42;
 const COMPACT_FUTURE_DAYS: u64 = 42;
@@ -50,15 +54,6 @@ pub fn visible_columns(width: f32) -> usize {
     }
 }
 
-/// Regions whose week does not start on Monday (CLDR `firstDay` sun, sat or fri).
-const NON_MONDAY_REGIONS: &[&str] = &[
-    "AE", "AF", "AG", "AS", "BD", "BH", "BR", "BS", "BT", "BW", "BZ", "CA", "CN", "CO", "DJ", "DM",
-    "DO", "DZ", "EG", "ET", "GT", "GU", "HK", "HN", "ID", "IL", "IN", "IQ", "IR", "JM", "JO", "JP",
-    "KE", "KH", "KR", "KW", "LA", "LY", "MH", "MM", "MO", "MT", "MV", "MX", "MZ", "NI", "NP", "OM",
-    "PA", "PE", "PH", "PK", "PR", "PT", "PY", "QA", "SA", "SD", "SG", "SV", "SY", "TH", "TT", "TW",
-    "UM", "US", "VE", "VI", "WS", "YE", "ZA", "ZW",
-];
-
 /// The first weekday (0 = Sunday, 1 = Monday) for the `week_start` setting, resolved like
 /// shipping's `useWeekStartsOn`: an explicit choice wins; otherwise Monday only where the
 /// system locale's week starts on Monday.
@@ -66,20 +61,7 @@ pub fn week_start(preference: &str, locale: Option<&str>) -> u8 {
     match preference {
         "monday" => 1,
         "sunday" => 0,
-        _ => {
-            let region = locale.and_then(|locale| {
-                locale.split(['-', '_']).skip(1).find(|part| {
-                    part.len() == 2 && part.chars().all(|char| char.is_ascii_alphabetic())
-                })
-            });
-            region.map_or(0, |region| {
-                u8::from(
-                    !NON_MONDAY_REGIONS
-                        .iter()
-                        .any(|other| other.eq_ignore_ascii_case(region)),
-                )
-            })
-        }
+        _ => u8::from(crate::product::locale::week_start_for_locale(locale) == "monday"),
     }
 }
 
@@ -110,6 +92,10 @@ pub fn compact_days(start: NaiveDate) -> Vec<NaiveDate> {
 
 fn weekend(day: NaiveDate) -> bool {
     matches!(day.weekday(), chrono::Weekday::Sat | chrono::Weekday::Sun)
+}
+
+fn is_weekend_weekday_index(weekday_index: usize) -> bool {
+    matches!(weekday_index % 7, 0 | 6)
 }
 
 /// How many chips fit in a day cell, reserving a row for "+N more" when some are hidden.
@@ -240,9 +226,9 @@ impl CalendarItem {
         }
     }
 
-    fn title(&self) -> SharedString {
+    fn title(&self, cx: &App) -> SharedString {
         if self.title.trim().is_empty() {
-            "Busy".into()
+            crate::i18n::t_shared("Busy", cx)
         } else {
             SharedString::from(self.title.clone())
         }
@@ -289,6 +275,7 @@ pub struct CalendarPage {
     pub items: Arc<[CalendarItem]>,
     pub overflow: bool,
     pub rules: Arc<SeriesRules>,
+    pub templates: Arc<TemplateLibrary>,
 }
 
 fn field(row: &Value, key: &str) -> Arc<str> {
@@ -298,27 +285,102 @@ fn field(row: &Value, key: &str) -> Arc<str> {
         .into()
 }
 
-const ITEM_QUERY: &str = "SELECT 0 AS note, e.id, substr(e.title,1,4096) AS title, e.started_at AS start,
-        e.ended_at AS end, e.is_all_day AS all_day, COALESCE(c.color,'') AS color,
-        substr(e.location,1,4096) AS location, substr(e.meeting_link,1,4096) AS meeting_link,
-        substr(e.description,1,16384) AS description,
-        (SELECT s.id FROM sessions s WHERE s.event_id = e.id AND s.deleted_at IS NULL ORDER BY s.created_at,s.id LIMIT 1) AS session_id,
-        COALESCE((SELECT s.folder_path FROM sessions s WHERE s.event_id = e.id AND s.deleted_at IS NULL ORDER BY s.created_at,s.id LIMIT 1),'') AS folder,
-        e.recurrence_series_id AS series, e.tracking_id_event AS tracking
-    FROM events e LEFT JOIN calendars c ON c.id = e.calendar_id AND c.deleted_at IS NULL
-    WHERE e.deleted_at IS NULL AND e.started_at >= ?1 AND e.started_at < ?2
-        AND NOT EXISTS(
-            SELECT 1 FROM app_settings a,
-                json_each(CASE WHEN json_valid(a.value_json) AND json_type(a.value_json) = 'array' THEN a.value_json ELSE '[]' END) ignored
-            WHERE (a.id = 'ignored_events' AND json_extract(ignored.value,'$.tracking_id') = e.tracking_id_event)
-                OR (a.id = 'ignored_recurring_series' AND json_extract(ignored.value,'$.id') = e.recurrence_series_id)
-        )
+const ITEM_QUERY: &str = "WITH visible_events AS MATERIALIZED (
+        SELECT e.id, e.calendar_id, e.tracking_id_event, e.provider,
+            substr(e.title,1,4096) AS title, e.started_at AS start, e.ended_at AS end,
+            e.is_all_day AS all_day, COALESCE(c.color,'') AS color,
+            substr(e.location,1,4096) AS location, substr(e.meeting_link,1,4096) AS meeting_link,
+            substr(e.description,1,16384) AS description, e.recurrence_series_id AS series,
+            COALESCE(
+                (SELECT s.id FROM sessions s
+                 WHERE s.event_id = e.id AND s.deleted_at IS NULL
+                 ORDER BY s.created_at, s.id LIMIT 1),
+                (SELECT s.id FROM sessions s
+                 LEFT JOIN events linked_event ON linked_event.id = s.event_id
+                 LEFT JOIN calendars linked_cal ON linked_cal.id = COALESCE(
+                     NULLIF(linked_event.calendar_id, ''),
+                     CASE WHEN json_valid(s.event_json)
+                         THEN NULLIF(json_extract(s.event_json, '$.calendar_id'), '')
+                     END,
+                     ''
+                 )
+                 WHERE s.deleted_at IS NULL
+                     AND s.external_event_id <> ''
+                     AND e.tracking_id_event <> ''
+                     AND s.external_provider = e.provider
+                     AND s.external_event_id = e.tracking_id_event
+                     AND (
+                         (e.calendar_id <> '' AND COALESCE(
+                             NULLIF(linked_event.calendar_id, ''),
+                             CASE WHEN json_valid(s.event_json)
+                                 THEN NULLIF(json_extract(s.event_json, '$.calendar_id'), '')
+                             END,
+                             ''
+                         ) = e.calendar_id)
+                         OR (
+                             COALESCE(c.tracking_id_calendar, '') <> ''
+                             AND COALESCE(
+                                 CASE WHEN json_valid(s.event_json)
+                                     THEN NULLIF(json_extract(s.event_json, '$.tracking_id_calendar'), '')
+                                 END,
+                                 CASE WHEN linked_cal.provider = e.provider
+                                     THEN NULLIF(linked_cal.tracking_id_calendar, '')
+                                 END,
+                                 ''
+                             ) = c.tracking_id_calendar
+                         )
+                     )
+                 ORDER BY s.created_at, s.id LIMIT 1)
+            ) AS resolved_session_id
+        FROM events e LEFT JOIN calendars c ON c.id = e.calendar_id AND c.deleted_at IS NULL
+        WHERE e.deleted_at IS NULL AND e.started_at >= ?1 AND e.started_at < ?2
+            AND NOT EXISTS(
+                SELECT 1 FROM app_settings a,
+                    json_each(CASE WHEN json_valid(a.value_json) AND json_type(a.value_json) = 'array' THEN a.value_json ELSE '[]' END) ignored
+                WHERE a.id IN ('ignored_events', 'ignored_recurring_series')
+                    AND ((a.id = 'ignored_events' AND json_extract(ignored.value,'$.tracking_id') = e.tracking_id_event)
+                        OR (a.id = 'ignored_recurring_series' AND json_extract(ignored.value,'$.id') = e.recurrence_series_id))
+            )
+    )
+    SELECT 0 AS note, ve.id, ve.title, ve.start, ve.end, ve.all_day, ve.color,
+        ve.location, ve.meeting_link, ve.description,
+        ve.resolved_session_id AS session_id,
+        COALESCE(linked.folder_path, '') AS folder,
+        ve.series, ve.tracking_id_event AS tracking
+    FROM visible_events ve
+    LEFT JOIN sessions linked ON linked.id = ve.resolved_session_id
     UNION ALL
     SELECT 1, s.id, substr(s.title,1,4096), s.created_at, '', 0, '', '', '', '', s.id, s.folder_path, '', ''
     FROM sessions s
     WHERE s.deleted_at IS NULL AND s.title <> '' AND s.event_json = ''
-        AND NOT EXISTS(SELECT 1 FROM events e WHERE e.id = s.event_id AND e.deleted_at IS NULL)
         AND s.created_at >= ?1 AND s.created_at < ?2
+        AND (
+            s.event_id = ''
+            OR NOT EXISTS(SELECT 1 FROM events e WHERE e.id = s.event_id AND e.deleted_at IS NULL)
+        )
+        AND (
+            s.event_id = ''
+            OR s.external_event_id = ''
+            OR s.external_provider = ''
+            OR NOT EXISTS(
+                SELECT 1 FROM events e
+                LEFT JOIN calendars c ON c.id = e.calendar_id AND c.deleted_at IS NULL
+                JOIN events linked_event ON linked_event.id = s.event_id
+                LEFT JOIN calendars linked_cal ON linked_cal.id = linked_event.calendar_id
+                WHERE e.deleted_at IS NULL
+                    AND e.tracking_id_event <> ''
+                    AND e.provider = s.external_provider
+                    AND e.tracking_id_event = s.external_event_id
+                    AND (
+                        (e.calendar_id <> '' AND linked_event.calendar_id = e.calendar_id)
+                        OR (
+                            COALESCE(c.tracking_id_calendar, '') <> ''
+                            AND linked_cal.provider = e.provider
+                            AND COALESCE(linked_cal.tracking_id_calendar, '') = c.tracking_id_calendar
+                        )
+                    )
+            )
+        )
     ORDER BY start, id LIMIT 1001";
 
 /// Stored timestamps are UTC, so the query is padded by a day on each side and the
@@ -347,6 +409,11 @@ pub fn load_calendar(
             .execute(calendar_rules::QUERY.into(), vec![])
             .await
             .map_err(failure)?;
+        let templates = services
+            .executor
+            .execute(templates::LIBRARY_SQL.into(), vec![])
+            .await
+            .map_err(failure)?;
         let items = rows
             .iter()
             .take(MAX_ITEMS)
@@ -373,11 +440,684 @@ pub fn load_calendar(
             items,
             overflow: rows.len() > MAX_ITEMS,
             rules: Arc::new(SeriesRules::from_rows(&rules)),
+            templates: Arc::new(templates::decode_library(&templates)),
         })
     })
 }
 
 pub struct CalendarOpen(pub SessionId);
+
+async fn resolve_event_session(
+    executor: &anlg_db_execute::DbExecutor,
+    event_id: &str,
+    tracking: &str,
+    provider: &str,
+    calendar_id: &str,
+    calendar_tracking_id: &str,
+) -> Result<Option<SessionId>> {
+    let rows = executor
+        .execute(
+            "SELECT id FROM (
+                SELECT s.id, 0 AS priority, s.created_at FROM sessions s
+                WHERE s.deleted_at IS NULL AND s.event_id = ?1
+                UNION ALL
+                SELECT s.id, 1 AS priority, s.created_at FROM sessions s
+                LEFT JOIN events linked_event ON linked_event.id = s.event_id
+                LEFT JOIN calendars linked_cal ON linked_cal.id = COALESCE(
+                    NULLIF(linked_event.calendar_id, ''),
+                    CASE WHEN json_valid(s.event_json)
+                        THEN NULLIF(json_extract(s.event_json, '$.calendar_id'), '')
+                    END,
+                    ''
+                )
+                WHERE s.deleted_at IS NULL
+                    AND s.external_event_id <> ''
+                    AND ?2 <> ''
+                    AND s.external_event_id = ?2
+                    AND s.external_provider = ?3
+                    AND (
+                        (?4 <> '' AND COALESCE(
+                            NULLIF(linked_event.calendar_id, ''),
+                            CASE WHEN json_valid(s.event_json)
+                                THEN NULLIF(json_extract(s.event_json, '$.calendar_id'), '')
+                            END,
+                            ''
+                        ) = ?4)
+                        OR (
+                            ?5 <> ''
+                            AND COALESCE(
+                                CASE WHEN json_valid(s.event_json)
+                                    THEN NULLIF(json_extract(s.event_json, '$.tracking_id_calendar'), '')
+                                END,
+                                CASE WHEN linked_cal.provider = ?3
+                                    THEN NULLIF(linked_cal.tracking_id_calendar, '')
+                                END,
+                                ''
+                            ) = ?5
+                        )
+                    )
+            ) ORDER BY priority, created_at, id LIMIT 1"
+                .into(),
+            vec![
+                json!(event_id),
+                json!(tracking),
+                json!(provider),
+                json!(calendar_id),
+                json!(calendar_tracking_id),
+            ],
+        )
+        .await
+        .map_err(failure)?;
+    Ok(rows
+        .first()
+        .and_then(|row| row["id"].as_str())
+        .map(|id| SessionId(id.into())))
+}
+
+/// Returns an already-existing session linked to `event_id` without creating a new note.
+pub(super) async fn find_event_session(
+    executor: &anlg_db_execute::DbExecutor,
+    event_id: &str,
+) -> Result<Option<SessionId>> {
+    let rows = executor
+        .execute(
+            "SELECT e.tracking_id_event, e.provider, e.calendar_id, COALESCE(c.tracking_id_calendar, '') AS calendar_tracking_id
+                FROM events e
+                LEFT JOIN calendars c ON c.id = e.calendar_id
+                WHERE e.id=? AND e.deleted_at IS NULL"
+                .into(),
+            vec![json!(event_id)],
+        )
+        .await
+        .map_err(failure)?;
+    let Some(event) = rows.first() else {
+        return Ok(None);
+    };
+    let tracking = event["tracking_id_event"].as_str().unwrap_or("");
+    let provider = event["provider"].as_str().unwrap_or("");
+    let calendar_id = event["calendar_id"].as_str().unwrap_or("");
+    let calendar_tracking_id = event["calendar_tracking_id"].as_str().unwrap_or("");
+    resolve_event_session(
+        executor,
+        event_id,
+        tracking,
+        provider,
+        calendar_id,
+        calendar_tracking_id,
+    )
+    .await
+}
+
+fn build_event_json(
+    event: &Value,
+    tracking: &str,
+    calendar_id: &str,
+    calendar_tracking_id: &str,
+) -> Value {
+    json!({
+        "tracking_id": tracking,
+        "calendar_id": calendar_id,
+        "tracking_id_calendar": calendar_tracking_id,
+        "title": event["title"],
+        "started_at": event["started_at"],
+        "ended_at": event["ended_at"],
+        "is_all_day": event["is_all_day"] == 1,
+        "has_recurrence_rules": event["has_recurrence_rules"] == 1,
+        "location": event["location"],
+        "meeting_link": event["meeting_link"],
+        "description": event["description"],
+        "recurrence_series_id": event["recurrence_series_id"]
+    })
+}
+
+pub(super) const LIVE_NOW_MS_SQL: &str = "CAST(unixepoch('now', 'subsec') * 1000 AS INTEGER)";
+
+#[cfg(test)]
+type BriefCommitHook = (
+    std::sync::mpsc::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
+
+#[cfg(test)]
+fn brief_commit_hooks() -> &'static std::sync::Mutex<HashMap<Arc<str>, BriefCommitHook>> {
+    static HOOKS: std::sync::OnceLock<std::sync::Mutex<HashMap<Arc<str>, BriefCommitHook>>> =
+        std::sync::OnceLock::new();
+    HOOKS.get_or_init(std::sync::Mutex::default)
+}
+
+#[cfg(test)]
+pub(super) struct BriefCommitPauseGuard(Arc<str>);
+
+#[cfg(test)]
+impl Drop for BriefCommitPauseGuard {
+    fn drop(&mut self) {
+        if let Ok(mut hooks) = brief_commit_hooks().lock() {
+            hooks.remove(&self.0);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) fn pause_before_brief_commit_for_test(
+    event_id: Arc<str>,
+) -> (
+    std::sync::mpsc::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+    BriefCommitPauseGuard,
+) {
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (continue_tx, continue_rx) = tokio::sync::oneshot::channel();
+    brief_commit_hooks()
+        .lock()
+        .unwrap()
+        .insert(event_id.clone(), (entered_tx, continue_rx));
+    (entered_rx, continue_tx, BriefCommitPauseGuard(event_id))
+}
+
+#[cfg(test)]
+async fn maybe_pause_before_brief_commit(event_id: &str) {
+    let hook = brief_commit_hooks()
+        .lock()
+        .ok()
+        .and_then(|mut hooks| hooks.remove(event_id));
+    if let Some((entered_tx, continue_rx)) = hook {
+        let _ = entered_tx.send(());
+        let _ = continue_rx.await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn event_session_insert_statement(
+    id: &str,
+    event_json: &Value,
+    event_id: &str,
+    tracking: &str,
+    provider: &str,
+    viewer: Option<&str>,
+    calendar_id: &str,
+    calendar_tracking_id: &str,
+    schedule_guard: Option<(&str, i64)>,
+    expected_rows: Option<u64>,
+) -> anlg_db_execute::TransactionStatement {
+    let mut params = vec![
+        json!(id),
+        json!(event_json.to_string()),
+        json!(event_id),
+        json!(tracking),
+        json!(provider),
+        json!(viewer),
+        json!(calendar_id),
+        json!(calendar_tracking_id),
+    ];
+    let schedule_guard = if let Some((started_at, deadline_ms)) = schedule_guard {
+        params.push(json!(started_at));
+        params.push(json!(deadline_ms));
+        format!(" AND is_all_day = 0 AND started_at = ?9 AND {LIVE_NOW_MS_SQL} <= ?10")
+    } else {
+        String::new()
+    };
+    statement(
+        format!(
+            "INSERT INTO sessions(id,workspace_id,owner_user_id,title,started_at,ended_at,event_id,external_event_id,external_provider,series_id,event_json)
+                SELECT ?1,NULLIF((SELECT json_extract(value_json,'$.workspace_id') FROM app_settings WHERE id='cloudsync_workspace_binding'),''),
+                    COALESCE((SELECT library_workspace_id FROM local_library_connections WHERE active=1),NULLIF(NULLIF(?6,''),'00000000-0000-0000-0000-000000000000'),NULLIF((SELECT json_extract(value_json,'$.workspace_id') FROM app_settings WHERE id='cloudsync_workspace_binding'),'')),
+                    title,started_at,ended_at,id,tracking_id_event,provider,recurrence_series_id,?2
+                FROM events WHERE id=?3 AND deleted_at IS NULL{schedule_guard}
+                    AND NOT EXISTS(SELECT 1 FROM sessions WHERE deleted_at IS NULL AND event_id=?3)
+                    AND (?4='' OR NOT EXISTS(
+                        SELECT 1 FROM sessions s
+                        LEFT JOIN events linked_event ON linked_event.id = s.event_id
+                        LEFT JOIN calendars linked_cal ON linked_cal.id = COALESCE(
+                            NULLIF(linked_event.calendar_id, ''),
+                            CASE WHEN json_valid(s.event_json)
+                                THEN NULLIF(json_extract(s.event_json, '$.calendar_id'), '')
+                            END,
+                            ''
+                        )
+                        WHERE s.deleted_at IS NULL
+                            AND s.external_event_id <> ''
+                            AND s.external_event_id = ?4
+                            AND s.external_provider = ?5
+                            AND (
+                                (?7 <> '' AND COALESCE(
+                                    NULLIF(linked_event.calendar_id, ''),
+                                    CASE WHEN json_valid(s.event_json)
+                                        THEN NULLIF(json_extract(s.event_json, '$.calendar_id'), '')
+                                    END,
+                                    ''
+                                ) = ?7)
+                                OR (
+                                    ?8 <> ''
+                                    AND COALESCE(
+                                        CASE WHEN json_valid(s.event_json)
+                                            THEN NULLIF(json_extract(s.event_json, '$.tracking_id_calendar'), '')
+                                        END,
+                                        CASE WHEN linked_cal.provider = ?5
+                                            THEN NULLIF(linked_cal.tracking_id_calendar, '')
+                                        END,
+                                        ''
+                                    ) = ?8
+                                )
+                            )
+                    ))"
+        ),
+        params,
+        expected_rows,
+    )
+}
+
+async fn event_session_follow_up_statements(
+    executor: &anlg_db_execute::DbExecutor,
+    session_id: &str,
+    event: &Value,
+    participants: &[Value],
+    apply_series_folder: bool,
+) -> Result<Vec<anlg_db_execute::TransactionStatement>> {
+    let mut statements = Vec::new();
+    let series = event["recurrence_series_id"].as_str().unwrap_or("");
+    if apply_series_folder && !series.is_empty() {
+        let rules = executor
+            .execute(calendar_rules::QUERY.into(), vec![])
+            .await
+            .map_err(failure)?;
+        if let Some(folder) = SeriesRules::from_rows(&rules).folder(series) {
+            statements.push(statement(
+                "UPDATE sessions SET folder_path=?1, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?2 AND EXISTS(SELECT 1 FROM folders WHERE path=?1 AND deleted_at IS NULL)".into(),
+                vec![json!(folder), json!(session_id)],
+                None,
+            ));
+        }
+    }
+    let mut emails = std::collections::HashSet::new();
+    for person in participants {
+        if person["is_current_user"] == true {
+            continue;
+        }
+        let email = person["email"].as_str().unwrap_or("").trim().to_lowercase();
+        if email.is_empty() || !emails.insert(email.clone()) {
+            continue;
+        }
+        let human = uuid::Uuid::new_v4().to_string();
+        let name = person["name"]
+            .as_str()
+            .filter(|name| !name.is_empty())
+            .unwrap_or(&email);
+        statements.push(statement(
+            "INSERT INTO humans(id,workspace_id,owner_user_id,name,email) SELECT ?1,workspace_id,owner_user_id,?2,?3 FROM sessions WHERE id=?4 AND NOT EXISTS(SELECT 1 FROM humans WHERE lower(email)=?3 AND deleted_at IS NULL)".into(),
+            vec![json!(human), json!(name), json!(email), json!(session_id)],
+            None,
+        ));
+        statements.push(statement(
+            "INSERT INTO session_participants(id,workspace_id,owner_user_id,session_id,human_id,display_name,email,source)
+                SELECT ?1,s.workspace_id,s.owner_user_id,s.id,h.id,?2,?3,'auto' FROM sessions s JOIN humans h ON lower(h.email)=?3 AND h.deleted_at IS NULL
+                WHERE s.id=?4 AND h.id IS NOT s.owner_user_id
+                AND NOT EXISTS(SELECT 1 FROM humans owner WHERE owner.id=s.owner_user_id AND lower(owner.email)=?3 AND owner.deleted_at IS NULL)
+                AND NOT EXISTS(SELECT 1 FROM session_participants p WHERE p.session_id=s.id AND p.deleted_at IS NULL AND (p.human_id=h.id OR lower(p.email)=?3))
+                ORDER BY h.id LIMIT 1".into(),
+            vec![
+                json!(uuid::Uuid::new_v4().to_string()),
+                json!(name),
+                json!(email),
+                json!(session_id),
+            ],
+            None,
+        ));
+    }
+    Ok(statements)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum AtomicBriefCommit {
+    Written(SessionId),
+    SkippedNonEmpty(SessionId),
+    SkippedExpired,
+    SkippedRescheduled,
+}
+
+async fn load_scheduled_brief_event(
+    executor: &anlg_db_execute::DbExecutor,
+    event_id: &str,
+) -> Result<Option<Value>> {
+    let rows = executor
+        .execute(
+            "SELECT e.*, COALESCE(c.tracking_id_calendar, '') AS calendar_tracking_id,
+                EXISTS(SELECT 1 FROM app_settings a,
+                    json_each(CASE WHEN json_valid(a.value_json) AND json_type(a.value_json) = 'array' THEN a.value_json ELSE '[]' END) ignored
+                    WHERE ignored.type = 'object' AND (
+                        (a.id = 'ignored_events' AND e.tracking_id_event <> '' AND json_extract(ignored.value,'$.tracking_id') = e.tracking_id_event)
+                        OR (a.id = 'ignored_recurring_series' AND e.recurrence_series_id <> ''
+                            AND json_extract(ignored.value,'$.id') = e.recurrence_series_id))) AS ignored
+             FROM events e
+             LEFT JOIN calendars c ON c.id = e.calendar_id
+             WHERE e.id = ? AND e.deleted_at IS NULL AND e.is_all_day = 0 AND e.started_at <> ''
+             LIMIT 1"
+                .into(),
+            vec![json!(event_id)],
+        )
+        .await
+        .map_err(failure)?;
+    Ok(rows.into_iter().next())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn classify_brief_commit_conflict(
+    executor: &anlg_db_execute::DbExecutor,
+    event_id: &str,
+    expected_start_ms: Option<i64>,
+    previous_started_at: &str,
+    tracking: &str,
+    provider: &str,
+    calendar_id: &str,
+    calendar_tracking_id: &str,
+    existing_session: Option<SessionId>,
+) -> Result<AtomicBriefCommit> {
+    let Some(event) = load_scheduled_brief_event(executor, event_id).await? else {
+        return Ok(AtomicBriefCommit::SkippedExpired);
+    };
+    let meeting = crate::meeting::schedule::brief_schedule::BriefMeeting::from_row(&event);
+    if !meeting.eligible() {
+        return Ok(AtomicBriefCommit::SkippedExpired);
+    }
+    let Some(latest_start_ms) = meeting.start_ms() else {
+        return Ok(AtomicBriefCommit::SkippedExpired);
+    };
+    if Utc::now().timestamp_millis() > latest_start_ms {
+        return Ok(AtomicBriefCommit::SkippedExpired);
+    }
+    if expected_start_ms.is_some_and(|expected| latest_start_ms != expected)
+        || meeting.started_at.as_ref() != previous_started_at
+    {
+        return Ok(AtomicBriefCommit::SkippedRescheduled);
+    }
+    if let Some(session) = existing_session {
+        let doc_rows = executor
+            .execute(
+                "SELECT body, body_format FROM session_documents
+                 WHERE session_id = ? AND kind = 'note' AND deleted_at IS NULL
+                 LIMIT 1"
+                    .into(),
+                vec![json!(session.0)],
+            )
+            .await
+            .map_err(failure)?;
+        let still_empty = doc_rows.first().is_none_or(|doc| {
+            super::open_note::brief::is_empty_memo_body(
+                doc["body"].as_str().unwrap_or_default(),
+                doc["body_format"].as_str().unwrap_or_default(),
+            )
+        });
+        if still_empty {
+            return Ok(AtomicBriefCommit::SkippedExpired);
+        }
+        return Ok(AtomicBriefCommit::SkippedNonEmpty(session));
+    }
+    if let Some(winner) = resolve_event_session(
+        executor,
+        event_id,
+        tracking,
+        provider,
+        calendar_id,
+        calendar_tracking_id,
+    )
+    .await?
+    {
+        Ok(AtomicBriefCommit::SkippedNonEmpty(winner))
+    } else {
+        Ok(AtomicBriefCommit::SkippedExpired)
+    }
+}
+
+/// Atomically re-validates `event_id` and commits `brief_body` into its linked note (creating the
+/// session + populated brief memo + folder rule + participants in a single SQLite transaction when
+/// no session exists yet), so a canceled, expired, or rescheduled event never leaves an orphaned
+/// empty note.
+pub(super) fn commit_scheduled_brief_for_event(
+    runtime: &RuntimeHandle,
+    event_id: Arc<str>,
+    viewer: Option<Arc<str>>,
+    expected_start_ms: Option<i64>,
+    brief_body: String,
+    cancellation: CancellationToken,
+) -> Result<Reply<AtomicBriefCommit>> {
+    runtime.submit(move |services| async move {
+        if cancellation.is_cancelled() {
+            return Err(ServiceError::Cancelled);
+        }
+        let executor = &services.executor;
+        let Some(event) = load_scheduled_brief_event(executor, &event_id).await? else {
+            return Ok(AtomicBriefCommit::SkippedExpired);
+        };
+        let meeting = crate::meeting::schedule::brief_schedule::BriefMeeting::from_row(&event);
+        if !meeting.eligible() {
+            return Ok(AtomicBriefCommit::SkippedExpired);
+        }
+        let Some(current_start_ms) = meeting.start_ms() else {
+            return Ok(AtomicBriefCommit::SkippedExpired);
+        };
+        if Utc::now().timestamp_millis() > current_start_ms {
+            return Ok(AtomicBriefCommit::SkippedExpired);
+        }
+        if expected_start_ms.is_some_and(|expected| current_start_ms != expected) {
+            return Ok(AtomicBriefCommit::SkippedRescheduled);
+        }
+
+        let started_at = event["started_at"].as_str().unwrap_or("");
+        let tracking = event["tracking_id_event"].as_str().unwrap_or("");
+        let provider = event["provider"].as_str().unwrap_or("");
+        let calendar_id = event["calendar_id"].as_str().unwrap_or("");
+        let calendar_tracking_id = event["calendar_tracking_id"].as_str().unwrap_or("");
+
+        if let Some(existing_session) = resolve_event_session(
+            executor,
+            &event_id,
+            tracking,
+            provider,
+            calendar_id,
+            calendar_tracking_id,
+        )
+        .await?
+        {
+            let doc_rows = executor
+                .execute(
+                    "SELECT id, body_format, body, updated_at FROM session_documents
+                     WHERE session_id = ? AND kind = 'note' AND deleted_at IS NULL
+                     LIMIT 1"
+                        .into(),
+                    vec![json!(existing_session.0)],
+                )
+                .await
+                .map_err(failure)?;
+            #[cfg(test)]
+            maybe_pause_before_brief_commit(&event_id).await;
+            if cancellation.is_cancelled() {
+                return Err(ServiceError::Cancelled);
+            }
+            if let Some(doc) = doc_rows.first() {
+                let doc_id = doc["id"].as_str().unwrap_or_default();
+                let body_format = doc["body_format"].as_str().unwrap_or_default();
+                let body = doc["body"].as_str().unwrap_or_default();
+                let updated_at = doc["updated_at"].as_str().unwrap_or_default();
+                if !super::open_note::brief::is_empty_memo_body(body, body_format) {
+                    return Ok(AtomicBriefCommit::SkippedNonEmpty(existing_session));
+                }
+                match transaction(
+                    executor,
+                    vec![statement(
+                        format!(
+                            "UPDATE session_documents
+                             SET body = ?1, body_format = 'prosemirror_json',
+                                 updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                             WHERE id = ?2 AND session_id = ?3 AND body = ?4 AND body_format = ?5
+                               AND updated_at = ?6 AND deleted_at IS NULL
+                               AND EXISTS (SELECT 1 FROM sessions WHERE id = ?3 AND deleted_at IS NULL)
+                               AND EXISTS (SELECT 1 FROM events WHERE id = ?7 AND deleted_at IS NULL AND is_all_day = 0 AND started_at = ?8)
+                               AND {LIVE_NOW_MS_SQL} <= ?9"
+                        ),
+                        vec![
+                            json!(brief_body),
+                            json!(doc_id),
+                            json!(existing_session.0),
+                            json!(body),
+                            json!(body_format),
+                            json!(updated_at),
+                            json!(event_id),
+                            json!(started_at),
+                            json!(current_start_ms),
+                        ],
+                        Some(1),
+                    )],
+                )
+                .await
+                {
+                    Ok(()) => {
+                        services.observe_document(
+                            &desktop_runtime::DocumentId(doc_id.into()),
+                            &existing_session,
+                        );
+                        return Ok(AtomicBriefCommit::Written(existing_session));
+                    }
+                    Err(ServiceError::Conflict) => {
+                        return classify_brief_commit_conflict(
+                            executor,
+                            &event_id,
+                            expected_start_ms,
+                            started_at,
+                            tracking,
+                            provider,
+                            calendar_id,
+                            calendar_tracking_id,
+                            Some(existing_session),
+                        )
+                        .await;
+                    }
+                    Err(error) => return Err(error),
+                }
+            } else {
+                let doc_id = existing_session.0.clone();
+                match transaction(
+                    executor,
+                    vec![statement(
+                        format!(
+                            "INSERT INTO session_documents (id, workspace_id, session_id, kind, body_format, body, created_by, updated_by)
+                             SELECT ?1, workspace_id, id, 'note', 'prosemirror_json', ?2, owner_user_id, owner_user_id
+                             FROM sessions
+                             WHERE id = ?3 AND deleted_at IS NULL
+                               AND NOT EXISTS (SELECT 1 FROM session_documents WHERE session_id = sessions.id AND kind = 'note' AND deleted_at IS NULL)
+                               AND EXISTS (SELECT 1 FROM events WHERE id = ?4 AND deleted_at IS NULL AND is_all_day = 0 AND started_at = ?5)
+                               AND {LIVE_NOW_MS_SQL} <= ?6
+                             ON CONFLICT(id) DO UPDATE SET
+                               kind = 'note',
+                               body_format = excluded.body_format,
+                               body = excluded.body,
+                               updated_by = excluded.updated_by,
+                               updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'),
+                               deleted_at = NULL
+                             WHERE session_documents.deleted_at IS NOT NULL
+                               AND session_documents.session_id = excluded.session_id"
+                        ),
+                        vec![
+                            json!(doc_id),
+                            json!(brief_body),
+                            json!(existing_session.0),
+                            json!(event_id),
+                            json!(started_at),
+                            json!(current_start_ms),
+                        ],
+                        Some(1),
+                    )],
+                )
+                .await
+                {
+                    Ok(()) => {
+                        services.observe_document(
+                            &desktop_runtime::DocumentId(doc_id),
+                            &existing_session,
+                        );
+                        return Ok(AtomicBriefCommit::Written(existing_session));
+                    }
+                    Err(ServiceError::Conflict) => {
+                        return classify_brief_commit_conflict(
+                            executor,
+                            &event_id,
+                            expected_start_ms,
+                            started_at,
+                            tracking,
+                            provider,
+                            calendar_id,
+                            calendar_tracking_id,
+                            Some(existing_session),
+                        )
+                        .await;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+
+        let participants: Value =
+            serde_json::from_str(event["participants_json"].as_str().unwrap_or("[]"))
+                .map_err(failure)?;
+        let participants = participants
+            .as_array()
+            .ok_or_else(|| failure("Invalid event participants"))?;
+        let id = uuid::Uuid::new_v4().to_string();
+        let event_json = build_event_json(&event, tracking, calendar_id, calendar_tracking_id);
+
+        let mut statements = vec![
+            event_session_insert_statement(
+                &id,
+                &event_json,
+                &event_id,
+                tracking,
+                provider,
+                viewer.as_deref(),
+                calendar_id,
+                calendar_tracking_id,
+                Some((started_at, current_start_ms)),
+                Some(1),
+            ),
+            statement(
+                "INSERT INTO session_documents(id,workspace_id,session_id,kind,body_format,body,created_by,updated_by)
+                 SELECT id,workspace_id,id,'note','prosemirror_json',?2,owner_user_id,owner_user_id
+                 FROM sessions WHERE id=?1"
+                    .into(),
+                vec![json!(id), json!(brief_body)],
+                Some(1),
+            ),
+        ];
+        statements.extend(
+            event_session_follow_up_statements(executor, &id, &event, participants, true).await?,
+        );
+        #[cfg(test)]
+        maybe_pause_before_brief_commit(&event_id).await;
+        if cancellation.is_cancelled() {
+            return Err(ServiceError::Cancelled);
+        }
+        match transaction(executor, statements).await {
+            Ok(()) => {
+                crate::telemetry::track("note_created", &[("has_event_id", json!(true))]);
+                let session_id = SessionId(id.as_str().into());
+                services.observe_document(&desktop_runtime::DocumentId(id.into()), &session_id);
+                Ok(AtomicBriefCommit::Written(session_id))
+            }
+            Err(ServiceError::Conflict) => {
+                classify_brief_commit_conflict(
+                    executor,
+                    &event_id,
+                    expected_start_ms,
+                    started_at,
+                    tracking,
+                    provider,
+                    calendar_id,
+                    calendar_tracking_id,
+                    None,
+                )
+                .await
+            }
+            Err(error) => Err(error),
+        }
+    })
+}
 
 pub fn open_event(
     runtime: &RuntimeHandle,
@@ -386,59 +1126,67 @@ pub fn open_event(
 ) -> Result<Reply<SessionId>> {
     runtime.submit(move |services| async move {
         let executor = &services.executor;
-        let rows = executor.execute("SELECT * FROM events WHERE id=? AND deleted_at IS NULL".into(),vec![json!(event_id)]).await.map_err(failure)?;
+        let rows = executor
+            .execute(
+                "SELECT e.*, COALESCE(c.tracking_id_calendar, '') AS calendar_tracking_id FROM events e LEFT JOIN calendars c ON c.id = e.calendar_id WHERE e.id=? AND e.deleted_at IS NULL".into(),
+                vec![json!(event_id)],
+            )
+            .await
+            .map_err(failure)?;
         let event = rows.first().ok_or(ServiceError::Conflict)?;
         let participants: Value = serde_json::from_str(event["participants_json"].as_str().unwrap_or("[]")).map_err(failure)?;
         let participants = participants.as_array().ok_or_else(|| failure("Invalid event participants"))?;
         let id = uuid::Uuid::new_v4().to_string();
         let tracking = event["tracking_id_event"].as_str().unwrap_or("");
-        let provider=event["provider"].as_str().unwrap_or("");
-        let event_json = json!({
-            "tracking_id":tracking,"calendar_id":event["calendar_id"],"title":event["title"],
-            "started_at":event["started_at"],"ended_at":event["ended_at"],"is_all_day":event["is_all_day"]==1,
-            "has_recurrence_rules":event["has_recurrence_rules"]==1,"location":event["location"],
-            "meeting_link":event["meeting_link"],"description":event["description"],"recurrence_series_id":event["recurrence_series_id"]
-        });
-        transaction(executor,vec![
-            statement("INSERT INTO sessions(id,workspace_id,owner_user_id,title,started_at,ended_at,event_id,external_event_id,external_provider,series_id,event_json)
-                SELECT ?1,NULLIF((SELECT json_extract(value_json,'$.workspace_id') FROM app_settings WHERE id='cloudsync_workspace_binding'),''),
-                    COALESCE((SELECT library_workspace_id FROM local_library_connections WHERE active=1),NULLIF(NULLIF(?6,''),'00000000-0000-0000-0000-000000000000'),NULLIF((SELECT json_extract(value_json,'$.workspace_id') FROM app_settings WHERE id='cloudsync_workspace_binding'),'')),
-                    title,started_at,ended_at,id,tracking_id_event,provider,recurrence_series_id,?2
-                FROM events WHERE id=?3 AND deleted_at IS NULL AND NOT EXISTS(SELECT 1 FROM sessions WHERE deleted_at IS NULL AND (event_id=?3 OR (?4<>'' AND external_event_id=?4 AND external_provider=?5)))".into(),
-                vec![json!(id),json!(event_json.to_string()),json!(event_id),json!(tracking),json!(provider),json!(viewer)],None),
-            statement("INSERT INTO session_documents(id,workspace_id,session_id,kind,body_format,body,created_by,updated_by) SELECT id,workspace_id,id,'note','prosemirror_json','{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\"}]}',owner_user_id,owner_user_id FROM sessions WHERE id=?".into(),vec![json!(id)],None),
-        ]).await?;
-        let rows = executor.execute("SELECT id FROM sessions WHERE deleted_at IS NULL AND (event_id=?1 OR (?2<>'' AND external_event_id=?2 AND external_provider=?3)) ORDER BY created_at,id LIMIT 1".into(),vec![json!(event_id),json!(tracking),json!(provider)]).await.map_err(failure)?;
-        let created = id.clone();
-        let id = rows.first().and_then(|row| row["id"].as_str()).ok_or(ServiceError::Conflict)?.to_owned();
-        let mut statements = Vec::new();
+        let provider = event["provider"].as_str().unwrap_or("");
+        let calendar_id = event["calendar_id"].as_str().unwrap_or("");
+        let calendar_tracking_id = event["calendar_tracking_id"].as_str().unwrap_or("");
+        let event_json = build_event_json(event, tracking, calendar_id, calendar_tracking_id);
+        transaction(
+            executor,
+            vec![
+                event_session_insert_statement(
+                    &id,
+                    &event_json,
+                    &event_id,
+                    tracking,
+                    provider,
+                    viewer.as_deref(),
+                    calendar_id,
+                    calendar_tracking_id,
+                    None,
+                    None,
+                ),
+                statement("INSERT INTO session_documents(id,workspace_id,session_id,kind,body_format,body,created_by,updated_by) SELECT id,workspace_id,id,'note','prosemirror_json','{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\"}]}',owner_user_id,owner_user_id FROM sessions WHERE id=?".into(), vec![json!(id)], None),
+            ],
+        )
+        .await?;
+        let created = id;
+        let id = resolve_event_session(
+            executor,
+            &event_id,
+            tracking,
+            provider,
+            calendar_id,
+            calendar_tracking_id,
+        )
+        .await?
+        .ok_or(ServiceError::Conflict)?
+        .0
+        .to_string();
         // A new note of a recurring meeting goes into the series' auto-add folder, if it exists.
         if id == created {
             crate::telemetry::track("note_created", &[("has_event_id", json!(true))]);
         }
-        let series = event["recurrence_series_id"].as_str().unwrap_or("");
-        if id == created && !series.is_empty() {
-            let rules = executor.execute(calendar_rules::QUERY.into(), vec![]).await.map_err(failure)?;
-            if let Some(folder) = SeriesRules::from_rows(&rules).folder(series) {
-                statements.push(statement("UPDATE sessions SET folder_path=?1, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?2 AND EXISTS(SELECT 1 FROM folders WHERE path=?1 AND deleted_at IS NULL)".into(), vec![json!(folder), json!(id)], None));
-            }
-        }
-        let mut emails = std::collections::HashSet::new();
-        for person in participants {
-            if person["is_current_user"]==true { continue; }
-            let email = person["email"].as_str().unwrap_or("").trim().to_lowercase();
-            if email.is_empty() || !emails.insert(email.clone()) { continue; }
-            let human = uuid::Uuid::new_v4().to_string();
-            let name = person["name"].as_str().filter(|name| !name.is_empty()).unwrap_or(&email);
-            statements.push(statement("INSERT INTO humans(id,workspace_id,owner_user_id,name,email) SELECT ?1,workspace_id,owner_user_id,?2,?3 FROM sessions WHERE id=?4 AND NOT EXISTS(SELECT 1 FROM humans WHERE lower(email)=?3 AND deleted_at IS NULL)".into(),vec![json!(human),json!(name),json!(email),json!(id)],None));
-            statements.push(statement("INSERT INTO session_participants(id,workspace_id,owner_user_id,session_id,human_id,display_name,email,source)
-                SELECT ?1,s.workspace_id,s.owner_user_id,s.id,h.id,?2,?3,'auto' FROM sessions s JOIN humans h ON lower(h.email)=?3 AND h.deleted_at IS NULL
-                WHERE s.id=?4 AND h.id IS NOT s.owner_user_id
-                AND NOT EXISTS(SELECT 1 FROM humans owner WHERE owner.id=s.owner_user_id AND lower(owner.email)=?3 AND owner.deleted_at IS NULL)
-                AND NOT EXISTS(SELECT 1 FROM session_participants p WHERE p.session_id=s.id AND p.deleted_at IS NULL AND (p.human_id=h.id OR lower(p.email)=?3))
-                ORDER BY h.id LIMIT 1".into(),vec![json!(uuid::Uuid::new_v4().to_string()),json!(name),json!(email),json!(id)],None));
-        }
-        transaction(executor,statements).await?;
+        let statements = event_session_follow_up_statements(
+            executor,
+            &id,
+            event,
+            participants,
+            id == created,
+        )
+        .await?;
+        transaction(executor, statements).await?;
         Ok(id.into())
     })
 }
@@ -491,15 +1239,19 @@ pub struct CalendarView {
     sync: Entity<CalendarSync>,
     snap: Option<Task<()>>,
     folder_picker: Entity<FolderPicker>,
-    /// The event whose folder (or series rule, when `Panel::Folders { rule }`) is being picked.
+    template_picker: Entity<SeriesTemplatePicker>,
+    /// The event whose folder or recurring-series rule is being picked.
     picking: Option<CalendarItem>,
     filing: bool,
+    saving_template: bool,
     refreshing: Generation,
     showing_refresh: bool,
     message: String,
     pub(super) viewer: Option<Arc<str>>,
     _search: Subscription,
+    _template_picker: Subscription,
     _sync: Subscription,
+    _locale: Subscription,
 }
 
 impl EventEmitter<CalendarOpen> for CalendarView {}
@@ -515,11 +1267,17 @@ enum Panel {
     },
     /// The series' auto-add folder and its actions.
     Manage,
+    /// The template picker for the series' default summary template.
+    Templates,
 }
 
 /// Requests the folders route ("See all folders").
 pub struct CalendarFolders;
 impl EventEmitter<CalendarFolders> for CalendarView {}
+
+/// Requests the templates route ("See all templates").
+pub struct CalendarTemplates;
+impl EventEmitter<CalendarTemplates> for CalendarView {}
 
 fn folder_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
@@ -531,7 +1289,13 @@ impl CalendarView {
         let today = clock.today();
         let folder_picker = cx.new(|cx| FolderPicker::new(runtime.clone(), cx));
         let search = cx.subscribe(&folder_picker, |this, _, event, cx| this.picked(event, cx));
+        let template_picker = cx.new(|cx| SeriesTemplatePicker::new(runtime.clone(), cx));
+        let template_picker_sub = cx.subscribe(&template_picker, |this, _, event, cx| {
+            this.picked_template(event, cx)
+        });
         let sync_subscription = cx.observe(&sync, |_, _, cx| cx.notify());
+        let locale_subscription =
+            cx.observe_global::<crate::i18n::LocaleState>(|_, cx| cx.notify());
         Self {
             runtime,
             clock,
@@ -561,14 +1325,18 @@ impl CalendarView {
             sync,
             snap: None,
             folder_picker,
+            template_picker,
             picking: None,
             filing: false,
+            saving_template: false,
             refreshing: Generation::default(),
             showing_refresh: false,
             message: String::new(),
             viewer: None,
             _search: search,
+            _template_picker: template_picker_sub,
             _sync: sync_subscription,
+            _locale: locale_subscription,
         }
     }
 
@@ -845,10 +1613,90 @@ impl CalendarView {
             .unwrap_or_default()
     }
 
+    fn templates(&self) -> Arc<TemplateLibrary> {
+        self.page
+            .as_ref()
+            .map(|page| page.templates.clone())
+            .unwrap_or_default()
+    }
+
     /// The folder picker closed after a choice ("See all folders" included).
     fn close_picker(&mut self) {
         self.picker_closed = true;
         self.panel = Panel::Main;
+    }
+
+    fn open_templates(&mut self, item: &CalendarItem, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving_template || item.series.is_empty() {
+            return;
+        }
+        self.panel = Panel::Templates;
+        self.picking = Some(item.clone());
+        let current = self.rules().template(&item.series).cloned();
+        let cached = self.page.as_ref().map(|page| page.templates.clone());
+        self.template_picker
+            .update(cx, |picker, cx| picker.open(current, cached, window, cx));
+        cx.notify();
+    }
+
+    fn picked_template(&mut self, event: &SeriesTemplatePickerEvent, cx: &mut Context<Self>) {
+        let Some(item) = self.picking.clone() else {
+            return;
+        };
+        match event {
+            SeriesTemplatePickerEvent::Choose(chosen) => {
+                self.panel = Panel::Main;
+                let change = match chosen {
+                    Some(template_id) => TemplateRuleChange::Set(template_id.clone()),
+                    None => TemplateRuleChange::Clear,
+                };
+                self.change_template_rule(&item, change, cx);
+            }
+            SeriesTemplatePickerEvent::SeeAll => {
+                self.panel = Panel::Main;
+                self.popover = None;
+                cx.emit(CalendarTemplates);
+            }
+            SeriesTemplatePickerEvent::Dismiss => {
+                self.panel = Panel::Main;
+            }
+        }
+        cx.notify();
+    }
+
+    fn change_template_rule(
+        &mut self,
+        item: &CalendarItem,
+        change: TemplateRuleChange,
+        cx: &mut Context<Self>,
+    ) {
+        if item.series.is_empty() {
+            return;
+        }
+        self.saving_template = true;
+        let runtime = self.runtime.clone();
+        let series = item.series.clone();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = async {
+                calendar_rules::update_template(&runtime, series, change)?
+                    .receive()
+                    .await
+            }
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                this.saving_template = false;
+                match result {
+                    // Rules are not part of the watched rows, so reload the page directly.
+                    Ok(()) => this.load(cx),
+                    Err(error) => {
+                        this.message = format!("Could not update default template: {error}")
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn open_folders(
@@ -1073,7 +1921,8 @@ fn primary_button(
         .a11y_disabled(busy)
         .w_full()
         .min_h(px(32.))
-        .px_2()
+        .px_3()
+        .rounded(radius::FULL)
         .flex()
         .items_center()
         .justify_center()
@@ -1104,7 +1953,8 @@ fn secondary_button(
         .a11y_disabled(disabled)
         .w_full()
         .min_h(px(32.))
-        .px_2()
+        .px_3()
+        .rounded(radius::FULL)
         .flex()
         .items_center()
         .justify_center()
@@ -1137,6 +1987,7 @@ fn floating(width: f32, colors: Theme, content: impl IntoElement) -> gpui::Div {
     div()
         .w(px(width))
         .p(px(2.))
+        .rounded(radius::XL)
         .border_1()
         .border_color(colors.app_floating_border)
         .bg(colors.app_floating_chrome)
@@ -1144,6 +1995,7 @@ fn floating(width: f32, colors: Theme, content: impl IntoElement) -> gpui::Div {
         .shadow_lg()
         .child(
             div()
+                .rounded(radius::LG)
                 .border_1()
                 .border_color(colors.app_floating_border)
                 .bg(colors.app_floating_panel)
@@ -1170,14 +2022,15 @@ impl CalendarView {
         let popover = Popover::Item(day, item.id.clone());
         let selected = self.popover.as_ref() == Some(&popover);
         let start = parse_instant(&item.start).map(|at| self.clock.time(self.clock.local(at)));
+        let title = item.title(cx);
         let chip = div()
             .id(SharedString::from(format!(
                 "calendar-item:{day}:{}",
                 item.id
             )))
             .a11y_button(match &start {
-                Some(start) => format!("{}, {start}", item.title()),
-                None => item.title().to_string(),
+                Some(start) => format!("{title}, {start}"),
+                None => title.to_string(),
             })
             .aria_expanded(selected)
             .relative()
@@ -1217,15 +2070,17 @@ impl CalendarView {
                 )
             });
         let chip = if item.all_day && !item.note {
-            chip.px(px(6.))
+            chip.px_2()
                 .py(px(2.))
+                .rounded(radius::FULL)
                 .truncate()
                 .bg(color)
                 .text_color(colors.primary_foreground)
-                .child(item.title())
+                .child(title)
         } else {
             let marker = div()
                 .w(px(if item.note { 4. } else { 2.5 }))
+                .rounded(radius::FULL)
                 .flex_shrink_0()
                 .self_stretch();
             chip.flex()
@@ -1237,7 +2092,7 @@ impl CalendarView {
                 } else {
                     marker.bg(color)
                 })
-                .child(div().min_w_0().truncate().child(item.title()))
+                .child(div().min_w_0().truncate().child(title))
                 .when_some(start, |chip, start| {
                     chip.child(
                         div()
@@ -1281,6 +2136,7 @@ impl CalendarView {
         // Shipping falls back to the details once the rule it manages is gone.
         let panel = match self.panel {
             Panel::Manage if rule.is_none() => Panel::Main,
+            Panel::Templates if item.series.is_empty() => Panel::Main,
             panel => panel,
         };
         let auto_add = panel == Panel::Main
@@ -1292,6 +2148,8 @@ impl CalendarView {
             && !rules.declined.contains(&item.series);
         let content = if let (Panel::Folders { .. }, false) = (panel, item.note) {
             self.folder_list(colors, cx)
+        } else if let (Panel::Templates, false) = (panel, item.note) {
+            self.template_list(colors, cx)
         } else if let (Some(rule), Panel::Manage, false) = (rule.as_ref(), panel, item.note) {
             self.manage_view(item, rule, colors, cx)
         } else if auto_add && !item.note {
@@ -1310,7 +2168,7 @@ impl CalendarView {
                         .line_height(px(24.))
                         .font_weight(crate::ui::theme::MEDIUM)
                         .text_color(colors.foreground)
-                        .child(item.title()),
+                        .child(item.title(cx)),
                 )
                 .child(separator(colors))
                 .when_some(created, |view, created| {
@@ -1366,11 +2224,7 @@ impl CalendarView {
                         .line_height(px(24.))
                         .font_weight(crate::ui::theme::MEDIUM)
                         .text_color(colors.foreground)
-                        .child(if item.title.trim().is_empty() {
-                            SharedString::from("Busy")
-                        } else {
-                            SharedString::from(item.title.clone())
-                        }),
+                        .child(item.title(cx)),
                 )
                 .child(separator(colors))
                 .when_some(location, |view, location| {
@@ -1397,7 +2251,8 @@ impl CalendarView {
                                     .id("calendar-join")
                                     .a11y_button("Join")
                                     .h(px(28.))
-                                    .px_2()
+                                    .px_3()
+                                    .rounded(radius::FULL)
                                     .flex()
                                     .flex_shrink_0()
                                     .items_center()
@@ -1431,6 +2286,9 @@ impl CalendarView {
                     )
                 })
                 .child(self.folder_button(item, rule.is_some(), colors, cx))
+                .when(!item.series.is_empty(), |view| {
+                    view.child(self.template_button(item, colors, cx))
+                })
                 .child(
                     primary_button("calendar-open-note", "Open note", self.opening, colors)
                         .on_click(open),
@@ -1438,7 +2296,7 @@ impl CalendarView {
         };
         div()
             .id("calendar-popover")
-            .a11y_dialog(item.title())
+            .a11y_dialog(item.title(cx))
             .occlude()
             .on_mouse_down_out(cx.listener(|this, _, _, cx| this.dismiss_popover(cx)))
             .child(floating(
@@ -1460,17 +2318,25 @@ impl CalendarView {
             14.,
             colors.secondary_foreground,
         );
+        let add_to_folder = crate::i18n::t_resolved("Add to folder", cx);
+        let (folder_a11y_text, folder_a11y_locale) = if item.folder.is_empty() {
+            (add_to_folder.text.to_owned(), add_to_folder.locale)
+        } else {
+            crate::i18n::tf_resolved(
+                "Folder: {currentPath}",
+                &[("currentPath", folder_name(&item.folder))],
+                cx,
+            )
+        };
         let target = item.clone();
         div()
             .id("calendar-add-folder")
-            .a11y_button(if item.folder.is_empty() {
-                SharedString::from("Add to folder")
-            } else {
-                SharedString::from(format!("Folder: {}", folder_name(&item.folder)))
-            })
+            .a11y_button(folder_a11y_text)
+            .a11y_language(folder_a11y_locale)
             .w_full()
             .min_h(px(32.))
-            .px_2()
+            .px_3()
+            .rounded(radius::FULL)
             .flex()
             .items_center()
             .gap_2()
@@ -1491,7 +2357,7 @@ impl CalendarView {
                     .min_w_0()
                     .truncate()
                     .child(if item.folder.is_empty() {
-                        SharedString::from("Add to folder")
+                        SharedString::new_static(add_to_folder.text)
                     } else {
                         SharedString::from(folder_name(&item.folder).to_owned())
                     }),
@@ -1514,15 +2380,89 @@ impl CalendarView {
             }))
     }
 
+    fn template_button(
+        &self,
+        item: &CalendarItem,
+        colors: Theme,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let rules = self.rules();
+        let templates = self.templates();
+        let active = resolve_series_template(&rules, &templates, &item.series);
+        let default_label = crate::i18n::t_resolved("Default template", cx);
+        let default_auto = crate::i18n::t_resolved("Default (Auto)", cx);
+        let (a11y_text, a11y_locale) = match active {
+            Some(template) => crate::i18n::tf_resolved(
+                "Default template: {title}",
+                &[("title", template.localized_display_title(cx))],
+                cx,
+            ),
+            None => crate::i18n::tf_resolved(
+                "Default template: {title}",
+                &[("title", default_auto.text)],
+                cx,
+            ),
+        };
+        let target = item.clone();
+        div()
+            .id("calendar-series-template")
+            .a11y_button(a11y_text)
+            .a11y_language(a11y_locale)
+            .w_full()
+            .min_h(px(32.))
+            .px_3()
+            .rounded(radius::FULL)
+            .flex()
+            .items_center()
+            .gap_2()
+            .bg(colors.secondary)
+            .text_color(colors.secondary_foreground)
+            .text_xs()
+            .font_weight(crate::ui::theme::MEDIUM)
+            .cursor_pointer()
+            .hover(move |style| style.bg(colors.secondary.opacity(0.8)))
+            .child(if self.saving_template {
+                spinner("calendar-saving-template", colors.secondary_foreground).into_any_element()
+            } else if let Some(template) = active {
+                template.icon.render(14.)
+            } else {
+                icon("editor/SparkleIcon.svg", 14., colors.secondary_foreground).into_any_element()
+            })
+            .child(div().flex_1().min_w_0().truncate().child(match active {
+                Some(template) => {
+                    SharedString::from(template.localized_display_title(cx).to_owned())
+                }
+                None => SharedString::new_static(default_label.text),
+            }))
+            .child(icon(
+                "workspace/RepeatIcon.svg",
+                12.,
+                colors.muted_foreground,
+            ))
+            .child(icon(
+                "ArrowDown01Icon.svg",
+                14.,
+                colors.secondary_foreground,
+            ))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if this.saving_template {
+                    return;
+                }
+                this.open_templates(&target, window, cx);
+            }))
+    }
+
     fn back_link(
         &self,
         id: &'static str,
         colors: Theme,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
+        let back = crate::i18n::t_resolved("Back", cx);
         div()
             .id(id)
-            .a11y_button("Back")
+            .a11y_button(back.text)
+            .a11y_language(back.locale)
             .flex()
             .items_center()
             .gap_1()
@@ -1536,7 +2476,7 @@ impl CalendarView {
                 14.,
                 colors.muted_foreground,
             ))
-            .child("Back")
+            .child(back.text)
             .on_click(cx.listener(|this, _, _, cx| {
                 this.panel = Panel::Main;
                 cx.notify();
@@ -1579,10 +2519,10 @@ impl CalendarView {
             .child(row(
                 div()
                     .text_color(colors.muted_foreground)
-                    .child("This note")
+                    .child(crate::i18n::t("This note", cx))
                     .into_any_element(),
                 if item.folder.is_empty() {
-                    "Unfiled".into()
+                    crate::i18n::t_shared("Unfiled", cx)
                 } else {
                     folder_name(&item.folder).to_owned().into()
                 },
@@ -1598,20 +2538,25 @@ impl CalendarView {
                         14.,
                         colors.muted_foreground,
                     ))
-                    .child("Future meetings")
+                    .child(crate::i18n::t("Future meetings", cx))
                     .into_any_element(),
                 folder_name(rule).to_owned().into(),
             ))
             .child(
-                secondary_button("calendar-move-note", "Move this note", self.filing, colors)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_folders(&occurrence, false, window, cx)
-                    })),
+                secondary_button(
+                    "calendar-move-note",
+                    crate::i18n::t("Move this note", cx),
+                    self.filing,
+                    colors,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_folders(&occurrence, false, window, cx)
+                })),
             )
             .child(
                 secondary_button(
                     "calendar-change-rule",
-                    "Change auto-add folder",
+                    crate::i18n::t("Change auto-add folder", cx),
                     self.filing,
                     colors,
                 )
@@ -1620,12 +2565,16 @@ impl CalendarView {
                 })),
             )
             .child(
-                secondary_button("calendar-stop-rule", "Stop auto-add", false, colors).on_click(
-                    cx.listener(move |this, _, _, cx| {
-                        this.panel = Panel::Main;
-                        this.change_rule(&stop, RuleChange::Clear, None, cx);
-                    }),
-                ),
+                secondary_button(
+                    "calendar-stop-rule",
+                    crate::i18n::t("Stop auto-add", cx),
+                    false,
+                    colors,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.panel = Panel::Main;
+                    this.change_rule(&stop, RuleChange::Clear, None, cx);
+                })),
             )
     }
 
@@ -1652,35 +2601,48 @@ impl CalendarView {
                     .font_weight(crate::ui::theme::MEDIUM)
                     .text_color(colors.foreground)
                     .child(icon("workspace/RepeatIcon.svg", 16., colors.foreground))
-                    .child("Auto-add future meetings?"),
+                    .child(crate::i18n::t("Auto-add future meetings?", cx)),
             )
             .child(
                 div()
                     .text_sm()
                     .line_height(px(20.))
                     .text_color(colors.muted_foreground)
-                    .child("Automatically put all future instances of this recurring meeting into a folder."),
+                    .child(crate::i18n::t(
+                        "Automatically put all future instances of this recurring meeting into a folder.",
+                        cx,
+                    )),
             )
             .child(
                 div()
                     .flex()
                     .gap_2()
                     .child(
-                        primary_button("calendar-auto-add", "Auto-add", false, colors)
-                            .flex_1()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.picker_closed = false;
-                                let folder = accept.folder.clone();
-                                this.change_rule(&accept, RuleChange::Set(folder), None, cx);
-                            })),
+                        primary_button(
+                            "calendar-auto-add",
+                            crate::i18n::t("Auto-add", cx),
+                            false,
+                            colors,
+                        )
+                        .flex_1()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.picker_closed = false;
+                            let folder = accept.folder.clone();
+                            this.change_rule(&accept, RuleChange::Set(folder), None, cx);
+                        })),
                     )
                     .child(
-                        secondary_button("calendar-auto-add-no", "No", false, colors)
-                            .flex_1()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.picker_closed = false;
-                                this.change_rule(&decline, RuleChange::Decline, None, cx);
-                            })),
+                        secondary_button(
+                            "calendar-auto-add-no",
+                            crate::i18n::t("No", cx),
+                            false,
+                            colors,
+                        )
+                        .flex_1()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.picker_closed = false;
+                            this.change_rule(&decline, RuleChange::Decline, None, cx);
+                        })),
                     ),
             )
     }
@@ -1697,6 +2659,20 @@ impl CalendarView {
                     .py_1(),
             )
             .child(self.folder_picker.clone())
+    }
+
+    fn template_list(&self, colors: Theme, cx: &mut Context<Self>) -> gpui::Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_2()
+            .child(
+                self.back_link("calendar-template-back", colors, cx)
+                    .px_2()
+                    .py_1(),
+            )
+            .child(self.template_picker.clone())
     }
 
     /// Choosing an item here swaps the list for its details, anchored at the same "+N more".
@@ -1788,6 +2764,7 @@ impl CalendarView {
                     div()
                         .mb_1()
                         .size(px(28.))
+                        .rounded(radius::FULL)
                         .flex()
                         .items_center()
                         .justify_center()
@@ -1904,10 +2881,13 @@ impl CalendarView {
                                 ))
                                 .into_any_element()
                         } else {
+                            let refresh = crate::i18n::t_resolved("Refresh calendars", cx);
                             div()
                                 .id("calendar-refresh")
-                                .a11y_button("Refresh calendars")
+                                .a11y_button(refresh.text)
+                                .a11y_language(refresh.locale)
                                 .size(px(24.))
+                                .rounded(radius::FULL)
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -1924,6 +2904,7 @@ impl CalendarView {
                     .h(px(28.))
                     .flex()
                     .items_center()
+                    .rounded(radius::FULL)
                     .overflow_hidden()
                     .border_1()
                     .border_color(colors.border)
@@ -1932,6 +2913,7 @@ impl CalendarView {
                         segment("calendar-previous")
                             .a11y_button("Previous")
                             .w(px(28.))
+                            .rounded_l(radius::FULL)
                             .child(icon(
                                 "workspace/ArrowLeft01Icon.svg",
                                 14.,
@@ -1940,21 +2922,24 @@ impl CalendarView {
                             .on_click(cx.listener(|this, _, _, cx| this.step(-1, cx))),
                     )
                     .child(divider())
-                    .child(
+                    .child({
+                        let today = crate::i18n::t_resolved("Today", cx);
                         segment("calendar-today")
-                            .a11y_button("Today")
+                            .a11y_button(today.text)
+                            .a11y_language(today.locale)
                             .px_2()
                             .text_xs()
                             .font_weight(crate::ui::theme::MEDIUM)
                             .text_color(colors.foreground)
-                            .child("Today")
-                            .on_click(cx.listener(|this, _, _, cx| this.go_to_today(cx))),
-                    )
+                            .child(today.text)
+                            .on_click(cx.listener(|this, _, _, cx| this.go_to_today(cx)))
+                    })
                     .child(divider())
                     .child(
                         segment("calendar-next")
                             .a11y_button("Next")
                             .w(px(28.))
+                            .rounded_r(radius::FULL)
                             .child(icon(
                                 "workspace/ArrowRight01Icon.svg",
                                 14.,
@@ -1973,14 +2958,18 @@ impl CalendarView {
         colors: Theme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let reveal = if cfg!(target_os = "macos") {
-            "Show in Finder"
-        } else {
-            "Show in folder"
-        };
+        let reveal = crate::i18n::t(
+            if cfg!(target_os = "macos") {
+                "Show in Finder"
+            } else {
+                "Show in folder"
+            },
+            cx,
+        );
         let items = [
             super::calendar_sidebar::MenuItem::new(reveal),
-            super::calendar_sidebar::MenuItem::new("Delete Note").after_separator(),
+            super::calendar_sidebar::MenuItem::new(crate::i18n::t("Delete Note", cx))
+                .after_separator(),
         ];
         super::calendar_sidebar::context_menu(
             "calendar-note-menu",
@@ -2013,9 +3002,12 @@ impl CalendarView {
         colors: Theme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let items = super::timeline::event_menu_labels(!series.is_empty())
-            .into_iter()
-            .map(super::calendar_sidebar::MenuItem::new);
+        let items = super::timeline::event_menu_labels_for(
+            !series.is_empty(),
+            crate::i18n::current_locale(cx),
+        )
+        .into_iter()
+        .map(super::calendar_sidebar::MenuItem::new);
         super::calendar_sidebar::context_menu(
             "calendar-event-menu",
             position,
@@ -2044,27 +3036,36 @@ impl CalendarView {
         )
     }
 
-    fn weekday_label(&self, label: &'static str, colors: Theme) -> gpui::Div {
+    fn weekday_label(
+        &self,
+        id: gpui::ElementId,
+        weekday_index: usize,
+        colors: Theme,
+    ) -> gpui::Stateful<gpui::Div> {
+        let weekday_index = weekday_index % 7;
         div()
+            .id(id)
+            .a11y_text(WEEKDAYS[weekday_index])
+            .a11y_language(crate::i18n::SOURCE_LOCALE)
             .py_2()
             .flex()
             .justify_center()
             .text_xs()
             .line_height(px(16.))
             .font_weight(crate::ui::theme::MEDIUM)
-            .text_color(if matches!(label, "Sat" | "Sun") {
+            .text_color(if is_weekend_weekday_index(weekday_index) {
                 colors.muted_foreground
             } else {
                 colors.foreground
             })
-            .child(label)
+            .child(WEEKDAYS[weekday_index])
     }
 
     fn month_view(&self, colors: Theme, cx: &mut Context<Self>) -> gpui::Div {
         let days = month_days(self.month, self.week_start);
         let rows = days.len() / 7;
         let row_height = self.body_height.map(|height| height / rows.max(1) as f32);
-        let labels = (0..7).map(|index| WEEKDAYS[(index + usize::from(self.week_start)) % 7]);
+        let weekdays = (0..7).map(|index| (index + usize::from(self.week_start)) % 7);
         div()
             .flex_1()
             .min_h_0()
@@ -2076,8 +3077,8 @@ impl CalendarView {
                     .flex_shrink_0()
                     .border_b_1()
                     .border_color(colors.border)
-                    .children(labels.enumerate().map(|(index, label)| {
-                        self.weekday_label(label, colors)
+                    .children(weekdays.enumerate().map(|(index, weekday)| {
+                        self.weekday_label(("calendar-weekday", index).into(), weekday, colors)
                             .flex_1()
                             .min_w_0()
                             .when(index < 6, |label| {
@@ -2132,7 +3133,8 @@ impl CalendarView {
                             .flex_col()
                             .child(
                                 self.weekday_label(
-                                    WEEKDAYS[day.weekday().num_days_from_sunday() as usize],
+                                    ("calendar-compact-weekday", index).into(),
+                                    day.weekday().num_days_from_sunday() as usize,
                                     colors,
                                 )
                                 .flex_shrink_0()
@@ -2509,6 +3511,260 @@ mod tests {
         runtime.shutdown().await.unwrap();
     }
 
+    #[tokio::test]
+    async fn calendar_load_resolves_filed_note_by_external_event_identity_scoped_to_calendar() {
+        let root = tempfile::tempdir().unwrap();
+        let (runtime, ready) = RuntimeHandle::start(desktop_runtime::Profile {
+            database: root.path().join("external_link.sqlite"),
+        })
+        .unwrap();
+        ready.receive().await.unwrap();
+        runtime
+            .submit(|services| async move {
+                for sql in [
+                    // Same provider calendar recreated across reconnect (`track-sales-cal`).
+                    "INSERT INTO calendars(id,tracking_id_calendar,name,enabled,provider,connection_id,deleted_at) VALUES
+                        ('cal-sales-old','track-sales-cal','Sales',0,'outlook','outlook-old','2026-11-15T00:00:00Z'),
+                        ('cal-sales-new','track-sales-cal','Sales',1,'outlook','outlook-new',NULL)",
+                    "INSERT INTO events(id,tracking_id_event,calendar_id,title,started_at,ended_at,provider,deleted_at) VALUES
+                        ('evt-old','ext-1','cal-sales-old','Sales Sync','2026-11-16T09:00:00Z','2026-11-16T10:00:00Z','outlook','2026-11-15T00:00:00Z'),
+                        ('evt-recreated','ext-1','cal-sales-new','Sales Sync','2026-11-16T09:00:00Z','2026-11-16T10:00:00Z','outlook',NULL)",
+                    "INSERT INTO sessions(id,title,event_id,external_event_id,external_provider,folder_path,event_json,created_at) VALUES
+                        ('sess-filed','Sales Sync','evt-old','ext-1','outlook','Sales','{\"tracking_id\":\"ext-1\",\"calendar_id\":\"cal-sales-old\"}','2026-11-16T09:00:00Z')",
+                    // Two distinct Google calendars sharing the same raw event ID `abcde`.
+                    "INSERT INTO calendars(id,tracking_id_calendar,name,enabled,provider,connection_id) VALUES
+                        ('cal-g-work','work@gmail.com','Work',1,'google','google-1'),
+                        ('cal-g-personal','personal@gmail.com','Personal',1,'google','google-1')",
+                    "INSERT INTO events(id,tracking_id_event,calendar_id,title,started_at,ended_at,provider,deleted_at) VALUES
+                        ('evt-g-work-old','abcde','cal-g-work','Work Standup','2026-11-16T11:00:00Z','2026-11-16T11:30:00Z','google','2026-11-15T00:00:00Z'),
+                        ('evt-g-personal','abcde','cal-g-personal','Dentist','2026-11-16T12:00:00Z','2026-11-16T12:30:00Z','google',NULL)",
+                    "INSERT INTO sessions(id,title,event_id,external_event_id,external_provider,folder_path,event_json,created_at) VALUES
+                        ('sess-g-work','Work Standup','evt-g-work-old','abcde','google','Work','{\"tracking_id\":\"abcde\",\"calendar_id\":\"cal-g-work\"}','2026-11-16T11:00:00Z'),
+                        ('sess-g-work-standalone','Orphan Work Note','evt-g-work-old','abcde','google','','','2026-11-16T11:05:00Z')",
+                ] {
+                    services
+                        .executor
+                        .execute(sql.into(), vec![])
+                        .await
+                        .map_err(failure)?;
+                }
+                Ok(())
+            })
+            .unwrap()
+            .receive()
+            .await
+            .unwrap();
+        let day = date("2026-11-16");
+        let page = load_calendar(&runtime, day, day, CancellationToken::new())
+            .unwrap()
+            .receive()
+            .await
+            .unwrap();
+
+        // Same stable calendar resolves its filed note across recreated local event/calendar rows.
+        let sales_item = page
+            .items
+            .iter()
+            .find(|item| !item.note && &*item.id == "evt-recreated")
+            .expect("recreated calendar event");
+        assert_eq!(sales_item.session, Some(SessionId("sess-filed".into())));
+        assert_eq!(&*sales_item.folder, "Sales");
+
+        // Different Google calendar with identical raw event ID must NOT inherit `sess-g-work`.
+        let personal_item = page
+            .items
+            .iter()
+            .find(|item| !item.note && &*item.id == "evt-g-personal")
+            .expect("personal Google event");
+        assert_eq!(personal_item.session, None);
+        assert_eq!(&*personal_item.folder, "");
+
+        // Standalone note from `cal-g-work` must NOT be suppressed by `cal-g-personal`'s event.
+        assert!(
+            page.items
+                .iter()
+                .any(|item| item.note && &*item.id == "sess-g-work-standalone")
+        );
+
+        // Opening the personal event creates its own note rather than reusing `sess-g-work`.
+        let opened_personal = open_event(&runtime, "evt-g-personal".into(), None)
+            .unwrap()
+            .receive()
+            .await
+            .unwrap();
+        assert_ne!(opened_personal, SessionId("sess-g-work".into()));
+
+        // Once a live event with `abcde` exists on `cal-g-work`, the standalone note IS suppressed.
+        runtime
+            .submit(|services| async move {
+                services
+                    .executor
+                    .execute(
+                        "INSERT INTO events(id,tracking_id_event,calendar_id,title,started_at,ended_at,provider) VALUES ('evt-g-work-live','abcde','cal-g-work','Work Standup','2026-11-16T11:00:00Z','2026-11-16T11:30:00Z','google')".into(),
+                        vec![],
+                    )
+                    .await
+                    .map_err(failure)?;
+                Ok(())
+            })
+            .unwrap()
+            .receive()
+            .await
+            .unwrap();
+        let after_work_live = load_calendar(&runtime, day, day, CancellationToken::new())
+            .unwrap()
+            .receive()
+            .await
+            .unwrap();
+        assert!(
+            !after_work_live
+                .items
+                .iter()
+                .any(|item| item.note && &*item.id == "sess-g-work-standalone")
+        );
+        let work_item = after_work_live
+            .items
+            .iter()
+            .find(|item| !item.note && &*item.id == "evt-g-work-live")
+            .expect("live work event");
+        assert_eq!(work_item.session, Some(SessionId("sess-g-work".into())));
+        assert_eq!(&*work_item.folder, "Work");
+
+        runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn calendar_item_query_plan_uses_indexes_without_scanning_library_history() {
+        let root = tempfile::tempdir().unwrap();
+        let (runtime, ready) = RuntimeHandle::start(desktop_runtime::Profile {
+            database: root.path().join("query_plan.sqlite"),
+        })
+        .unwrap();
+        ready.receive().await.unwrap();
+        let day = date("2026-11-16");
+        runtime
+            .submit(|services| async move {
+                let mut statements = Vec::new();
+                for c in 0..25 {
+                    statements.push(statement(
+                        "INSERT INTO calendars(id,tracking_id_calendar,name,enabled,provider,connection_id) VALUES (?,?,?,1,'google','google-1')".into(),
+                        vec![
+                            json!(format!("cal-{c}")),
+                            json!(format!("track-cal-{c}")),
+                            json!(format!("Calendar {c}")),
+                        ],
+                        None,
+                    ));
+                    statements.push(statement(
+                        "INSERT INTO app_settings(id,value_json) VALUES (?,?)".into(),
+                        vec![json!(format!("setting-{c}")), json!("true")],
+                        None,
+                    ));
+                }
+                for i in 0..200 {
+                    let event_date = if i < 10 {
+                        format!("2026-11-16T{:02}:00:00Z", 8 + i)
+                    } else {
+                        format!("2025-01-{:02}T09:00:00Z", 1 + (i % 28))
+                    };
+                    statements.push(statement(
+                        "INSERT INTO events(id,tracking_id_event,calendar_id,title,started_at,ended_at,provider) VALUES (?,?,?,?,?,?,?)".into(),
+                        vec![
+                            json!(format!("evt-{i}")),
+                            json!(format!("ext-{i}")),
+                            json!("cal-1"),
+                            json!(format!("Event {i}")),
+                            json!(event_date),
+                            json!(event_date),
+                            json!("google"),
+                        ],
+                        None,
+                    ));
+                    statements.push(statement(
+                        "INSERT INTO sessions(id,title,event_id,external_event_id,external_provider,folder_path,event_json,created_at) VALUES (?,?,?,?,?,?,?,?)".into(),
+                        vec![
+                            json!(format!("sess-{i}")),
+                            json!(format!("Note {i}")),
+                            json!(if i % 2 == 0 { "" } else { "evt-missing" }),
+                            json!(if i % 2 == 0 { "" } else { "ext-other" }),
+                            json!(if i % 2 == 0 { "" } else { "google" }),
+                            json!(""),
+                            json!(""),
+                            json!(event_date),
+                        ],
+                        None,
+                    ));
+                }
+                statements.push(statement("ANALYZE".into(), vec![], None));
+                transaction(&services.executor, statements).await
+            })
+            .unwrap()
+            .receive()
+            .await
+            .unwrap();
+
+        let plan_rows = runtime
+            .submit(move |services| async move {
+                services
+                    .executor
+                    .execute(
+                        format!("EXPLAIN QUERY PLAN {ITEM_QUERY}"),
+                        query_bounds(day, day).to_vec(),
+                    )
+                    .await
+                    .map_err(failure)
+            })
+            .unwrap()
+            .receive()
+            .await
+            .unwrap();
+        let details: Vec<String> = plan_rows
+            .iter()
+            .filter_map(|row| row["detail"].as_str().map(str::to_owned))
+            .collect();
+        for forbidden in [
+            "SCAN events",
+            "SCAN e ",
+            "SCAN sessions",
+            "SCAN s ",
+            "SCAN calendars",
+            "SCAN c ",
+            "SCAN linked_cal",
+            "SCAN app_settings",
+            "SCAN a ",
+        ] {
+            assert!(
+                details.iter().all(|line| !line.contains(forbidden)),
+                "unexpected full table scan ({forbidden}) in query plan:\n{}",
+                details.join("\n")
+            );
+        }
+        for required in [
+            "MATERIALIZE visible_events",
+            "idx_events_started_at",
+            "idx_sessions_event_id",
+            "idx_sessions_external_event",
+            "idx_sessions_created_at",
+            "sqlite_autoindex_events_1",
+            "idx_events_provider_tracking_id",
+        ] {
+            assert!(
+                details.iter().any(|line| line.contains(required)),
+                "expected {required} in plan:\n{}",
+                details.join("\n")
+            );
+        }
+
+        let page = load_calendar(&runtime, day, day, CancellationToken::new())
+            .unwrap()
+            .receive()
+            .await
+            .unwrap();
+        assert_eq!(page.items.iter().filter(|item| !item.note).count(), 10);
+        assert_eq!(page.items.iter().filter(|item| item.note).count(), 10);
+        runtime.shutdown().await.unwrap();
+    }
+
     #[test]
     fn overflowing_days_reserve_a_row_for_more() {
         assert_eq!(visible_count(3, 15., None), 3);
@@ -2516,5 +3772,268 @@ mod tests {
         assert_eq!(visible_count(4, 15., Some(49.)), 2);
         assert_eq!(visible_count(5, 15., Some(10.)), 1);
         assert_eq!(visible_count(0, 15., Some(10.)), 0);
+    }
+
+    #[test]
+    fn calendar_view_renders_weekday_headers_and_localized_today_button() {
+        use gpui::Role;
+
+        let directory = tempfile::tempdir().unwrap();
+        let (runtime, ready) = RuntimeHandle::start(desktop_runtime::Profile {
+            database: directory.path().join("calendar_i18n.sqlite"),
+        })
+        .unwrap();
+        futures::executor::block_on(ready.receive()).unwrap();
+
+        let open_calendar = |width: f32, locale: &'static str| {
+            let view_runtime = runtime.clone();
+            crate::ui::a11y::TestA11yWindow::open(
+                gpui::size(px(width), px(600.)),
+                move |cx| cx.set_global(crate::i18n::LocaleState::new(locale)),
+                move |_, cx| {
+                    let sync = cx.new(|_| super::super::calendar_accounts::CalendarSync::new());
+                    CalendarView::new(view_runtime, sync, cx)
+                },
+            )
+        };
+
+        let month_window = open_calendar(900., "en");
+        let en_tree = month_window.draw_tree();
+        assert_eq!(
+            en_tree.find(Role::Button, "Today").effective_language(),
+            Some("en")
+        );
+        let weekday_labels = |tree: &crate::ui::a11y::test_tree::Tree| {
+            tree.root()
+                .items(Role::Label)
+                .into_iter()
+                .filter_map(|node| node.value().map(str::to_owned))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            weekday_labels(&en_tree),
+            ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+        );
+
+        month_window.update_view(|view, _, cx| {
+            view.set_week_start(1, cx);
+            cx.notify();
+        });
+        month_window.set_locale("ko");
+        let ko_tree = month_window.draw_tree();
+        assert_eq!(
+            ko_tree.find(Role::Button, "오늘").effective_language(),
+            Some("ko")
+        );
+        assert!(ko_tree.try_find(Role::Button, "Today").is_none());
+        assert_eq!(
+            weekday_labels(&ko_tree),
+            ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+        );
+        for label in ko_tree.root().items(Role::Label) {
+            assert_eq!(label.effective_language(), Some("en"));
+        }
+
+        month_window.set_locale("es");
+        let es_tree = month_window.draw_tree();
+        assert_eq!(
+            es_tree.find(Role::Button, "Hoy").effective_language(),
+            Some("es")
+        );
+
+        // Compact view (< 700 px) renders its scrollable strip weekday headers and localized Today.
+        let compact_window = open_calendar(320., "es");
+        let _ = compact_window.draw_tree();
+        let compact_tree = compact_window.draw_tree();
+        assert_eq!(
+            compact_tree.find(Role::Button, "Hoy").effective_language(),
+            Some("es")
+        );
+        let compact_weekdays = weekday_labels(&compact_tree);
+        assert!(compact_weekdays.len() > 7, "{compact_weekdays:?}");
+        assert!(
+            compact_weekdays
+                .iter()
+                .all(|label| WEEKDAYS.contains(&label.as_str()))
+        );
+
+        futures::executor::block_on(runtime.shutdown()).unwrap();
+    }
+
+    #[test]
+    fn recurring_event_popover_sets_changes_clears_and_falls_back_when_template_deleted() {
+        use gpui::Role;
+
+        let directory = tempfile::tempdir().unwrap();
+        let (runtime, ready) = RuntimeHandle::start(desktop_runtime::Profile {
+            database: directory.path().join("calendar_series_template.sqlite"),
+        })
+        .unwrap();
+        futures::executor::block_on(ready.receive()).unwrap();
+
+        let sql = |query: &'static str, params: Vec<Value>| {
+            let runtime = runtime.clone();
+            futures::executor::block_on(
+                runtime
+                    .submit(move |services| async move {
+                        services
+                            .executor
+                            .execute(query.into(), params)
+                            .await
+                            .map_err(failure)
+                    })
+                    .unwrap()
+                    .receive(),
+            )
+            .unwrap()
+        };
+
+        let today = Clock {
+            use_24_hour_time: false,
+            timezone: Some(chrono_tz::UTC),
+        }
+        .today();
+        let start = format!("{today}T10:00:00Z");
+        let end = format!("{today}T10:30:00Z");
+        let single_start = format!("{today}T11:00:00Z");
+        let single_end = format!("{today}T11:30:00Z");
+
+        sql(
+            "INSERT INTO templates (id,title,description,pinned,icon_json,sections_json) VALUES
+             ('tpl-standup','Standup','Daily sync',1,'','[]'),
+             ('tpl-retro','Retro','Sprint retro',0,'','[]')",
+            vec![],
+        );
+        sql(
+            "INSERT INTO events (id,tracking_id_event,calendar_id,title,started_at,ended_at,recurrence_series_id) VALUES
+             ('ev-rec','t-rec','cal','Weekly Sync',?,?,'weekly-sync'),
+             ('ev-one','t-one','cal','One-Off Chat',?,?,'')",
+            vec![json!(start), json!(end), json!(single_start), json!(single_end)],
+        );
+
+        let view_runtime = runtime.clone();
+        let window = crate::ui::a11y::TestA11yWindow::open(
+            gpui::size(px(900.), px(600.)),
+            |cx| cx.set_global(crate::i18n::LocaleState::new("en")),
+            move |_, cx| {
+                let sync = cx.new(|_| super::super::calendar_accounts::CalendarSync::new());
+                let mut view = CalendarView::new(view_runtime, sync, cx);
+                view.set_clock(
+                    Clock {
+                        use_24_hour_time: false,
+                        timezone: Some(chrono_tz::UTC),
+                    },
+                    cx,
+                );
+                view.load(cx);
+                view
+            },
+        );
+
+        let settle = |ready: &dyn Fn(&CalendarView) -> bool| {
+            for _ in 0..400 {
+                window.platform.dispatcher.run_until_parked();
+                if window.update_view(|view, _, _| ready(view)) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!(
+                "calendar view did not settle: message={:?} page={:?} panel={:?} saving={} rules={:?}",
+                window.update_view(|view, _, _| view.message.clone()),
+                window.update_view(|view, _, _| view.page.is_some()),
+                window.update_view(|view, _, _| view.panel),
+                window.update_view(|view, _, _| view.saving_template),
+                window.update_view(|view, _, _| view.rules().templates.clone()),
+            );
+        };
+
+        settle(&|view| view.page.is_some());
+
+        // One-off events do not show the recurring-series default template control.
+        window.update_view(|view, window, cx| {
+            view.toggle_popover(Popover::Item(today, "ev-one".into()), window, cx);
+        });
+        let single_tree = window.draw_tree();
+        assert!(
+            single_tree
+                .try_find(Role::Button, "Default template: Default (Auto)")
+                .is_none()
+        );
+
+        // Recurring events show "Default template: Default (Auto)" initially.
+        window.update_view(|view, window, cx| {
+            view.dismiss_popover(cx);
+            view.dismissed = None;
+            view.toggle_popover(Popover::Item(today, "ev-rec".into()), window, cx);
+        });
+        let tree = window.draw_tree();
+        let template_btn = tree.find(Role::Button, "Default template: Default (Auto)");
+        window.press(template_btn.id);
+
+        // Pick "Standup" from the template picker.
+        let picker_tree = window.draw_tree();
+        let standup = picker_tree.find(Role::MenuItemCheckBox, "Standup");
+        window.press(standup.id);
+        settle(&|view| {
+            !view.saving_template
+                && view
+                    .rules()
+                    .template("weekly-sync")
+                    .is_some_and(|id| &**id == "tpl-standup")
+        });
+        let after_set = window.draw_tree();
+        let set_btn = after_set.find(Role::Button, "Default template: Standup");
+
+        // Change to "Retro".
+        window.press(set_btn.id);
+        let picker_tree = window.draw_tree();
+        let retro = picker_tree.find(Role::MenuItemCheckBox, "Retro");
+        window.press(retro.id);
+        settle(&|view| {
+            !view.saving_template
+                && view
+                    .rules()
+                    .template("weekly-sync")
+                    .is_some_and(|id| &**id == "tpl-retro")
+        });
+        let after_change = window.draw_tree();
+        let retro_btn = after_change.find(Role::Button, "Default template: Retro");
+
+        // Clear back to "Default (Auto)".
+        window.press(retro_btn.id);
+        let picker_tree = window.draw_tree();
+        let default_auto = picker_tree.find(Role::MenuItemCheckBox, "Default (Auto)");
+        window.press(default_auto.id);
+        settle(&|view| !view.saving_template && view.rules().template("weekly-sync").is_none());
+        let after_clear = window.draw_tree();
+        let cleared_btn = after_clear.find(Role::Button, "Default template: Default (Auto)");
+
+        // Set "Retro" again, then delete it out-of-band and verify graceful fallback to Default (Auto).
+        window.press(cleared_btn.id);
+        let picker_tree = window.draw_tree();
+        let retro = picker_tree.find(Role::MenuItemCheckBox, "Retro");
+        window.press(retro.id);
+        settle(&|view| {
+            !view.saving_template
+                && view
+                    .rules()
+                    .template("weekly-sync")
+                    .is_some_and(|id| &**id == "tpl-retro")
+        });
+        sql("DELETE FROM templates WHERE id = 'tpl-retro'", vec![]);
+        window.update_view(|view, _, cx| view.load(cx));
+        settle(&|view| {
+            view.templates()
+                .templates
+                .iter()
+                .all(|template| template.id.as_ref() != "tpl-retro")
+        });
+        let after_delete = window.draw_tree();
+        after_delete.find(Role::Button, "Default template: Default (Auto)");
+
+        // Suspend watches before shutdown so background tasks release the runtime cleanly.
+        window.update_view(|view, _, _| view.suspend());
+        futures::executor::block_on(runtime.shutdown()).unwrap();
     }
 }

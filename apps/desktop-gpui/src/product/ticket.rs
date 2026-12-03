@@ -19,8 +19,9 @@ use super::{
 use crate::{
     application::toasts,
     ui::{
+        a11y::Accessible,
         input::{InputEvent, TextInput},
-        theme::{MEDIUM, Theme, theme},
+        theme::{MEDIUM, Theme, radius, theme},
     },
 };
 
@@ -107,7 +108,8 @@ pub struct Ticket {
 
 impl Ticket {
     pub fn new(cx: &mut Context<PreferencesView>) -> (Self, Subscription) {
-        let input = cx.new(|cx| TextInput::new("Search or type owner/repo", cx).inline());
+        let placeholder = crate::i18n::t("Search or type owner/repo", cx);
+        let input = cx.new(|cx| TextInput::new(placeholder, cx).inline());
         let subscription = cx.subscribe(&input, |this, input, event: &InputEvent, cx| {
             match event {
                 InputEvent::Submitted => {
@@ -134,6 +136,12 @@ impl Ticket {
             trouble: false,
         };
         (ticket, subscription)
+    }
+
+    pub(super) fn refresh_locale(&self, cx: &mut App) {
+        let placeholder = crate::i18n::t("Search or type owner/repo", cx);
+        self.input
+            .update(cx, |input, _| input.set_placeholder(placeholder));
     }
 }
 
@@ -233,8 +241,14 @@ impl PreferencesView {
             let result = service.open("github", action, connection, "todo").await;
             let _ = this.update(cx, |this, cx| {
                 this.ticket.opening = None;
-                if result.is_err() {
-                    toasts::error(integrations::SETUP_ERROR, cx);
+                if let Err(error) = result
+                    && !matches!(error, desktop_runtime::ServiceError::Cancelled)
+                {
+                    if integrations::is_pro_required(&error) {
+                        account::notify_plan_required(cx);
+                    } else {
+                        toasts::error(integrations::setup_error_message(&error, cx), cx);
+                    }
                 }
                 this.load_ticket(cx);
                 cx.notify();
@@ -285,11 +299,12 @@ impl PreferencesView {
         }
         let count = providers.len();
         let accent = colors.accent;
+        let title = crate::i18n::t_resolved("Ticket", cx);
         div()
             .flex()
             .flex_col()
             .gap_6()
-            .child(controls::page_title("Ticket"))
+            .child(controls::page_title(title.text).a11y_language(title.locale))
             .child(div().children(providers.into_iter().enumerate().map(
                 |(index, (name, logo, content))| {
                     let open = self.ticket.open[index];
@@ -302,9 +317,12 @@ impl PreferencesView {
                             div()
                                 .id(group.clone())
                                 .group(group.clone())
+                                .mx(px(-12.))
+                                .px_3()
                                 .flex()
                                 .items_center()
                                 .gap_1()
+                                .rounded(radius::FULL)
                                 .cursor_pointer()
                                 .hover(move |style| style.bg(accent))
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -382,35 +400,40 @@ impl PreferencesView {
             .as_ref()
             .and_then(|connections| integrations::find(connections, "github"))
             .map(|connection| connection.connection_id.clone());
-        let access: AnyElement =
-            if !account.signed_in() {
-                div()
-                    .child("Sign in for private repo access.")
-                    .into_any_element()
-            } else if !paid {
-                link("ticket-github-plan", "Connect GitHub for private repos.")
-                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(PlanRequired)))
-                    .into_any_element()
-            } else if let Some(connection) = connection {
-                link(
-                    "ticket-github-disconnect",
-                    "Disconnect private repo access.",
-                )
-                .children(busy("disconnect"))
-                .when(self.ticket.opening.is_some(), |link| link.opacity(0.5))
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.open_github("disconnect", Some(connection.clone()), cx)
-                }))
+        let access: AnyElement = if !account.signed_in() {
+            div()
+                .child(crate::i18n::t("Sign in for private repo access.", cx))
                 .into_any_element()
-            } else {
-                link("ticket-github-connect", "Connect GitHub for private repos.")
-                    .children(busy("connect"))
-                    .when(self.ticket.opening.is_some(), |link| link.opacity(0.5))
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.open_github("connect", None, cx)
-                    }))
-                    .into_any_element()
-            };
+        } else if !paid {
+            link(
+                "ticket-github-plan",
+                crate::i18n::t("Connect GitHub for private repos.", cx),
+            )
+            .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(PlanRequired)))
+            .into_any_element()
+        } else if let Some(connection) = connection {
+            link(
+                "ticket-github-disconnect",
+                crate::i18n::t("Disconnect private repo access.", cx),
+            )
+            .children(busy("disconnect"))
+            .when(self.ticket.opening.is_some(), |link| link.opacity(0.5))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.open_github("disconnect", Some(connection.clone()), cx)
+            }))
+            .into_any_element()
+        } else {
+            link(
+                "ticket-github-connect",
+                crate::i18n::t("Connect GitHub for private repos.", cx),
+            )
+            .children(busy("connect"))
+            .when(self.ticket.opening.is_some(), |link| link.opacity(0.5))
+            .on_click(
+                cx.listener(|this, _: &ClickEvent, _, cx| this.open_github("connect", None, cx)),
+            )
+            .into_any_element()
+        };
         let repository = self.text(REPOSITORY).trim().to_owned();
         let has_repository = !repository.is_empty();
         let small_button = |id: &'static str, path: &'static str| {
@@ -428,7 +451,10 @@ impl PreferencesView {
                     .text_xs()
                     .line_height(px(16.))
                     .text_color(muted)
-                    .child("Only public repositories are supported.")
+                    .child(crate::i18n::t(
+                        "Only public repositories are supported.",
+                        cx,
+                    ))
                     .child(access),
             )
             .when(has_repository && !self.ticket.adding, |view| {
@@ -473,11 +499,14 @@ impl PreferencesView {
                         cx.notify();
                     }))
                     .child(icon("product/PlusIcon.svg", 12., muted))
-                    .child(if has_repository {
-                        "Replace repository"
-                    } else {
-                        "Add repository"
-                    })
+                    .child(crate::i18n::t(
+                        if has_repository {
+                            "Replace repository"
+                        } else {
+                            "Add repository"
+                        },
+                        cx,
+                    ))
                     .into_any_element()
             })
     }
@@ -500,6 +529,7 @@ impl PreferencesView {
                             .mt_1()
                             .w(px(288.))
                             .p_1()
+                            .rounded(radius::LG)
                             .border_1()
                             .border_color(colors.border)
                             .bg(colors.popover)
@@ -518,6 +548,7 @@ impl PreferencesView {
                                         )))
                                         .px_3()
                                         .py(px(6.))
+                                        .rounded(radius::FULL)
                                         .text_sm()
                                         .text_color(muted)
                                         .cursor_pointer()
@@ -562,6 +593,7 @@ impl PreferencesView {
                     .px_3()
                     .flex()
                     .items_center()
+                    .rounded(radius::FULL)
                     .border_1()
                     .border_color(colors.input)
                     .shadow_xs()
@@ -577,14 +609,22 @@ impl PreferencesView {
                     .children(suggestions),
             )
             .child(
-                text_button("ticket-repository-submit", "Add", valid).when(valid, |button| {
-                    button.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.select_repository(value.clone(), cx)
-                    }))
-                }),
+                text_button("ticket-repository-submit", crate::i18n::t("Add", cx), valid).when(
+                    valid,
+                    |button| {
+                        button.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.select_repository(value.clone(), cx)
+                        }))
+                    },
+                ),
             )
             .child(
-                text_button("ticket-repository-cancel", "Cancel", true).on_click(
+                text_button(
+                    "ticket-repository-cancel",
+                    crate::i18n::t("Cancel", cx),
+                    true,
+                )
+                .on_click(
                     cx.listener(|this, _: &ClickEvent, _, cx| this.close_repository_input(cx)),
                 ),
             )
@@ -616,7 +656,12 @@ impl PreferencesView {
                             .gap_2()
                             .text_color(red)
                             .child(icon("product/AlertCircleIcon.svg", 16., red))
-                            .child(div().text_sm().font_weight(MEDIUM).child("Reminders")),
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(MEDIUM)
+                                    .child(crate::i18n::t("Reminders", cx)),
+                            ),
                     )
                     .child(trouble),
             )
@@ -628,6 +673,7 @@ impl PreferencesView {
                     .flex()
                     .items_center()
                     .justify_center()
+                    .rounded(radius::FULL)
                     .bg(colors.primary)
                     .when(self.ticket.requesting, |button| button.opacity(0.5))
                     .when(!self.ticket.requesting, |button| {
@@ -663,20 +709,22 @@ impl PreferencesView {
             .text_color(colors.muted_foreground);
         if !self.ticket.trouble {
             return row.flex().child(
-                link("ticket-reminders-trouble", "Having trouble?").on_click(cx.listener(
-                    |this, _: &ClickEvent, _, cx| {
-                        this.ticket.trouble = true;
-                        cx.notify();
-                    },
-                )),
+                link(
+                    "ticket-reminders-trouble",
+                    crate::i18n::t("Having trouble?", cx),
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.ticket.trouble = true;
+                    cx.notify();
+                })),
             );
         }
         row.flex()
             .flex_wrap()
             .gap_1()
-            .child("You can")
+            .child(crate::i18n::t("You can", cx))
             .child(
-                link("ticket-reminders-request", "Request")
+                link("ticket-reminders-request", crate::i18n::t("Request", cx))
                     .when(self.ticket.requesting, |link| link.opacity(0.5))
                     .on_click(
                         cx.listener(|this, _: &ClickEvent, _, cx| this.request_reminders(cx)),
@@ -684,16 +732,18 @@ impl PreferencesView {
             )
             .child("or")
             .child(
-                link("ticket-reminders-open", "Open")
+                link("ticket-reminders-open", crate::i18n::t("Open", cx))
                     .on_click(|_: &ClickEvent, _, cx| open_reminders_settings(cx)),
             )
-            .child("permission panel.")
-            .child(link("ticket-reminders-back", "Back").on_click(cx.listener(
-                |this, _: &ClickEvent, _, cx| {
-                    this.ticket.trouble = false;
-                    cx.notify();
-                },
-            )))
+            .child(crate::i18n::t("permission panel.", cx))
+            .child(
+                link("ticket-reminders-back", crate::i18n::t("Back", cx)).on_click(cx.listener(
+                    |this, _: &ClickEvent, _, cx| {
+                        this.ticket.trouble = false;
+                        cx.notify();
+                    },
+                )),
+            )
     }
 }
 

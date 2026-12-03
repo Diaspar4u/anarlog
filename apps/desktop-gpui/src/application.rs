@@ -1,3 +1,5 @@
+mod account_refresh;
+pub(crate) mod attachment_sync;
 mod automation;
 mod chrome;
 mod cloud_api;
@@ -79,6 +81,12 @@ struct PendingProduct {
 pub struct ApplicationView {
     runtime: RuntimeHandle,
     window: gpui::AnyWindowHandle,
+    focus: gpui::FocusHandle,
+    restore_focus: Option<gpui::FocusHandle>,
+    pre_gate_focus: Option<gpui::FocusHandle>,
+    gate_active: bool,
+    #[cfg(test)]
+    force_window_chrome: bool,
     notifications: notifications::Notifications,
     schedule: meeting_schedule::MeetingSchedule,
     preferences_task: Option<gpui::Task<()>>,
@@ -91,6 +99,7 @@ pub struct ApplicationView {
     floating_pinned_session: Option<SessionId>,
     automation: Entity<crate::meeting::automation::MeetingAutomation>,
     dictation: Option<Entity<crate::dictation::Dictation>>,
+    _recording_shortcut: Entity<crate::recording_shortcut::RecordingShortcut>,
     product: Option<Entity<ProductPane>>,
     pending_product: Option<PendingProduct>,
     startup_error: Option<String>,
@@ -98,13 +107,19 @@ pub struct ApplicationView {
     instruction: Entity<instruction::Instruction>,
     services: Option<MeetingServices>,
     native: Option<NativeServices>,
+    storage_channel: Option<anlg_desktop_identity::Channel>,
+    storage_root: PathBuf,
     editor_vault: PathBuf,
     writers_paused: bool,
+    #[cfg(test)]
+    host_effects: Arc<Effects>,
+    background_cancel: desktop_runtime::CancellationToken,
     lifecycle: lifecycle::Lifecycle,
     toasts: Entity<toasts::Toasts>,
     meeting_open: bool,
     capture_session: Option<SessionId>,
     closing: bool,
+    drain_timed_out: bool,
     drained: bool,
     subscriptions: Vec<Subscription>,
     editor_subscriptions: Vec<Subscription>,
@@ -131,6 +146,10 @@ impl ApplicationView {
         &self.trial_dialogs
     }
 
+    pub(super) fn background_cancel(&self) -> desktop_runtime::CancellationToken {
+        self.background_cancel.child_token()
+    }
+
     pub fn new(
         runtime: RuntimeHandle,
         ready: Reply<()>,
@@ -138,6 +157,8 @@ impl ApplicationView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let storage_channel = storage.channel;
+        let storage_root = storage.root.clone();
         let profile = storage.root.clone();
         let shipping_store = storage.shipping_store();
         let shipping_webview = storage.shipping_webview();
@@ -165,20 +186,45 @@ impl ApplicationView {
                 cx,
             )
         });
+        let uploads = crate::meeting::upload::Uploads::global(cx);
+        let summary_jobs = crate::workspace::SummaryJobs::global(cx);
+        let upload_runtime = runtime.clone();
         let mut subscriptions = vec![
             cx.observe(&live, |this, _, cx| this.live_changed(cx)),
+            cx.subscribe(&uploads, move |_, _, event, cx| {
+                if let crate::meeting::upload::UploadEvent::Transcribed(session) = event {
+                    let session = session.clone();
+                    let runtime = upload_runtime.clone();
+                    crate::workspace::SummaryJobs::global(cx).update(cx, |jobs, cx| {
+                        jobs.claim_auto_summary(runtime, session, cx);
+                    });
+                }
+            }),
+            cx.subscribe(&summary_jobs, |this, _, event, cx| {
+                if let crate::workspace::SummaryEvent::Completed { session, title, .. } = event {
+                    this.summary_completed(session.clone(), title, cx);
+                }
+            }),
             cx.observe_window_activation(window, |this, window, cx| {
                 let active = window.is_window_active();
                 if this.main_window_active != active {
                     this.main_window_active = active;
                     if active {
                         this.floating_pinned_session = None;
+                    } else if let Some(product) = &this.product {
+                        product.update(cx, |product, cx| product.cancel_shortcut_capture(cx));
                     }
                     this.sync_floating_bar(cx);
                 }
             }),
             cx.on_focus_lost(window, |this, window, cx| {
-                if this.product.is_none() && !this.closing && !this.writers_paused {
+                if this.closing || this.writers_paused {
+                    this.focus.focus(window, cx);
+                } else if this.product.is_none()
+                    && !this.instruction.read(cx).is_active()
+                    && !startup::is_active(cx)
+                    && !lock::is_gated(cx)
+                {
                     cx.focus_view(&this.workspace, window);
                     cx.notify();
                 }
@@ -212,7 +258,45 @@ impl ApplicationView {
                 }
             }),
             // Plan-gated surfaces read the account while rendering.
-            cx.observe_global::<crate::product::account::Account>(|_, cx| cx.notify()),
+            cx.observe_global::<crate::product::account::Account>(|this, cx| {
+                this.refresh_brief_after_account_or_client(false, cx);
+                cx.notify();
+            }),
+            // Re-resolve open editor attachments and audio playback when cloud hydration downloads finish.
+            cx.observe_global::<crate::product::cloud::attachments::AttachmentsSynced>(
+                |this, cx| {
+                    let generation = cx
+                        .try_global::<crate::product::cloud::attachments::AttachmentsSynced>()
+                        .map_or(0, |synced| synced.0);
+                    crate::editor::AttachmentService::notify_synced(generation);
+                    let service = crate::editor::AttachmentService::new(
+                        this.runtime.clone(),
+                        this.editor_vault.clone(),
+                    )
+                    .with_generation(generation);
+                    if let Some(editor) = &this.editor {
+                        let session_id = editor.read(cx).init.session_id.clone();
+                        editor.update(cx, |editor, cx| {
+                            editor.set_attachment_service(service.clone(), cx)
+                        });
+                        // Propagates the bumped AttachmentService to all summary editors in NoteView.
+                        this.workspace.update(cx, |workspace, cx| {
+                            workspace.set_editor_content(&session_id, editor.clone().into(), cx)
+                        });
+                    }
+                    // Refresh NoteView audio playback state across main and detached note windows.
+                    if cx.has_global::<MeetingServices>() {
+                        cx.update_global::<MeetingServices, _>(|_, _| {});
+                    }
+                    this.note_windows
+                        .retain(|_, window| window.read(cx).is_ok());
+                    for window in this.note_windows.values() {
+                        let _ = window.update(cx, |_, _, cx| cx.notify());
+                    }
+                    cx.refresh_windows();
+                    cx.notify();
+                },
+            ),
             cx.subscribe_in(
                 &automation,
                 window,
@@ -227,6 +311,8 @@ impl ApplicationView {
         subscriptions.push(lock::install(&runtime, window, cx));
         startup::install(&runtime, cx);
         subscriptions.push(cx.observe_global::<startup::StartupGate>(|_, cx| cx.notify()));
+        let recording_shortcut =
+            crate::recording_shortcut::RecordingShortcut::install(runtime.clone(), cx);
         let dictation = match crate::dictation::Dictation::install(runtime.clone(), cx) {
             Ok(dictation) => {
                 subscriptions.push(cx.subscribe(&dictation, |this, _, failed, cx| {
@@ -286,6 +372,8 @@ impl ApplicationView {
             None => lifecycle::TraySettings::File(profile.join("tray.json")),
         };
         let (effects, mut commands) = Effects::channel(runtime.clone());
+        #[cfg(test)]
+        let host_effects = effects.clone();
         let flush_effects = effects.clone();
         let instruction = cx.new(|cx| instruction::Instruction::new(window.window_handle(), cx));
         subscriptions.push(
@@ -396,17 +484,16 @@ impl ApplicationView {
                 vault: vault.clone(),
             });
             let audio_vault = vault.clone();
-            let capture = CaptureService::spawn(
-                startup_runtime.clone(),
-                Arc::new(anlg_audio_actual::ActualAudio),
-                storage,
-                native.providers.start_resolver(),
-            )?;
-            let activities = capture.activities.clone();
             let recovery_runtime = startup_runtime.clone();
             let resolver = native.providers.recovery_resolver();
             let recovery_result = match startup_runtime.service(move |_| async move {
-                recovery::recover_startup(&recovery_runtime, vault, activities, resolver).await
+                recovery::recover_startup(
+                    &recovery_runtime,
+                    vault,
+                    retention::Activities::default(),
+                    resolver,
+                )
+                .await
             }) {
                 Ok(reply) => reply.receive().await,
                 Err(error) => Err(error),
@@ -424,6 +511,14 @@ impl ApplicationView {
                     (Vec::new(), Some(error))
                 }
             };
+            // Spawn CaptureService after startup recovery inspects SQLite retention markers so
+            // RootActor's startup janitor cannot race ahead of recovery.
+            let capture = CaptureService::spawn(
+                startup_runtime.clone(),
+                Arc::new(anlg_audio_actual::ActualAudio),
+                storage,
+                native.providers.start_resolver(),
+            )?;
             let services = MeetingServices {
                 capture,
                 playback: Playback::spawn()?,
@@ -503,6 +598,7 @@ impl ApplicationView {
                     for capture in interrupted {
                         this.offer_discard(capture, vault.clone(), cx);
                     }
+                    lock::resume_deferred_recoveries(cx);
                 }
                 Err(error) => {
                     this.pending_product = None;
@@ -522,8 +618,38 @@ impl ApplicationView {
                 })
             },
         ));
+        #[cfg(not(target_os = "macos"))]
+        cx.set_global(QuitDrainClosing(false));
+        let app_weak = cx.weak_entity();
+        subscriptions.push(cx.intercept_keystrokes(move |event, window, cx| {
+            let _ = app_weak.update(cx, |this, cx| {
+                if !(this.closing || this.writers_paused) {
+                    return;
+                }
+                // Let quit shortcuts pass through to raw `KeyDownEvent` handlers so held
+                // auto-repeat events (`event.is_held`) cannot trigger force-quit. Once the drain
+                // deadline has passed, bypass keybindings (which don't carry `is_held`) so raw
+                // `KeyDownEvent` handlers enforce the repeat guard before force-quitting.
+                if is_quit_shortcut(&event.keystroke) {
+                    if this.drain_timed_out && crate::ui::a11y::is_window_input_blocked(window, cx)
+                    {
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
+                if crate::ui::a11y::is_window_input_blocked(window, cx) {
+                    cx.stop_propagation();
+                }
+            });
+        }));
         Self {
             window: window.window_handle(),
+            focus: cx.focus_handle(),
+            restore_focus: None,
+            pre_gate_focus: None,
+            gate_active: false,
+            #[cfg(test)]
+            force_window_chrome: false,
             notifications: notifications::Notifications::default(),
             schedule: Default::default(),
             preferences_task: None,
@@ -537,6 +663,7 @@ impl ApplicationView {
             floating_pinned_session: None,
             automation,
             dictation,
+            _recording_shortcut: recording_shortcut,
             product: None,
             pending_product: None,
             startup_error: None,
@@ -544,13 +671,19 @@ impl ApplicationView {
             instruction,
             services: None,
             native: None,
+            storage_channel,
+            storage_root,
             editor_vault,
             writers_paused: false,
+            #[cfg(test)]
+            host_effects,
+            background_cancel: desktop_runtime::CancellationToken::new(),
             lifecycle: lifecycle::Lifecycle::new(tray_settings),
             toasts,
             capture_session: None,
             meeting_open: false,
             closing: false,
+            drain_timed_out: false,
             drained: false,
             subscriptions,
             editor_subscriptions: Vec::new(),
@@ -577,7 +710,6 @@ impl ApplicationView {
                 self.workspace.update(cx, |view, cx| view.create(false, cx));
             }
             NativeEvent::About => self.show_about(cx),
-            NativeEvent::CloseMain => self.close_main(window, cx),
             NativeEvent::Quit => self.quit_now(window, cx),
             NativeEvent::Action(action) => self.lifecycle_action(action, window, cx),
             NativeEvent::DeepLink { raw, .. } => {
@@ -585,9 +717,12 @@ impl ApplicationView {
                     && instruction::dismissed_by(&link)
                 {
                     self.instruction.update(cx, |card, cx| card.dismiss(cx));
-                    if matches!(link, desktop_runtime::deeplink::DeepLink::Integration(_)) {
+                    if let desktop_runtime::deeplink::DeepLink::Integration(callback) = &link {
                         self.workspace
                             .update(cx, |view, cx| view.integrations_changed(cx));
+                        if callback.disconnected_connection_id.is_none() {
+                            self.refresh_brief_after_integrations_changed(cx);
+                        }
                     }
                 }
                 match desktop_runtime::deeplink::DeepLink::parse(&raw) {
@@ -634,6 +769,10 @@ impl ApplicationView {
                         };
                         let calendar = native.local.calendar.clone();
                         let runtime = self.runtime.clone();
+                        let is_calendar = matches!(
+                            callback.integration_id.as_str(),
+                            "google-calendar" | "outlook"
+                        );
                         let return_to = callback.return_to.clone();
                         let job = runtime.clone().service(move |services| async move {
                             calendar
@@ -644,6 +783,11 @@ impl ApplicationView {
                             let result = async { job?.receive().await }.await;
                             let _ = this.update(cx, |this, cx| match result {
                                 Ok(()) => {
+                                    if is_calendar {
+                                        this.workspace.update(cx, |view, cx| {
+                                            view.refresh_calendar_accounts(cx)
+                                        });
+                                    }
                                     if matches!(
                                         return_to.as_deref(),
                                         Some("calendar" | "settings-calendar")
@@ -669,21 +813,19 @@ impl ApplicationView {
                         cx.spawn(async move |this, cx| {
                             let is_auth =
                                 matches!(link, desktop_runtime::deeplink::DeepLink::Auth { .. });
+                            let billing =
+                                matches!(link, desktop_runtime::deeplink::DeepLink::BillingRefresh);
                             let result = match url::Url::parse(&raw) {
                                 Ok(url) if is_auth => cloud.handle_deep_link(url).await.map(|_| ()),
-                                Ok(_) => {
-                                    let billing = matches!(
-                                        link,
-                                        desktop_runtime::deeplink::DeepLink::BillingRefresh
-                                    );
-                                    cloud.refresh(billing).await
-                                }
+                                Ok(_) => cloud.refresh(billing).await,
                                 Err(_) => Err(ServiceError::Failed("Invalid deep link".into())),
                             };
                             let _ = this.update(cx, |this, cx| match result {
                                 Ok(_) => {
                                     if is_auth {
                                         crate::telemetry::track("user_signed_in", &[]);
+                                    } else if !billing {
+                                        cloud.notify_manual_refresh(false);
                                     }
                                     cloud.publish_account(cx);
                                     toasts::success("Account updated.", cx)
@@ -759,6 +901,17 @@ impl ApplicationView {
         });
     }
 
+    fn summary_completed(&mut self, session: SessionId, title: &str, cx: &mut Context<Self>) {
+        crate::meeting::automation::summary_ready(&session, title, cx);
+        self.workspace.update(cx, |workspace, cx| {
+            workspace.run_automations(
+                crate::workspace::automation_runner::Trigger::NoteEnhanced,
+                session,
+                cx,
+            );
+        });
+    }
+
     pub fn native_tick(&mut self, cx: &mut Context<Self>) {
         self.sync_recording_title(cx);
         self.poll_downloads(cx);
@@ -782,6 +935,11 @@ impl ApplicationView {
                     crate::telemetry::track("recording_completed", &[]);
                     lock::capture_ended(&session, cx);
                     crate::meeting::automation::capture_completed(cx);
+                    if !self.closing && !self.shutdown_begun() {
+                        crate::meeting::upload::Uploads::global(cx).update(cx, |uploads, cx| {
+                            uploads.capture_transcribed(session.clone(), cx)
+                        });
+                    }
                     self.workspace.update(cx, |workspace, cx| {
                         workspace.run_automations(
                             crate::workspace::automation_runner::Trigger::MeetingCompleted,
@@ -801,12 +959,34 @@ impl ApplicationView {
         self.schedule_capture_phase(cx);
     }
 
+    pub(super) fn has_window_chrome(&self) -> bool {
+        #[cfg(test)]
+        if self.force_window_chrome {
+            return true;
+        }
+        !cfg!(target_os = "macos")
+    }
+
+    fn sync_input_blocked(&self, cx: &mut gpui::App) {
+        #[cfg(not(target_os = "macos"))]
+        cx.set_global(QuitDrainClosing(self.closing));
+        crate::ui::a11y::set_window_input_blocked(
+            self.window,
+            self.closing || self.writers_paused,
+            cx,
+        );
+    }
+
     pub(super) fn resume_writers(&mut self, cx: &mut Context<Self>) {
         self.writers_paused = false;
+        self.sync_input_blocked(cx);
         if self.closing || self.drained || self.shutdown_begun() {
             cx.notify();
             return;
         }
+        self.background_cancel = desktop_runtime::CancellationToken::new();
+        self.refresh_brief_after_account_or_client(false, cx);
+        crate::editor::AttachmentService::resume_imports(&self.editor_vault);
         if let Some(editor) = &self.editor {
             editor.update(cx, |editor, cx| editor.set_read_only(false, cx));
         }
@@ -814,6 +994,17 @@ impl ApplicationView {
         note.update(cx, |note, cx| note.resume_summaries(cx));
         for window in self.note_windows.values() {
             let _ = window.update(cx, |view, _, cx| view.resume(cx));
+        }
+        if let Some(cloud) = self.native.as_ref().and_then(|n| n.cloud.service.clone()) {
+            cx.spawn(async move |this, cx| {
+                let paused = this
+                    .update(cx, |this, _| this.writers_paused || this.closing)
+                    .unwrap_or(true);
+                if !paused && cloud.refresh(false).await.is_ok() {
+                    cloud.notify_manual_refresh(false);
+                }
+            })
+            .detach();
         }
         cx.notify();
     }
@@ -861,6 +1052,7 @@ impl ApplicationView {
         });
         let main_note = self.workspace.read(cx).note().clone();
         let summaries = main_note.update(cx, |note, cx| note.flush_summaries(pause, cx));
+        let transcript = main_note.update(cx, |note, cx| note.flush_transcript(pause, cx));
         let mut dirty_notes = Vec::new();
         if pause {
             if !summaries.is_empty() {
@@ -925,7 +1117,7 @@ impl ApplicationView {
             {
                 first_error.get_or_insert(error);
             }
-            for summary in summaries {
+            for summary in summaries.into_iter().chain(transcript) {
                 if let Err(error) = summary
                     .await
                     .map_err(|_| ServiceError::Closed)
@@ -1037,12 +1229,15 @@ impl ApplicationView {
                     let runtime = this.runtime.clone();
                     let vault = this.editor_vault.clone();
                     let workspace = this.workspace.downgrade();
+                    let app = cx.weak_entity();
                     let window = cx
                         .open_window(options, move |window, cx| {
                             cx.new(|cx| {
-                                crate::note_window::NoteWindow::new(
+                                let mut view = crate::note_window::NoteWindow::new(
                                     runtime, note, vault, workspace, window, cx,
-                                )
+                                );
+                                view.set_app(app);
+                                view
                             })
                         })
                         .map_err(|error| ServiceError::Failed(error.to_string().into()))?;
@@ -1080,10 +1275,30 @@ impl ApplicationView {
             return Box::pin(async { Err(ServiceError::Busy) });
         }
         self.writers_paused = true;
+        self.sync_input_blocked(cx);
+        self.background_cancel.cancel();
+        self.cancel_brief_schedule();
+        cx.notify();
+        let drain_imports = crate::editor::AttachmentService::pause_imports(&self.editor_vault);
+        let import_drain_timeout = cx.background_executor().timer(Duration::from_secs(10));
         let flush = self.start_draft_flushes(true, cx);
         let cloud = self.native.as_ref().and_then(|n| n.cloud.service.clone());
         let runtime = self.runtime.clone();
         Box::pin(async move {
+            let drained = {
+                let drain = std::pin::pin!(drain_imports);
+                let timeout = std::pin::pin!(import_drain_timeout);
+                matches!(
+                    futures::future::select(drain, timeout).await,
+                    futures::future::Either::Left(_)
+                )
+            };
+            if !drained {
+                return Err(ServiceError::Failed(
+                    "Attachment import did not finish in time; try again once the transfer completes."
+                        .into(),
+                ));
+            }
             flush.await?;
             if let Some(cloud) = cloud {
                 cloud.shutdown().await?;
@@ -1111,13 +1326,27 @@ impl ApplicationView {
             cloud.clone(),
         )));
         team_invitations::watch(cx);
-        shared_notes::watch(cloud.clone(), cx);
+        let session_audio_locks = self
+            .services
+            .as_ref()
+            .map(|services| services.capture.activities.session_audio_locks())
+            .unwrap_or_default();
+        attachment_sync::watch(
+            cloud.clone(),
+            self.editor_vault.clone(),
+            session_audio_locks,
+            cx,
+        );
+        shared_notes::watch(cloud.clone(), self.editor_vault.clone(), cx);
         device_approval::watch(cloud.clone(), cx);
         let mut identities = cloud.identities();
         let identity_cloud = cloud.clone();
         cx.spawn(async move |this, cx| {
             loop {
                 let identity = identities.borrow_and_update().clone();
+                let client = identity_cloud
+                    .automation_client_for_identity(&identity)
+                    .ok();
                 let _ = this.update(cx, |this, cx| {
                     let status = identity_cloud.clone();
                     this.automation.update(cx, |automation, cx| {
@@ -1129,50 +1358,24 @@ impl ApplicationView {
                     });
                     this.workspace.update(cx, |view, cx| {
                         view.set_viewer(identity.account_id.clone(), cx);
-                        view.set_automation_client(None, cx);
+                        view.set_automation_client(client.clone(), cx);
                     });
                     if let Some(product) = &this.product {
                         product.update(cx, |view, cx| view.set_scope(identity_cloud.scope(), cx));
                     }
                     identity_cloud.publish_account(cx);
+                    if client.is_some() {
+                        this.refresh_brief_after_account_or_client(true, cx);
+                    }
                     cx.notify();
                 });
-                if identity.account_id.is_some() {
-                    let client = identity_cloud.automation_client().await.ok();
-                    let _ = this.update(cx, |this, cx| {
-                        this.workspace
-                            .update(cx, |view, cx| view.set_automation_client(client, cx))
-                    });
-                }
                 if identities.changed().await.is_err() {
                     break;
                 }
             }
         })
         .detach();
-        cx.spawn(async move |this, cx| {
-            loop {
-                let paused = this
-                    .update(cx, |this, _| this.writers_paused || this.closing)
-                    .unwrap_or(true);
-                if !paused {
-                    let result = cloud.refresh(false).await;
-                    let _ = this.update(cx, |_, cx| cloud.publish_account(cx));
-                    if let Err(error) = result {
-                        let _ = this.update(cx, |this, cx| {
-                            this.status(&format!("Account refresh: {error}"), cx)
-                        });
-                    }
-                }
-                cx.background_executor()
-                    .timer(Duration::from_secs(60))
-                    .await;
-                if this.upgrade().is_none() {
-                    break;
-                }
-            }
-        })
-        .detach();
+        account_refresh::watch(cloud, cx);
     }
 
     fn save_pins(&mut self, routes: Arc<[Route]>, cx: &mut Context<Self>) {
@@ -1227,15 +1430,25 @@ impl ApplicationView {
         let runtime = self.runtime.clone();
         cx.spawn(async move |this, cx| {
             loop {
-                let (work, vault, activities) =
-                    (runtime.clone(), vault.clone(), activities.clone());
-                let reply = runtime.service(move |_| async move {
-                    retention::sweep(&work, vault, activities).await
-                });
-                match async { reply?.receive().await }.await {
-                    Err(ServiceError::Closed) => break,
-                    Err(error) => tracing::warn!(%error, "audio retention sweep failed"),
-                    Ok(()) => {}
+                let paused = this
+                    .update(cx, |this, _| this.writers_paused || this.closing)
+                    .unwrap_or(true);
+                if !paused {
+                    let (work, vault, activities) =
+                        (runtime.clone(), vault.clone(), activities.clone());
+                    let reply = runtime.service(move |services| async move {
+                        let shutdown = services.shutdown_requested.clone();
+                        tokio::select! {
+                            biased;
+                            _ = shutdown.cancelled() => Err(ServiceError::Cancelled),
+                            result = retention::sweep(&work, vault, activities) => result,
+                        }
+                    });
+                    match async { reply?.receive().await }.await {
+                        Err(ServiceError::Closed | ServiceError::Cancelled) => break,
+                        Err(error) => tracing::warn!(%error, "audio retention sweep failed"),
+                        Ok(()) => {}
+                    }
                 }
                 cx.background_executor().timer(retention::SWEEP_EVERY).await;
                 if this.update(cx, |_, _| ()).is_err() {
@@ -1254,49 +1467,12 @@ impl ApplicationView {
         vault: PathBuf,
         cx: &mut Context<Self>,
     ) {
-        let error = capture
-            .result
-            .err()
-            .map(|error| error.to_string())
+        let activities = self
+            .services
+            .as_ref()
+            .map(|services| services.capture.activities.clone())
             .unwrap_or_default();
-        let title = if capture.title.is_empty() {
-            "Untitled"
-        } else {
-            &capture.title
-        };
-        let runtime = self.runtime.clone();
-        let (session, transcript, retained) =
-            (capture.session, capture.transcript, capture.retained);
-        toasts::show(
-            toasts::Toast::warning(format!(
-                "The interrupted recording in “{title}” could not be recovered"
-            ))
-            .id(format!("capture-recovery-{}", session.0))
-            .description(format!(
-                "{error} Anarlog retries at the next launch, or you can discard its unrecovered audio."
-            ))
-            .sticky()
-            .action("Discard", move |_, cx| {
-                let work = runtime.clone();
-                let (vault, session, transcript) =
-                    (vault.clone(), session.clone(), transcript.clone());
-                let reply = runtime.service(move |_| async move {
-                    recovery::discard(&work, &vault, session, transcript, retained).await
-                });
-                cx.spawn(async move |cx| {
-                    if let Err(error) = async { reply?.receive().await }.await {
-                        cx.update(|cx| {
-                            toasts::error(
-                                format!("The interrupted recording could not be discarded: {error}"),
-                                cx,
-                            )
-                        });
-                    }
-                })
-                .detach();
-            }),
-            cx,
-        );
+        offer_discard(self.runtime.clone(), vault, activities, capture, cx);
     }
 
     /// App errors appear as shipping's error toasts.
@@ -1561,14 +1737,7 @@ impl ApplicationView {
         self.meeting_subscription = Some(cx.subscribe(&meeting, |this, _, event, cx| {
             match event {
                 MeetingEvent::NoteEnhanced(session) => {
-                    crate::meeting::automation::summary_ready(session, "", cx);
-                    this.workspace.update(cx, |workspace, cx| {
-                        workspace.run_automations(
-                            crate::workspace::automation_runner::Trigger::NoteEnhanced,
-                            session.clone(),
-                            cx,
-                        );
-                    })
+                    this.summary_completed(session.clone(), "", cx);
                 }
                 MeetingEvent::Recording { session_id, active } => {
                     this.workspace.update(cx, |workspace, cx| {
@@ -1737,7 +1906,18 @@ impl ApplicationView {
     }
 
     pub fn request_quit(&mut self, cx: &mut Context<Self>) {
+        self.request_quit_inner(false, cx);
+    }
+
+    pub(super) fn request_quit_after_update(&mut self, cx: &mut Context<Self>) {
+        self.request_quit_inner(true, cx);
+    }
+
+    fn request_quit_inner(&mut self, release_writer_pause_on_abort: bool, cx: &mut Context<Self>) {
         if self.closing {
+            if self.drain_timed_out {
+                self.force_quit_after_drain(cx);
+            }
             return;
         }
         // A runtime that closed (or never started) has nothing left to drain.
@@ -1752,6 +1932,9 @@ impl ApplicationView {
             return;
         }
         if self.pins_saving || self.pins_pending.is_some() {
+            if release_writer_pause_on_abort && self.writers_paused {
+                self.resume_writers(cx);
+            }
             if !self.pins_saving
                 && let Some(routes) = self.pins_pending.take()
             {
@@ -1768,6 +1951,9 @@ impl ApplicationView {
             .as_ref()
             .is_some_and(|product| !product.update(cx, |product, cx| product.can_close(cx)))
         {
+            if release_writer_pause_on_abort && self.writers_paused {
+                self.resume_writers(cx);
+            }
             self.status("Save or restore product edits before quitting.", cx);
             return;
         }
@@ -1777,16 +1963,22 @@ impl ApplicationView {
             .filter(|editor| editor.read(cx).is_dirty())
             .map(|editor| editor.update(cx, |editor, _| editor.flush()));
         let note = self.workspace.read(cx).note().clone();
-        let summaries = note.update(cx, |note, cx| note.flush_summaries(true, cx));
+        let mut summaries = note.update(cx, |note, cx| note.flush_summaries(true, cx));
+        summaries.extend(note.update(cx, |note, cx| note.flush_transcript(true, cx)));
         let notes = self
             .note_windows
             .values()
-            .filter_map(|window| window.update(cx, |view, _, cx| view.flush(true, cx)).ok())
+            .filter_map(|window| window.update(cx, |view, _, cx| view.pause(cx)).ok())
             .collect::<Vec<_>>();
         let pending = self
             .workspace
             .update(cx, |workspace, cx| workspace.save_pending(cx));
         self.closing = true;
+        self.drain_timed_out = false;
+        self.sync_input_blocked(cx);
+        self.background_cancel.cancel();
+        self.cancel_brief_schedule();
+        cx.notify();
         crate::telemetry::track("app_exit_requested", &[]);
         // Undo windows end at quit so deleted notes do not keep their folders.
         self.workspace
@@ -1837,17 +2029,40 @@ impl ApplicationView {
             let _ = this.update(cx, |this, cx| match result {
                 Ok(()) => {
                     this.closing = false;
+                    this.drain_timed_out = false;
                     this.drained = true;
+                    this.sync_input_blocked(cx);
+                    toasts::dismiss("quit", cx);
                     quit_drained(cx);
                 }
                 Err(error) if this.shutdown_begun() => this.finish_drain(error, cx),
                 Err(error) => {
                     this.closing = false;
-                    // A storage move holds its pause until the relaunch.
-                    if !this.writers_paused {
+                    this.drain_timed_out = false;
+                    this.sync_input_blocked(cx);
+                    // An update-triggered quit owns the pause taken by `install_update`; a storage
+                    // move or still-running install keeps its pause until relaunch or abort.
+                    if release_writer_pause_on_abort && this.writers_paused {
+                        this.resume_writers(cx);
+                    } else if !this.writers_paused {
+                        this.background_cancel = desktop_runtime::CancellationToken::new();
                         if let Some(editor) = &this.editor { editor.update(cx, |editor, cx| editor.set_read_only(false, cx)); }
                         note.update(cx, |note, cx| note.resume_summaries(cx));
                         for window in this.note_windows.values() { let _ = window.update(cx, |view, _, cx| view.resume(cx)); }
+                        this.refresh_brief_after_account_or_client(false, cx);
+                        cx.notify();
+                    } else {
+                        cx.notify();
+                    }
+                    if !this.writers_paused {
+                        note.update(cx, |note, cx| {
+                            note.reveal_transcript_conflict(cx);
+                        });
+                        for window in this.note_windows.values() {
+                            let _ = window.update(cx, |view, _, cx| {
+                                view.reveal_transcript_conflict(cx);
+                            });
+                        }
                     }
                     toasts::dismiss("quit", cx);
                     this.status(&format!("Quit paused: {error}"), cx);
@@ -1864,26 +2079,153 @@ impl ApplicationView {
         )
     }
 
+    fn show_quit_paused_toast(&self, error: &ServiceError, cx: &mut Context<Self>) {
+        let app = cx.entity().downgrade();
+        toasts::show(
+            toasts::Toast::error(format!("Quit paused: {error}"))
+                .id("quit")
+                .sticky()
+                .action("Quit Anyway", move |_, cx| {
+                    if app
+                        .update(cx, |this, cx| this.force_quit_after_drain(cx))
+                        .is_err()
+                    {
+                        quit_drained(cx);
+                    }
+                }),
+            cx,
+        );
+    }
+
+    pub(super) fn force_quit_after_drain(&mut self, cx: &mut Context<Self>) {
+        self.closing = false;
+        self.drain_timed_out = false;
+        self.drained = true;
+        self.sync_input_blocked(cx);
+        toasts::dismiss("quit", cx);
+        cx.notify();
+        crate::telemetry::track("app_exit_requested", &[]);
+        quit_drained(cx);
+    }
+
+    /// Handles a raw quit-shortcut `KeyDownEvent` while input is blocked. Returns `true` when
+    /// the drain deadline has already passed (force-quitting on a fresh press and swallowing
+    /// held repeats so auto-repeat cannot bypass the drain).
+    pub(crate) fn handle_quit_shortcut_key_down(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.drain_timed_out {
+            return false;
+        }
+        if !event.is_held {
+            self.force_quit_after_drain(cx);
+        }
+        true
+    }
+
     /// Notes stay read-only once the runtime began shutting down. The drain keeps running and
-    /// the app quits when it finishes; if it fails, the next quit request does not wait again.
+    /// the app quits when it finishes; once the drain deadline is exceeded, "Quit Anyway" or a
+    /// second explicit quit exits immediately without waiting further.
     fn finish_drain(&mut self, error: ServiceError, cx: &mut Context<Self>) {
-        self.status(&format!("Quit paused: {error}"), cx);
+        self.drain_timed_out = true;
+        cx.notify();
+        self.show_quit_paused_toast(&error, cx);
         let runtime = self.runtime.clone();
         cx.spawn(async move |this, cx| {
             let result = runtime.shutdown().await;
             let _ = this.update(cx, |this, cx| {
+                if this.drained {
+                    return;
+                }
                 this.closing = false;
+                this.drain_timed_out = false;
                 this.drained = true;
+                this.sync_input_blocked(cx);
+                cx.notify();
                 match result {
-                    Ok(()) => quit_drained(cx),
-                    Err(error) => {
+                    Ok(()) => {
                         toasts::dismiss("quit", cx);
-                        this.status(&format!("Quit paused: {error}"), cx);
+                        quit_drained(cx);
+                    }
+                    Err(error) => {
+                        this.show_quit_paused_toast(&error, cx);
                     }
                 }
             });
         })
         .detach();
+    }
+    fn schedule_post_gate_focus_restore(
+        &mut self,
+        candidate: Option<gpui::FocusHandle>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = cx.entity().downgrade();
+        window.defer(cx, move |window, cx| {
+            let _ = view.update(cx, |this, cx| {
+                let candidate = candidate.filter(|handle| handle != &this.focus);
+                if this.closing || this.writers_paused {
+                    if this.restore_focus.is_none() {
+                        this.restore_focus = candidate;
+                    }
+                    return;
+                }
+                if this.gate_active
+                    || startup::is_active(cx)
+                    || lock::is_gated(cx)
+                    || this.instruction.read(cx).is_active()
+                {
+                    if this.pre_gate_focus.is_none() {
+                        this.pre_gate_focus = candidate;
+                    }
+                    return;
+                }
+                if window
+                    .focused(cx)
+                    .is_some_and(|focused| focused.is_rendered(window))
+                {
+                    return;
+                }
+                if let Some(previous) = candidate.filter(|handle| handle.is_rendered(window)) {
+                    previous.focus(window, cx);
+                } else if this.product.is_none() {
+                    this.workspace.focus_handle(cx).focus(window, cx);
+                }
+            });
+        });
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+#[derive(Default)]
+struct QuitDrainClosing(bool);
+
+#[cfg(not(target_os = "macos"))]
+impl gpui::Global for QuitDrainClosing {}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn is_quit_drain_closing(cx: &gpui::App) -> bool {
+    cx.try_global::<QuitDrainClosing>()
+        .is_some_and(|closing| closing.0)
+}
+
+pub(crate) fn is_quit_shortcut(keystroke: &gpui::Keystroke) -> bool {
+    let key = keystroke.key.as_str();
+    let modifiers = &keystroke.modifiers;
+    if cfg!(target_os = "macos") {
+        modifiers.platform && !modifiers.control && !modifiers.alt && key.eq_ignore_ascii_case("q")
+    } else {
+        (modifiers.alt
+            && !modifiers.control
+            && !modifiers.platform
+            && key.eq_ignore_ascii_case("f4"))
+            || (modifiers.control
+                && !modifiers.alt
+                && !modifiers.platform
+                && key.eq_ignore_ascii_case("q"))
     }
 }
 
@@ -1892,49 +2234,123 @@ impl Render for ApplicationView {
         let colors = theme(window);
         let _ = &self.subscriptions;
         self.sync_notice(window, cx);
-        if let Some(gate) = startup::gate(window, cx) {
-            return gate;
+        let input_blocked = self.closing || self.writers_paused;
+        self.sync_input_blocked(cx);
+        let startup_active = startup::is_active(cx);
+        let lock_gate = (!startup_active).then(|| lock::gate(window, cx)).flatten();
+        let instruction_active =
+            !startup_active && lock_gate.is_none() && self.instruction.read(cx).is_active();
+        let gate_active = startup_active || lock_gate.is_some() || instruction_active;
+        let was_gated = std::mem::replace(&mut self.gate_active, gate_active);
+        let gate_entered = !was_gated && gate_active;
+        let gate_cleared = was_gated && !gate_active;
+        if gate_entered
+            && let Some(focused) = window
+                .focused(cx)
+                .filter(|focused| focused != &self.focus && focused.is_rendered(window))
+                .or_else(|| self.restore_focus.clone())
+        {
+            self.pre_gate_focus = Some(focused);
         }
-        if let Some(gate) = lock::gate(window, cx) {
-            return gate;
-        }
-        // Shipping's `/app/instruction` route replaces the app while the browser hand-off runs.
-        if self.instruction.read(cx).is_active() {
-            return self.instruction_root(cx);
-        }
-        div()
-            .size_full()
-            .relative()
-            .flex()
-            .flex_col()
-            .bg(colors.background)
-            .text_color(colors.foreground)
-            .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                if this.closing || this.writers_paused {
-                    cx.stop_propagation();
-                    return;
+        let pre_gate = gate_cleared.then(|| self.pre_gate_focus.take()).flatten();
+        if input_blocked {
+            if self.restore_focus.is_none()
+                && let Some(focused) = window.focused(cx)
+                && focused != self.focus
+                && focused.is_rendered(window)
+            {
+                self.restore_focus = Some(focused);
+            }
+            if gate_cleared && self.restore_focus.is_none() {
+                self.restore_focus = pre_gate;
+            }
+            if window
+                .focused(cx)
+                .is_none_or(|focused| !focused.is_rendered(window))
+                || (self.focus.is_rendered(window) && !self.focus.contains_focused(window, cx))
+            {
+                self.focus.focus(window, cx);
+            }
+        } else {
+            let restore = self.restore_focus.take();
+            if self.focus.is_focused(window) {
+                if gate_cleared {
+                    let candidate = restore.filter(|handle| handle != &self.focus).or(pre_gate);
+                    window.blur(cx);
+                    self.schedule_post_gate_focus_restore(candidate, window, cx);
+                } else if !startup_active
+                    && lock_gate.is_none()
+                    && !gate_entered
+                    && let Some(previous) = restore
+                        .as_ref()
+                        .filter(|handle| **handle != self.focus && handle.is_rendered(window))
+                {
+                    previous.focus(window, cx);
+                } else if !gate_active && self.product.is_none() {
+                    self.workspace.focus_handle(cx).focus(window, cx);
+                } else {
+                    if gate_active && self.pre_gate_focus.is_none() {
+                        self.pre_gate_focus = restore.filter(|handle| handle != &self.focus);
+                    }
+                    window.blur(cx);
                 }
-                if this.chrome_key(event, window, cx) {
-                    cx.stop_propagation();
+            } else if lock_gate.is_some() {
+                if window.focused(cx).is_some() {
+                    window.blur(cx);
                 }
-            }))
-            .when(!cfg!(target_os = "macos"), |view| {
-                view.child(self.title_bar(window, cx))
-            })
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .when_some(
-                        self.product
-                            .clone()
-                            .filter(|_| !self.closing && !self.writers_paused),
-                        |view, product| view.child(product),
-                    )
-                    .when(
-                        self.product.is_none() && !self.closing && !self.writers_paused,
-                        |view| {
+            } else if gate_cleared {
+                self.schedule_post_gate_focus_restore(pre_gate, window, cx);
+            }
+        }
+        let body = if let Some(gate) = startup::gate(window, cx) {
+            gate.into_any_element()
+        } else if let Some(gate) = lock_gate {
+            gate.into_any_element()
+        } else if instruction_active {
+            // Shipping's `/app/instruction` route replaces the app while the browser hand-off runs.
+            self.instruction_root(cx).into_any_element()
+        } else {
+            div()
+                .size_full()
+                .relative()
+                .flex()
+                .flex_col()
+                .bg(colors.background)
+                .text_color(colors.foreground)
+                .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                    if !(this.closing || this.writers_paused) && this.chrome_key(event, window, cx)
+                    {
+                        cx.stop_propagation();
+                    }
+                }))
+                .when(self.has_window_chrome(), |view| {
+                    view.child(self.title_bar(window, cx))
+                })
+                .child(
+                    div()
+                        .id("application-content-scope")
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .when(input_blocked, |view| {
+                            view.role(gpui::Role::Group)
+                                .a11y_synthetic_children(|builder| {
+                                    let node = builder.parent_node();
+                                    node.set_hidden();
+                                    node.set_disabled();
+                                })
+                                .capture_any_mouse_down(|_, window, cx| {
+                                    window.prevent_default();
+                                    cx.stop_propagation();
+                                })
+                                .capture_any_mouse_up(|_, window, cx| {
+                                    window.prevent_default();
+                                    cx.stop_propagation();
+                                })
+                        })
+                        .when_some(self.product.clone(), |view, product| view.child(product))
+                        .when(self.product.is_none(), |view| {
                             view.child(
                                 div()
                                     .flex()
@@ -1951,29 +2367,160 @@ impl Render for ApplicationView {
                                             .h_full()
                                             .flex()
                                             .flex_col()
-                                            .child(
+                                            .child({
+                                                let hide =
+                                                    crate::i18n::t_resolved("Hide transcript", cx);
                                                 div()
                                                     .id("hide-meeting")
-                                                    .a11y_button("Hide transcript")
-                                                    .p_2()
+                                                    .a11y_button(hide.text)
+                                                    .a11y_language(hide.locale)
+                                                    .px_3()
+                                                    .py_2()
+                                                    .rounded(crate::ui::theme::radius::FULL)
                                                     .cursor_pointer()
-                                                    .child("Hide transcript")
+                                                    .child(hide.text)
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.meeting_open = false;
                                                         cx.notify();
-                                                    })),
-                                            )
+                                                    }))
+                                            })
                                             .child(div().flex_1().min_h_0().child(meeting)),
                                     )
                                 },
                             )
-                        },
-                    ),
-            )
-            .child(self.toasts.clone())
-            .when_some(self.title_menu(window, cx), |view, menu| view.child(menu))
-            .child(self.trial_dialogs.clone())
+                        })
+                        .when(input_blocked, |view| {
+                            view.child(
+                                div()
+                                    .id("application-input-block")
+                                    .absolute()
+                                    .inset_0()
+                                    .bg(colors.background.opacity(0.35))
+                                    .occlude()
+                                    .on_any_mouse_down(|_, window, cx| {
+                                        window.prevent_default();
+                                        cx.stop_propagation();
+                                    })
+                                    .on_scroll(|_, _, cx| {
+                                        cx.stop_propagation();
+                                    }),
+                            )
+                        }),
+                )
+                .child(self.toasts.clone())
+                .when_some(
+                    self.title_menu(window, cx).filter(|_| !input_blocked),
+                    |view, menu| view.child(menu),
+                )
+                .when(!input_blocked, |view| {
+                    view.child(self.trial_dialogs.clone())
+                })
+                .into_any_element()
+        };
+        let root = div()
+            .size_full()
+            .when(input_blocked, |view| view.track_focus(&self.focus))
+            .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                if this.closing || this.writers_paused {
+                    if is_quit_shortcut(&event.keystroke) {
+                        if this.handle_quit_shortcut_key_down(event, cx) {
+                            cx.stop_propagation();
+                        }
+                        return;
+                    }
+                    cx.stop_propagation();
+                }
+            }))
+            .child(body);
+        // Untranslated workspace subtrees stay tagged as English; localized views wrap themselves
+        // in `LocalizedRoot` / resolved-language scopes.
+        crate::i18n::locale_scope("app-locale-root", crate::i18n::SOURCE_LOCALE, root)
     }
+}
+
+pub(crate) fn recovery_toast_id(session: &SessionId) -> String {
+    format!("capture-recovery-{}", session.0)
+}
+
+pub(crate) fn offer_discard(
+    runtime: RuntimeHandle,
+    vault: PathBuf,
+    activities: retention::Activities,
+    capture: recovery::InterruptedCapture,
+    cx: &mut gpui::App,
+) {
+    let (session, transcript, retained) = (
+        capture.session.clone(),
+        capture.transcript.clone(),
+        capture.retained,
+    );
+    toasts::show(
+        interrupted_recovery_toast(
+            &capture,
+            move |_, cx| {
+                let work = runtime.clone();
+                let activities = activities.clone();
+                let (vault, session, transcript) =
+                    (vault.clone(), session.clone(), transcript.clone());
+                let reply = runtime.service(move |_| async move {
+                    recovery::discard(&work, &vault, session, transcript, retained, activities)
+                        .await
+                });
+                cx.spawn(async move |cx| {
+                    if let Err(error) = async { reply?.receive().await }.await {
+                        cx.update(|cx| {
+                            toasts::error(
+                                format!(
+                                    "The interrupted recording could not be discarded: {error}"
+                                ),
+                                cx,
+                            )
+                        });
+                    }
+                })
+                .detach();
+            },
+            cx,
+        ),
+        cx,
+    );
+}
+
+fn interrupted_recovery_toast(
+    capture: &recovery::InterruptedCapture,
+    on_discard: impl Fn(&mut Window, &mut gpui::App) + 'static,
+    cx: &gpui::App,
+) -> toasts::Toast {
+    let error = capture
+        .result
+        .as_ref()
+        .err()
+        .map(ToString::to_string)
+        .unwrap_or_default();
+    let error = error.trim();
+    let title = if capture.title.is_empty() {
+        crate::i18n::t("Untitled", cx)
+    } else {
+        &capture.title
+    };
+    let retry_guidance =
+        "Anarlog retries at the next launch, or you can discard its unrecovered audio.";
+    let description = if error.is_empty() {
+        retry_guidance.to_owned()
+    } else if error.ends_with(['.', '!', '?']) {
+        format!("{error} {retry_guidance}")
+    } else {
+        format!("{error}. {retry_guidance}")
+    };
+    let discard_label = crate::i18n::t_resolved("Discard", cx);
+    toasts::Toast::warning(format!(
+        "The interrupted recording in “{title}” could not be recovered"
+    ))
+    .id(recovery_toast_id(&capture.session))
+    .description(description)
+    .sticky()
+    .dismissible(false)
+    .localized_action(discard_label, on_discard)
 }
 
 /// Quits after the drain, starting a requested restart first on macOS, where quitting ends
@@ -1992,4 +2539,435 @@ fn quit_drained(cx: &mut gpui::App) {
         tracing::error!(%error, "the app could not relaunch");
     }
     cx.quit();
+}
+
+#[cfg(test)]
+mod attachment_pause_tests {
+    use std::{io::Cursor, path::PathBuf, sync::mpsc, time::Duration};
+
+    use desktop_runtime::{CancellationToken, Profile, RuntimeHandle, RuntimeState, ServiceError};
+    use futures::channel::oneshot;
+
+    use super::*;
+
+    struct PauseTestApp {
+        _profile: tempfile::TempDir,
+        runtime: RuntimeHandle,
+        session_id: SessionId,
+        vault: PathBuf,
+        app_entity: Entity<ApplicationView>,
+    }
+
+    fn start_pause_test_app(cx: &mut gpui::TestAppContext) -> PauseTestApp {
+        crate::platform::os::go_headless();
+        cx.executor().allow_parking();
+        let profile = tempfile::tempdir().unwrap();
+        let (runtime, ready) = crate::runtime_bridge::start(Profile {
+            database: profile.path().join("library.sqlite"),
+        })
+        .unwrap();
+        let mut state = runtime.state();
+        while matches!(*state.borrow_and_update(), RuntimeState::Starting) {
+            futures::executor::block_on(state.changed()).unwrap();
+        }
+        futures::executor::block_on(
+            runtime
+                .submit(|services| async move {
+                    sqlx::query("INSERT INTO app_settings (id, value_json) VALUES (?, 'false')")
+                        .bind(crate::product::onboarding::NEEDED_KEY)
+                        .execute(services.db.pool())
+                        .await
+                        .map(|_| ())
+                        .map_err(|error| ServiceError::Failed(error.to_string().into()))
+                })
+                .unwrap()
+                .receive(),
+        )
+        .unwrap();
+        let created = futures::executor::block_on(
+            runtime
+                .create_note("Pause barrier note".into())
+                .unwrap()
+                .receive(),
+        )
+        .unwrap();
+        let session_id = created.summary.id;
+
+        cx.update(crate::ui::theme::UiFonts::init);
+        let root_path = profile.path().to_path_buf();
+        let rt = runtime.clone();
+        let window = cx.add_window(|window, cx| {
+            ApplicationView::new(
+                rt,
+                ready,
+                crate::launch::Storage {
+                    channel: None,
+                    root: root_path.clone(),
+                    database_dir: root_path.clone(),
+                    pointer: Some(root_path.join("storage.json")),
+                },
+                window,
+                cx,
+            )
+        });
+        let app_entity = window.update(cx, |_, _, cx| cx.entity()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !cx.read(|cx| app_entity.read(cx).native_ready()) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for ApplicationView native_ready"
+            );
+            cx.executor().advance_clock(Duration::from_millis(5));
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let vault = cx.read(|cx| app_entity.read(cx).editor_vault.clone());
+        PauseTestApp {
+            _profile: profile,
+            runtime,
+            session_id,
+            vault,
+            app_entity,
+        }
+    }
+
+    #[gpui::test]
+    fn pause_writers_blocks_and_drains_attachment_imports_held_before_first_vault_write(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let PauseTestApp {
+            _profile,
+            runtime,
+            session_id,
+            vault,
+            app_entity,
+        } = start_pause_test_app(cx);
+        let service = crate::editor::AttachmentService::new(runtime.clone(), vault.clone());
+
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (import_done_tx, mut import_done_rx) = oneshot::channel();
+        let held_service = service.clone();
+        let held_session = session_id.clone();
+        cx.spawn(async move |_| {
+            let result = held_service
+                .import_reader_for_test(
+                    held_session,
+                    "held.bin".into(),
+                    Box::new(move || {
+                        let _ = entered_tx.send(());
+                        let _ = release_rx.recv();
+                        Ok(Box::new(Cursor::new(b"should-not-write".to_vec())))
+                    }),
+                )
+                .await;
+            let _ = import_done_tx.send(result);
+        })
+        .detach();
+        cx.run_until_parked();
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("import worker should start before first vault write");
+
+        // File copying runs outside the sequential DB queue, so unrelated reads still proceed.
+        let count: i64 = futures::executor::block_on(
+            runtime
+                .read(CancellationToken::new(), |services| async move {
+                    Ok(sqlx::query_scalar("SELECT COUNT(*) FROM sessions")
+                        .fetch_one(services.db.pool())
+                        .await
+                        .unwrap())
+                })
+                .unwrap()
+                .receive(),
+        )
+        .unwrap();
+        assert!(count >= 1);
+
+        let pause = cx.update(|cx| app_entity.update(cx, |app, cx| app.pause_writers(cx)));
+        let (pause_done_tx, mut pause_done_rx) = oneshot::channel();
+        cx.spawn(async move |_| {
+            let _ = pause_done_tx.send(pause.await);
+        })
+        .detach();
+        cx.run_until_parked();
+
+        // New imports are immediately refused while writers are paused.
+        assert!(
+            futures::executor::block_on(service.import_bytes(
+                session_id.clone(),
+                "late.txt".into(),
+                b"blocked".to_vec(),
+            ))
+            .is_err()
+        );
+
+        // `pause_writers` must remain blocked while the admitted import worker is still held.
+        for _ in 0..10 {
+            cx.executor().advance_clock(Duration::from_millis(5));
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            pause_done_rx.try_recv().unwrap().is_none(),
+            "pause_writers must not finish while an admitted import worker is still active"
+        );
+
+        // Releasing the worker lets it observe pause cancellation and drain cleanly.
+        release_tx.send(()).unwrap();
+        let drain_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let pause_result = loop {
+            cx.executor().advance_clock(Duration::from_millis(5));
+            cx.run_until_parked();
+            if let Some(result) = pause_done_rx.try_recv().unwrap() {
+                break result;
+            }
+            assert!(
+                std::time::Instant::now() < drain_deadline,
+                "timed out waiting for pause_writers to drain"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        pause_result.unwrap();
+        let import_result = loop {
+            cx.run_until_parked();
+            if let Some(result) = import_done_rx.try_recv().unwrap() {
+                break result;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(import_result.is_err());
+
+        let attachments_dir = anlg_fs_sync_core::FsSyncCore::new(vault)
+            .resolve_session_dir(session_id.0.as_ref())
+            .unwrap()
+            .join("attachments");
+        assert!(
+            !attachments_dir.exists()
+                || std::fs::read_dir(&attachments_dir)
+                    .unwrap()
+                    .next()
+                    .is_none(),
+            "cancelled import must not write files into the vault"
+        );
+        let row_count: i64 = futures::executor::block_on(
+            runtime
+                .read(CancellationToken::new(), |services| async move {
+                    Ok(
+                        sqlx::query_scalar("SELECT COUNT(*) FROM session_attachments")
+                            .fetch_one(services.db.pool())
+                            .await
+                            .unwrap(),
+                    )
+                })
+                .unwrap()
+                .receive(),
+        )
+        .unwrap();
+        assert_eq!(row_count, 0);
+
+        // Resuming writers re-enables attachment imports.
+        cx.update(|cx| app_entity.update(cx, |app, cx| app.resume_writers(cx)));
+        let imported = futures::executor::block_on(service.import_bytes(
+            session_id,
+            "after-resume.txt".into(),
+            b"resumed".to_vec(),
+        ))
+        .unwrap();
+        assert_eq!(imported.size, 7);
+
+        let _ = futures::executor::block_on(runtime.shutdown());
+    }
+
+    #[gpui::test]
+    fn pause_writers_removes_staged_attachment_file_when_cancelled_before_metadata_commit(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let PauseTestApp {
+            _profile,
+            runtime,
+            session_id,
+            vault,
+            app_entity,
+        } = start_pause_test_app(cx);
+        let service = crate::editor::AttachmentService::new(runtime.clone(), vault.clone());
+
+        let (staged_tx, staged_rx) = mpsc::channel::<PathBuf>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let (import_done_tx, mut import_done_rx) = oneshot::channel();
+        let held_service = service.clone();
+        let held_session = session_id.clone();
+        cx.spawn(async move |_| {
+            let result = held_service
+                .import_bytes_with_stage_barrier_for_test(
+                    held_session,
+                    "staged.bin".into(),
+                    b"copied-before-pause".to_vec(),
+                    staged_tx,
+                    release_rx,
+                )
+                .await;
+            let _ = import_done_tx.send(result);
+        })
+        .detach();
+        cx.run_until_parked();
+
+        let staged_path = staged_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("import worker should stage file in vault before barrier");
+        assert!(
+            staged_path.is_file(),
+            "staged file must exist in the vault before pause_writers cancels metadata commit"
+        );
+
+        let pause = cx.update(|cx| app_entity.update(cx, |app, cx| app.pause_writers(cx)));
+        let (pause_done_tx, mut pause_done_rx) = oneshot::channel();
+        cx.spawn(async move |_| {
+            let _ = pause_done_tx.send(pause.await);
+        })
+        .detach();
+        cx.run_until_parked();
+
+        // `pause_writers` must wait until the staged import cancels and removes its staged file.
+        for _ in 0..10 {
+            cx.executor().advance_clock(Duration::from_millis(5));
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            pause_done_rx.try_recv().unwrap().is_none(),
+            "pause_writers must not finish before post-copy staged-file cleanup completes"
+        );
+
+        release_tx.send(()).unwrap();
+        let drain_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let pause_result = loop {
+            cx.executor().advance_clock(Duration::from_millis(5));
+            cx.run_until_parked();
+            if let Some(result) = pause_done_rx.try_recv().unwrap() {
+                break result;
+            }
+            assert!(
+                std::time::Instant::now() < drain_deadline,
+                "timed out waiting for pause_writers to drain post-copy cleanup"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        pause_result.unwrap();
+        let import_result = loop {
+            cx.run_until_parked();
+            if let Some(result) = import_done_rx.try_recv().unwrap() {
+                break result;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(import_result.is_err());
+        assert!(
+            !staged_path.exists(),
+            "post-copy pause cancellation must remove the staged vault file"
+        );
+
+        let attachments_dir = anlg_fs_sync_core::FsSyncCore::new(vault)
+            .resolve_session_dir(session_id.0.as_ref())
+            .unwrap()
+            .join("attachments");
+        assert!(
+            !attachments_dir.exists()
+                || std::fs::read_dir(&attachments_dir)
+                    .unwrap()
+                    .next()
+                    .is_none(),
+            "vault attachments directory must remain empty after post-copy pause cleanup"
+        );
+        let row_count: i64 = futures::executor::block_on(
+            runtime
+                .read(CancellationToken::new(), |services| async move {
+                    Ok(
+                        sqlx::query_scalar("SELECT COUNT(*) FROM session_attachments")
+                            .fetch_one(services.db.pool())
+                            .await
+                            .unwrap(),
+                    )
+                })
+                .unwrap()
+                .receive(),
+        )
+        .unwrap();
+        assert_eq!(row_count, 0);
+
+        let _ = futures::executor::block_on(runtime.shutdown());
+    }
+
+    #[gpui::test]
+    fn pause_writers_fails_recoverably_when_stalled_import_cannot_drain(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let PauseTestApp {
+            _profile,
+            runtime,
+            session_id,
+            vault,
+            app_entity,
+        } = start_pause_test_app(cx);
+        let service = crate::editor::AttachmentService::new(runtime.clone(), vault.clone());
+
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let held_service = service.clone();
+        let held_session = session_id.clone();
+        cx.spawn(async move |_| {
+            let _ = held_service
+                .import_reader_for_test(
+                    held_session,
+                    "stalled.bin".into(),
+                    Box::new(move || {
+                        let _ = entered_tx.send(());
+                        let _ = release_rx.recv();
+                        Ok(Box::new(Cursor::new(b"stalled-source".to_vec())))
+                    }),
+                )
+                .await;
+        })
+        .detach();
+        cx.run_until_parked();
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("stalled import worker should enter reader");
+
+        let host_effects = cx.read(|cx| Arc::clone(&app_entity.read(cx).host_effects));
+        let (pause_done_tx, mut pause_done_rx) = oneshot::channel();
+        cx.spawn(async move |_| {
+            let result = crate::product::local::HostEffects::pause_writers(&*host_effects).await;
+            let _ = pause_done_tx.send(result);
+        })
+        .detach();
+        cx.run_until_parked();
+
+        assert!(
+            cx.read(|cx| app_entity.read(cx).writers_paused),
+            "HostCommand::Pause must enter paused state before waiting for import drain"
+        );
+        cx.executor().advance_clock(Duration::from_secs(11));
+        cx.run_until_parked();
+        let pause_result = pause_done_rx.try_recv().unwrap().expect(
+            "HostCommand::Pause must time out instead of hanging forever on a stalled import",
+        );
+        assert!(pause_result.is_err());
+
+        // HostCommand::Pause automatically resumes writers on drain timeout without manual recovery.
+        assert!(
+            !cx.read(|cx| app_entity.read(cx).writers_paused),
+            "HostCommand::Pause must automatically clear writers_paused when drain fails"
+        );
+        let recovered = futures::executor::block_on(service.import_bytes(
+            session_id,
+            "recovered.txt".into(),
+            b"ok".to_vec(),
+        ));
+        assert!(recovered.is_ok());
+
+        let _ = release_tx.send(());
+        let _ = futures::executor::block_on(runtime.shutdown());
+    }
 }

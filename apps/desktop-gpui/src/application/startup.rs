@@ -17,7 +17,7 @@ use crate::{
     platform::package,
     ui::{
         a11y::Accessible,
-        theme::{MEDIUM, Theme, UiFonts, monospace_font, theme},
+        theme::{MEDIUM, Theme, UiFonts, monospace_font, radius, theme},
     },
 };
 
@@ -245,6 +245,7 @@ fn support_link(
         .track_focus(focus)
         .a11y_link(label)
         .px_1()
+        .rounded(radius::SM)
         .border_1()
         .border_color(if focus.is_focused(window) {
             colors.ring
@@ -260,6 +261,11 @@ fn support_link(
         })
         .on_click(move |_, _, cx| cx.open_url(url))
         .child(text)
+}
+
+pub fn is_active(cx: &App) -> bool {
+    cx.try_global::<StartupGate>()
+        .is_some_and(|gate| gate.notice.is_some())
 }
 
 pub fn gate(window: &mut Window, cx: &mut App) -> Option<Div> {
@@ -350,6 +356,7 @@ pub fn gate(window: &mut Window, cx: &mut App) -> Option<Div> {
                             view.child(
                                 div()
                                     .w_full()
+                                    .rounded(radius::LG)
                                     .border_1()
                                     .border_color(colors.border)
                                     .bg(colors.muted)
@@ -407,6 +414,7 @@ pub fn gate(window: &mut Window, cx: &mut App) -> Option<Div> {
                                         .a11y_button(copy_label)
                                         .h(px(36.))
                                         .px_4()
+                                        .rounded(radius::FULL)
                                         .flex()
                                         .items_center()
                                         .justify_center()
@@ -434,13 +442,16 @@ pub fn gate(window: &mut Window, cx: &mut App) -> Option<Div> {
                                         })
                                         .child(copy_label),
                                 )
-                                .child(
+                                .child({
+                                    let quit = crate::i18n::t_resolved("Quit", cx);
                                     div()
                                         .id("startup-quit")
                                         .track_focus(&focus.quit)
-                                        .a11y_button("Quit")
+                                        .a11y_button(quit.text)
+                                        .a11y_language(quit.locale)
                                         .h(px(36.))
                                         .px_4()
+                                        .rounded(radius::FULL)
                                         .flex()
                                         .items_center()
                                         .justify_center()
@@ -462,8 +473,8 @@ pub fn gate(window: &mut Window, cx: &mut App) -> Option<Div> {
                                             cx.stop_propagation();
                                         })
                                         .on_click(|_, _, cx| cx.quit())
-                                        .child("Quit"),
-                                ),
+                                        .child(quit.text)
+                                }),
                         )
                         .when(copied, |view| {
                             view.child(

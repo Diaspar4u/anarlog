@@ -12,8 +12,9 @@ use gpui::{
 };
 
 use super::{
-    MarkdownOptions, STARTERS, Settings, StarterCommand, StarterId, Step, StepKind, StepType,
-    Target, Trigger, Workflow, assets,
+    BRIEF_LEAD_OPTIONS, CRM_PROVIDERS, MarkdownOptions, SELECTABLE_CRM_PROVIDERS, STARTERS,
+    Settings, StarterCommand, StarterId, Step, StepKind, StepType, Target, Trigger, Workflow,
+    assets, encode_brief_config,
 };
 use crate::ui::a11y::Accessible;
 use crate::{
@@ -28,7 +29,7 @@ use crate::{
     },
     ui::{
         input::{InputEvent, TextInput},
-        theme::{Theme, is_dark, theme},
+        theme::{Theme, is_dark, radius, theme},
     },
     workspace::{
         automation_runner::{AutomationClient, Choice, Connection, TargetList},
@@ -65,6 +66,8 @@ enum Menu {
     StepType(Arc<str>),
     DriveFormat(Arc<str>),
     Targets(Arc<str>),
+    BriefLead(Arc<str>),
+    BriefCrm(Arc<str>),
 }
 
 enum Load<T> {
@@ -122,12 +125,28 @@ pub struct AutomationsView {
 
 impl AutomationsView {
     pub fn new(runtime: RuntimeHandle, cx: &mut Context<Self>) -> Self {
-        let search = cx.new(|cx| TextInput::new("Search automations...", cx).inline());
+        let search =
+            cx.new(|cx| TextInput::new(crate::i18n::t("Search automations...", cx), cx).inline());
         let subscription = cx.subscribe(&search, |this, _, event, cx| {
             if matches!(event, InputEvent::Changed) {
                 this.context = None;
                 cx.notify();
             }
+        });
+        let locale_subscription = cx.observe_global::<crate::i18n::LocaleState>(|this, cx| {
+            let search_placeholder = crate::i18n::t("Search automations...", cx);
+            this.search.update(cx, |input, cx| {
+                input.set_placeholder(search_placeholder);
+                cx.notify();
+            });
+            let notion_placeholder = crate::i18n::t("Search pages shared with Anarlog…", cx);
+            for (input, _) in this.notion_queries.values() {
+                input.update(cx, |input, cx| {
+                    input.set_placeholder(notion_placeholder);
+                    cx.notify();
+                });
+            }
+            cx.notify();
         });
         let shared_library = cx.new(|cx| {
             SharedLibrary::new(
@@ -160,7 +179,7 @@ impl AutomationsView {
             notices: 0,
             cancel: CancellationToken::new(),
             focus: cx.focus_handle(),
-            _subscriptions: vec![subscription],
+            _subscriptions: vec![subscription, locale_subscription],
         }
     }
 
@@ -246,7 +265,7 @@ impl AutomationsView {
                 .find(|chat| &chat.id == group)
                 .map(|chat| chat.title.trim().to_owned())
                 .filter(|title| !title.is_empty())
-                .unwrap_or_else(|| "Untitled automation".into());
+                .unwrap_or_else(|| crate::i18n::t("Untitled automation", cx).into());
             if !self
                 .settings
                 .workflows
@@ -290,7 +309,11 @@ impl AutomationsView {
             let _ = this.update(cx, |this, cx| {
                 match result {
                     Ok(value) => then(this, value, cx),
-                    Err(_) => this.toast(Tone::Error, "Could not update the automation", cx),
+                    Err(_) => this.toast(
+                        Tone::Error,
+                        crate::i18n::t("Could not update the automation", cx),
+                        cx,
+                    ),
                 }
                 cx.notify();
             });
@@ -308,7 +331,7 @@ impl AutomationsView {
     }
 
     fn create(&mut self, cx: &mut Context<Self>) {
-        let workflow = Workflow::empty(None, None, "Untitled automation");
+        let workflow = Workflow::empty(None, None, crate::i18n::t("Untitled automation", cx));
         let id = workflow.id.clone();
         let reply = super::save(&self.runtime, workflow);
         self.write(
@@ -336,7 +359,11 @@ impl AutomationsView {
             let _ = this.update(cx, |this, cx| {
                 this.pending = false;
                 if result.is_err() {
-                    this.toast(Tone::Error, "Could not update the automation", cx);
+                    this.toast(
+                        Tone::Error,
+                        crate::i18n::t("Could not update the automation", cx),
+                        cx,
+                    );
                 }
                 cx.notify();
             });
@@ -384,22 +411,22 @@ impl AutomationsView {
         self.settings.workflow(id).cloned()
     }
 
-    fn selected_workflow(&self, selection: &Selection) -> Option<Workflow> {
+    fn selected_workflow(&self, selection: &Selection, cx: &gpui::App) -> Option<Workflow> {
+        let untitled = crate::i18n::t("Untitled automation", cx);
         match selection {
-            Selection::Workflow(id) => {
-                Some(self.settings.workflow(id).cloned().unwrap_or_else(|| {
-                    Workflow::empty(Some(id.clone()), None, "Untitled automation")
-                }))
-            }
+            Selection::Workflow(id) => Some(
+                self.settings
+                    .workflow(id)
+                    .cloned()
+                    .unwrap_or_else(|| Workflow::empty(Some(id.clone()), None, untitled)),
+            ),
             Selection::Chat(group) => Some(
                 self.settings
                     .workflows
                     .iter()
                     .find(|workflow| workflow.chat_group_id.as_ref() == Some(group))
                     .cloned()
-                    .unwrap_or_else(|| {
-                        Workflow::empty(None, Some(group.clone()), "Untitled automation")
-                    }),
+                    .unwrap_or_else(|| Workflow::empty(None, Some(group.clone()), untitled)),
             ),
             Selection::Starter(_) => None,
         }
@@ -431,7 +458,7 @@ impl AutomationsView {
             reply,
             move |this, _, cx| {
                 this.clear(&selection);
-                this.toast(Tone::Success, message, cx);
+                this.toast(Tone::Success, crate::i18n::t(message, cx), cx);
             },
             cx,
         );
@@ -446,9 +473,38 @@ impl AutomationsView {
         };
         let failure = match &command {
             StarterCommand::SaveDraft => "Could not save the automation draft",
-            StarterCommand::SetTarget(_) => "Could not save the automation setting",
+            StarterCommand::SetTarget(_)
+            | StarterCommand::SetBriefLead(_)
+            | StarterCommand::SetBriefCrm(_) => "Could not save the automation setting",
             _ => "Could not update the automation",
         };
+        // Optimistically update local settings so rapid edits to sibling fields
+        // (e.g. brief lead time + CRM source) reflect immediately without waiting for the watch.
+        match &command {
+            StarterCommand::SetBriefLead(lead_minutes) => {
+                let (_, current_crm) = self.settings.brief_starter_config();
+                let encoded = encode_brief_config(*lead_minutes, current_crm.as_deref());
+                Arc::make_mut(&mut self.settings).set_setting_value(
+                    "automation_pre_meeting_brief_config",
+                    serde_json::Value::String(encoded),
+                );
+            }
+            StarterCommand::SetBriefCrm(crm_provider) => {
+                let (current_lead, _) = self.settings.brief_starter_config();
+                let encoded = encode_brief_config(current_lead, crm_provider.as_deref());
+                Arc::make_mut(&mut self.settings).set_setting_value(
+                    "automation_pre_meeting_brief_config",
+                    serde_json::Value::String(encoded),
+                );
+            }
+            StarterCommand::SetTarget(target) => {
+                if let Some([_, key, _]) = id.keys() {
+                    Arc::make_mut(&mut self.settings)
+                        .set_setting_value(key, serde_json::Value::String(target.clone()));
+                }
+            }
+            _ => {}
+        }
         self.pending = true;
         self.menu = None;
         let reply = super::starter_command(&self.runtime, id, command);
@@ -457,9 +513,11 @@ impl AutomationsView {
             let _ = this.update(cx, |this, cx| {
                 this.pending = false;
                 match (result, success) {
-                    (Ok(()), Some(message)) => this.toast(Tone::Success, message, cx),
+                    (Ok(()), Some(message)) => {
+                        this.toast(Tone::Success, crate::i18n::t(message, cx), cx)
+                    }
                     (Ok(()), None) => {}
-                    (Err(_), _) => this.toast(Tone::Error, failure, cx),
+                    (Err(_), _) => this.toast(Tone::Error, crate::i18n::t(failure, cx), cx),
                 }
                 cx.notify();
             });
@@ -473,7 +531,7 @@ impl AutomationsView {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("Choose export folder".into()),
+            prompt: Some(crate::i18n::t("Choose export folder", cx).into()),
         });
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(paths))) = picker.await else {
@@ -519,12 +577,12 @@ impl AutomationsView {
             .map(|cloud| cloud.0.clone())
             .filter(|_| self.client.is_some());
         let Some(cloud) = cloud else {
-            // Shipping cannot open the setup without a session and says so.
-            self.toast(
-                Tone::Error,
-                "Could not start the integration setup. Try again.",
-                cx,
-            );
+            let message = if !self.signed_in {
+                crate::i18n::t("Sign in to continue", cx)
+            } else {
+                crate::i18n::t(crate::product::integrations::SETUP_ERROR, cx)
+            };
+            self.toast(Tone::Error, message, cx);
             return;
         };
         let action = if connection.is_some() {
@@ -544,12 +602,15 @@ impl AutomationsView {
             let result = job.await;
             let _ = this.update(cx, |this, cx| {
                 this.opening = false;
-                if result.is_err() {
-                    this.toast(
-                        Tone::Error,
-                        "Could not start the integration setup. Try again.",
-                        cx,
-                    );
+                if let Err(error) = result
+                    && !matches!(error, desktop_runtime::ServiceError::Cancelled)
+                {
+                    if crate::product::integrations::is_pro_required(&error) {
+                        this.notify_pro(cx);
+                    } else {
+                        let message = crate::product::integrations::setup_error_message(&error, cx);
+                        this.toast(Tone::Error, message, cx);
+                    }
                 }
                 cx.notify();
             });
@@ -633,8 +694,8 @@ impl AutomationsView {
     fn notify_pro(&mut self, cx: &mut Context<Self>) {
         self.show_notice(
             Notice::Plan(list::WarningToast {
-                message: PRO_REQUIRED,
-                action: "Upgrade",
+                message: crate::i18n::t(PRO_REQUIRED, cx),
+                action: crate::i18n::t("Upgrade", cx),
                 remaining_ms: 6_000,
                 total_ms: 6_000,
                 paused: false,
@@ -723,7 +784,9 @@ impl AutomationsView {
         if let Some((input, _)) = self.notion_queries.get(key) {
             return input.clone();
         }
-        let input = cx.new(|cx| TextInput::new("Search pages shared with Anarlog…", cx).inline());
+        let input = cx.new(|cx| {
+            TextInput::new(crate::i18n::t("Search pages shared with Anarlog…", cx), cx).inline()
+        });
         let subscription = cx.subscribe(&input, |this, _, event, cx| {
             if matches!(event, InputEvent::Submitted) {
                 cx.notify();
@@ -763,7 +826,7 @@ impl AutomationsView {
     }
 
     /// The sidebar's rows in order: starters, then workflows, then chat automations.
-    fn visible_items(&self, search: &str) -> Vec<Selection> {
+    fn visible_items(&self, search: &str, cx: &gpui::App) -> Vec<Selection> {
         let query = search.trim().to_lowercase();
         let matches = |text: &str| query.is_empty() || text.to_lowercase().contains(&query);
         let with_workflow = self
@@ -774,7 +837,12 @@ impl AutomationsView {
             .collect::<Vec<_>>();
         STARTERS
             .iter()
-            .filter(|starter| matches(starter.title) || matches(starter.description))
+            .filter(|starter| {
+                matches(starter.title)
+                    || matches(crate::i18n::t(starter.title, cx))
+                    || matches(starter.description)
+                    || matches(crate::i18n::t(starter.description, cx))
+            })
             .map(|starter| Selection::Starter(starter.id))
             .chain(
                 self.settings
@@ -798,7 +866,7 @@ impl AutomationsView {
         let colors = theme(window);
         let search = self.search.read(cx).buffer.text.clone();
         let searching = !search.is_empty();
-        let items = self.visible_items(&search);
+        let items = self.visible_items(&search, cx);
         let current = self.current();
         let starters = items
             .iter()
@@ -859,6 +927,7 @@ impl AutomationsView {
                     this.search
                         .update(cx, |input, cx| input.set_text(String::new(), cx));
                 }),
+                cx,
             ))
             .child(
                 div()
@@ -872,36 +941,41 @@ impl AutomationsView {
                             view.child(list::empty_list(
                                 "ZapIcon",
                                 if searching {
-                                    "No automations found"
+                                    crate::i18n::t("No automations found", cx)
                                 } else {
-                                    "No automations yet"
+                                    crate::i18n::t("No automations yet", cx)
                                 },
                                 colors,
                             ))
                         } else {
                             view.when(!starters.is_empty(), |view| {
-                                view.child(div().pb_2().child(section("Get started")).children(
-                                    starters.iter().map(|item| {
-                                        self.list_item(
-                                            item,
-                                            current.as_ref() == Some(item),
-                                            colors,
-                                            cx,
-                                        )
-                                    }),
-                                ))
+                                view.child(
+                                    div()
+                                        .pb_2()
+                                        .child(section(crate::i18n::t("Get started", cx)))
+                                        .children(starters.iter().map(|item| {
+                                            self.list_item(
+                                                item,
+                                                current.as_ref() == Some(item),
+                                                colors,
+                                                cx,
+                                            )
+                                        })),
+                                )
                             })
                             .when(!mine.is_empty(), |view| {
-                                view.child(div().child(section("My automations")).children(
-                                    mine.iter().map(|item| {
-                                        self.list_item(
-                                            item,
-                                            current.as_ref() == Some(item),
-                                            colors,
-                                            cx,
-                                        )
-                                    }),
-                                ))
+                                view.child(
+                                    div()
+                                        .child(section(crate::i18n::t("My automations", cx)))
+                                        .children(mine.iter().map(|item| {
+                                            self.list_item(
+                                                item,
+                                                current.as_ref() == Some(item),
+                                                colors,
+                                                cx,
+                                            )
+                                        })),
+                                )
                             })
                             .child(self.shared_library.clone())
                         }
@@ -930,7 +1004,7 @@ impl AutomationsView {
             Selection::Starter(id) => (
                 format!("starter-{id:?}").into(),
                 starter_icon(*id, 16., false, colors),
-                super::starter(*id).title.into(),
+                crate::i18n::t_shared(super::starter(*id).title, cx),
                 None,
             ),
             Selection::Workflow(id) => {
@@ -940,8 +1014,11 @@ impl AutomationsView {
                 (
                     format!("workflow-{id}").into(),
                     list::icon("ZapIcon", 16., violet).into_any_element(),
-                    workflow.display_title().to_owned().into(),
-                    Some(if workflow.enabled { "Enabled" } else { "Draft" }.into()),
+                    workflow.localized_display_title(cx).to_owned().into(),
+                    Some(crate::i18n::t_shared(
+                        if workflow.enabled { "Enabled" } else { "Draft" },
+                        cx,
+                    )),
                 )
             }
             Selection::Chat(id) => {
@@ -1023,11 +1100,14 @@ impl AutomationsView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let edit = item.clone();
-        let remove_label = if matches!(item, Selection::Starter(_)) {
-            "Remove"
-        } else {
-            "Delete"
-        };
+        let remove_label = crate::i18n::t(
+            if matches!(item, Selection::Starter(_)) {
+                "Remove"
+            } else {
+                "Delete"
+            },
+            cx,
+        );
         deferred(
             anchored().position(position).snap_to_window().child(
                 list::context_menu(colors)
@@ -1038,12 +1118,12 @@ impl AutomationsView {
                         cx.notify();
                     }))
                     .child(
-                        list::context_item("edit", "Edit", colors).on_click(cx.listener(
-                            move |this, _, _, cx| {
+                        list::context_item("edit", crate::i18n::t("Edit", cx), colors).on_click(
+                            cx.listener(move |this, _, _, cx| {
                                 this.context = None;
                                 this.select(edit.clone(), cx);
-                            },
-                        )),
+                            }),
+                        ),
                     )
                     .child(div().mx(px(-4.)).my_1().h(px(1.)).bg(colors.border))
                     .child(list::context_item("remove", remove_label, colors).on_click(
@@ -1055,16 +1135,19 @@ impl AutomationsView {
         .into_any_element()
     }
 
-    fn render_overview(&self, colors: Theme) -> AnyElement {
+    fn render_overview(&self, colors: Theme, cx: &gpui::App) -> AnyElement {
         let column = column()
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .child(page_title("Automations"))
+                    .child(page_title(crate::i18n::t("Automations", cx)))
                     .child(description(
-                        "Automate what happens before, during, or after meetings based on the conditions you choose.",
+                        crate::i18n::t(
+                            "Automate what happens before, during, or after meetings based on the conditions you choose.",
+                            cx,
+                        ),
                         colors,
                     )),
             )
@@ -1077,6 +1160,7 @@ impl AutomationsView {
                     .flex_col()
                     .items_center()
                     .justify_center()
+                    .rounded(radius::XL)
                     .border_1()
                     .border_dashed()
                     .border_color(colors.border)
@@ -1084,6 +1168,7 @@ impl AutomationsView {
                     .child(
                         div()
                             .size(px(44.))
+                            .rounded(radius::LG)
                             .flex()
                             .items_center()
                             .justify_center()
@@ -1098,7 +1183,7 @@ impl AutomationsView {
                             .text_sm()
                             .line_height(px(20.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("No automation draft yet"),
+                            .child(crate::i18n::t("No automation draft yet", cx)),
                     )
                     .child(
                         div()
@@ -1108,7 +1193,10 @@ impl AutomationsView {
                             .text_xs()
                             .line_height(px(19.5))
                             .text_color(colors.muted_foreground)
-                            .child("Choose a starter from the sidebar, or create a workflow and add steps like Zapier."),
+                            .child(crate::i18n::t(
+                                "Choose a starter from the sidebar, or create a workflow and add steps like Zapier.",
+                                cx,
+                            )),
                     ),
             );
         scroll_area("automations-overview", column).into_any_element()
@@ -1242,7 +1330,7 @@ impl AutomationsView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let colors = theme(window);
-        let Some(workflow) = self.selected_workflow(selection) else {
+        let Some(workflow) = self.selected_workflow(selection, cx) else {
             return div().into_any_element();
         };
         let (title, description): (SharedString, Option<SharedString>) = match selection {
@@ -1251,18 +1339,21 @@ impl AutomationsView {
                 let title = chat
                     .map(|chat| chat.title.trim().to_owned())
                     .filter(|title| !title.is_empty())
-                    .unwrap_or_else(|| workflow.display_title().to_owned());
+                    .unwrap_or_else(|| workflow.localized_display_title(cx).to_owned());
                 let created = chat
                     .and_then(|chat| relative(&chat.created_at))
-                    .map(|created| format!("Created {created}").into());
+                    .map(|created| {
+                        crate::i18n::tf("Created {createdAt}", &[("createdAt", &created)], cx)
+                            .into()
+                    });
                 (title.into(), created)
             }
             _ => (
-                workflow.display_title().to_owned().into(),
-                Some(
-                    "Add a trigger and actions. Chat on the right can help you refine the workflow."
-                        .into(),
-                ),
+                workflow.localized_display_title(cx).to_owned().into(),
+                Some(crate::i18n::t_shared(
+                    "Add a trigger and actions. Chat on the right can help you refine the workflow.",
+                    cx,
+                )),
             ),
         };
         let ready_billing = Self::billing_ready(cx);
@@ -1274,16 +1365,20 @@ impl AutomationsView {
             .flex()
             .items_center()
             .gap_2()
-            .child(list::share_button("automation-share", colors).on_click({
-                let (id, title): (Arc<str>, Arc<str>) =
-                    (workflow.id.clone(), workflow.display_title().into());
-                cx.listener(move |this, _, _, cx| this.share(id.clone(), title.clone(), cx))
-            }))
+            .child(
+                list::share_button("automation-share", colors, cx).on_click({
+                    let (id, title): (Arc<str>, Arc<str>) = (
+                        workflow.id.clone(),
+                        workflow.localized_display_title(cx).into(),
+                    );
+                    cx.listener(move |this, _, _, cx| this.share(id.clone(), title.clone(), cx))
+                }),
+            )
             .child(if enabled {
                 button(
                     "automation-disable",
                     None,
-                    "Disable",
+                    crate::i18n::t("Disable", cx),
                     Variant::Outline,
                     ready_billing && !self.pending,
                     colors,
@@ -1297,7 +1392,7 @@ impl AutomationsView {
                 button(
                     "automation-enable",
                     Some(catalog_icons::path("ZapIcon")),
-                    "Save & enable",
+                    crate::i18n::t("Save & enable", cx),
                     Variant::Primary,
                     !enable_disabled,
                     colors,
@@ -1308,7 +1403,13 @@ impl AutomationsView {
                     }
                 }))
             })
-            .child(self.actions_menu("Delete automation", selection.clone(), window, colors, cx))
+            .child(self.actions_menu(
+                crate::i18n::t("Delete automation", cx),
+                selection.clone(),
+                window,
+                colors,
+                cx,
+            ))
             .into_any_element();
         let body = self.render_builder(&workflow, window, cx);
         self.details(
@@ -1330,7 +1431,7 @@ impl AutomationsView {
     ) -> AnyElement {
         let colors = theme(window);
         let id = workflow.id.clone();
-        let has_drive = workflow.has_drive();
+        let requires_summary = workflow.requires_summary();
         let trigger_open = self.menu == Some(Menu::Trigger);
         let trigger_id = id.clone();
         let trigger_select = div()
@@ -1340,43 +1441,60 @@ impl AutomationsView {
             .child(
                 select_trigger(
                     "workflow-trigger",
-                    workflow.trigger.label().into(),
+                    crate::i18n::t_shared(workflow.trigger.label(), cx),
                     false,
                     true,
                     colors,
                 )
-                .aria_label("Trigger")
+                .aria_label(crate::i18n::t("Trigger", cx))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| this.toggle(Menu::Trigger, cx)),
                 ),
             )
             .when(trigger_open, |view| {
-                let options = [Trigger::NoteEnhanced, Trigger::MeetingCompleted]
-                    .into_iter()
-                    .map(|trigger| {
-                        let id = trigger_id.clone();
-                        SelectOption {
-                            key: trigger.key().into(),
-                            label: trigger.label().into(),
-                            selected: workflow.trigger == trigger,
-                            enabled: trigger == Trigger::NoteEnhanced || !has_drive,
-                            on_select: Box::new(cx.listener(move |this, _, _, cx| {
-                                this.edit_workflow(&id, |workflow| workflow.trigger = trigger, cx)
-                            })),
-                        }
-                    })
-                    .collect();
+                let has_brief = workflow
+                    .steps
+                    .iter()
+                    .any(|step| step.kind() == StepType::PreMeetingBrief);
+                let has_post_meeting = workflow
+                    .steps
+                    .iter()
+                    .any(|step| step.kind() != StepType::PreMeetingBrief);
+                let options = [
+                    Trigger::BeforeMeeting,
+                    Trigger::NoteEnhanced,
+                    Trigger::MeetingCompleted,
+                ]
+                .into_iter()
+                .map(|trigger| {
+                    let id = trigger_id.clone();
+                    SelectOption {
+                        key: trigger.key().into(),
+                        label: crate::i18n::t_shared(trigger.label(), cx),
+                        selected: workflow.trigger == trigger,
+                        enabled: match trigger {
+                            Trigger::BeforeMeeting => !has_post_meeting,
+                            Trigger::NoteEnhanced => !has_brief,
+                            Trigger::MeetingCompleted => !requires_summary && !has_brief,
+                        },
+                        on_select: Box::new(cx.listener(move |this, _, _, cx| {
+                            this.edit_workflow(&id, |workflow| workflow.trigger = trigger, cx)
+                        })),
+                    }
+                })
+                .collect();
                 view.child(select_menu(options, Some(320.), colors))
             });
         let mut cards = vec![workflow_card(
             WorkflowCardKind::Trigger,
-            "When this happens".into(),
-            "Trigger",
+            crate::i18n::t_shared("When this happens", cx),
+            crate::i18n::t("Trigger", cx),
             true,
             None,
             trigger_select.into_any_element(),
             colors,
+            cx,
         )];
         for (index, step) in workflow.steps.iter().enumerate() {
             let remove = {
@@ -1399,11 +1517,12 @@ impl AutomationsView {
                     .child(workflow_card(
                         WorkflowCardKind::Action,
                         format!("Then {}", index + 1).into(),
-                        "Action",
+                        crate::i18n::t("Action", cx),
                         step.ready(),
                         Some(remove.into_any_element()),
                         content,
                         colors,
+                        cx,
                     ))
                     .into_any_element(),
             );
@@ -1411,6 +1530,7 @@ impl AutomationsView {
         cards.push(arrow(colors));
         cards.push(self.render_add_step(workflow, colors, cx));
         div()
+            .rounded(radius::XL)
             .overflow_hidden()
             .border_1()
             .border_color(colors.border)
@@ -1432,10 +1552,13 @@ impl AutomationsView {
                                     .text_sm()
                                     .line_height(px(20.))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Workflow"),
+                                    .child(crate::i18n::t("Workflow", cx)),
                             )
                             .child(badge(
-                                if workflow.enabled { "Enabled" } else { "Draft" },
+                                crate::i18n::t(
+                                    if workflow.enabled { "Enabled" } else { "Draft" },
+                                    cx,
+                                ),
                                 false,
                                 colors,
                             )),
@@ -1446,7 +1569,10 @@ impl AutomationsView {
                             .text_xs()
                             .line_height(px(16.))
                             .text_color(colors.muted_foreground)
-                            .child("Add a trigger, then stack actions like Zapier."),
+                            .child(crate::i18n::t(
+                                "Add a trigger, then stack actions like Zapier.",
+                                cx,
+                            )),
                     ),
             )
             .child(div().p_5().flex().flex_col().gap_2().children(cards))
@@ -1462,10 +1588,13 @@ impl AutomationsView {
                                 .text_xs()
                                 .line_height(px(16.))
                                 .text_color(colors.muted_foreground)
-                                .child("Add at least one configured action before enabling."),
+                                .child(crate::i18n::t(
+                                    "Add at least one configured action before enabling.",
+                                    cx,
+                                )),
                         )
                     })
-                    .children(last_run_line(workflow.last_run.as_ref(), colors)),
+                    .children(last_run_line(workflow.last_run.as_ref(), colors, cx)),
             )
             .into_any_element()
     }
@@ -1478,13 +1607,16 @@ impl AutomationsView {
     ) -> AnyElement {
         let open = self.menu == Some(Menu::AddStep);
         let id = workflow.id.clone();
+        let before_meeting = workflow.trigger == Trigger::BeforeMeeting;
         let note_enhanced = workflow.trigger == Trigger::NoteEnhanced;
+        let add_step = crate::i18n::t_resolved("Add step", cx);
         div()
             .p_4()
             .flex()
             .items_center()
             .justify_between()
             .gap_3()
+            .rounded(radius::LG)
             .border_1()
             .border_dashed()
             .border_color(colors.border)
@@ -1496,7 +1628,7 @@ impl AutomationsView {
                             .text_sm()
                             .line_height(px(20.))
                             .font_weight(crate::ui::theme::MEDIUM)
-                            .child("Add an action"),
+                            .child(crate::i18n::t("Add an action", cx)),
                     )
                     .child(
                         div()
@@ -1504,7 +1636,10 @@ impl AutomationsView {
                             .text_xs()
                             .line_height(px(16.))
                             .text_color(colors.muted_foreground)
-                            .child("Stack another destination. Steps run top to bottom."),
+                            .child(crate::i18n::t(
+                                "Stack another destination. Steps run top to bottom.",
+                                cx,
+                            )),
                     ),
             )
             .child(
@@ -1515,10 +1650,12 @@ impl AutomationsView {
                     .child(
                         div()
                             .id("add-step")
-                            .a11y_button("Add step")
+                            .a11y_button(add_step.text)
+                            .a11y_language(add_step.locale)
                             .h(px(32.))
                             .w_full()
-                            .px(px(11.))
+                            .px_3()
+                            .rounded(radius::FULL)
                             .flex()
                             .items_center()
                             .justify_between()
@@ -1534,7 +1671,7 @@ impl AutomationsView {
                                     .items_center()
                                     .gap(px(6.))
                                     .child(list::icon("PlusIcon", 12., colors.muted_foreground))
-                                    .child("Add step"),
+                                    .child(add_step.text),
                             )
                             .child(caret(colors))
                             .on_mouse_down(
@@ -1549,9 +1686,13 @@ impl AutomationsView {
                                 let id = id.clone();
                                 SelectOption {
                                     key: format!("{kind:?}").into(),
-                                    label: kind.short_label().into(),
+                                    label: crate::i18n::t_shared(kind.short_label(), cx),
                                     selected: false,
-                                    enabled: kind != StepType::Drive || note_enhanced,
+                                    enabled: match kind {
+                                        StepType::PreMeetingBrief => before_meeting,
+                                        StepType::Drive | StepType::CrmUpdate => note_enhanced,
+                                        _ => !before_meeting,
+                                    },
                                     on_select: Box::new(cx.listener(move |this, _, _, cx| {
                                         this.edit_workflow(
                                             &id,
@@ -1578,6 +1719,7 @@ impl AutomationsView {
         let colors = theme(window);
         let (workflow_id, step_id) = (workflow.id.clone(), step.id().clone());
         let open = self.menu == Some(Menu::StepType(step_id.clone()));
+        let before_meeting = workflow.trigger == Trigger::BeforeMeeting;
         let note_enhanced = workflow.trigger == Trigger::NoteEnhanced;
         let kind_select = div()
             .relative()
@@ -1586,7 +1728,7 @@ impl AutomationsView {
             .child(
                 select_trigger(
                     ElementId::Name(format!("step-type-{step_id}").into()),
-                    step.kind().label().into(),
+                    crate::i18n::t_shared(step.kind().label(), cx),
                     false,
                     true,
                     colors,
@@ -1607,9 +1749,13 @@ impl AutomationsView {
                         let (workflow_id, step_id) = (workflow_id.clone(), step_id.clone());
                         SelectOption {
                             key: format!("{kind:?}").into(),
-                            label: kind.label().into(),
+                            label: crate::i18n::t_shared(kind.label(), cx),
                             selected: step.kind() == kind,
-                            enabled: kind != StepType::Drive || note_enhanced,
+                            enabled: match kind {
+                                StepType::PreMeetingBrief => before_meeting,
+                                StepType::Drive | StepType::CrmUpdate => note_enhanced,
+                                _ => !before_meeting,
+                            },
                             on_select: Box::new(cx.listener(move |this, _, _, cx| {
                                 this.filenames.remove(&step_id);
                                 this.edit_step(
@@ -1643,6 +1789,18 @@ impl AutomationsView {
         let workflow_id = workflow.map(|workflow| workflow.id.clone());
         let step_id = step.id().clone();
         match step {
+            Step::Brief {
+                lead_minutes,
+                crm_provider,
+                ..
+            } => self.brief_config(
+                *lead_minutes,
+                crm_provider.as_deref(),
+                workflow_id,
+                step_id,
+                window,
+                cx,
+            ),
             Step::Markdown {
                 directory, options, ..
             } => {
@@ -1668,6 +1826,11 @@ impl AutomationsView {
                     ))
                     .into_any_element()
             }
+            Step::Target {
+                kind: StepType::CrmUpdate,
+                target,
+                ..
+            } => self.crm_update_config(target.as_ref(), workflow_id, step_id, window, cx),
             Step::Target { kind, target, .. } => {
                 self.target_config(*kind, target.as_ref(), workflow_id, step_id, window, cx)
             }
@@ -1690,9 +1853,9 @@ impl AutomationsView {
     ) -> AnyElement {
         let directory = directory.trim();
         config_row(
-            "Export folder",
+            crate::i18n::t("Export folder", cx),
             if directory.is_empty() {
-                "No folder selected yet.".into()
+                crate::i18n::t_shared("No folder selected yet.", cx)
             } else {
                 directory.to_owned().into()
             },
@@ -1700,7 +1863,7 @@ impl AutomationsView {
                 button(
                     "choose-folder",
                     Some(assets::path("FolderOpenIcon").into()),
-                    "Choose folder",
+                    crate::i18n::t("Choose folder", cx),
                     Variant::Outline,
                     true,
                     colors,
@@ -1736,7 +1899,7 @@ impl AutomationsView {
                 .line_height(px(16.))
                 .cursor_pointer()
                 .child(checkbox(checked, colors))
-                .child(label)
+                .child(crate::i18n::t(label, cx))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.edit_step(
                         &workflow,
@@ -1769,54 +1932,65 @@ impl AutomationsView {
             .gap_4()
             .child(
                 // A fieldset's legend sits outside its flex gap.
-                div().child(label("Include").mb_2()).child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .gap_x_4()
-                                .gap_y_2()
-                                .child(field("Memo", options.memo, |o, v| o.memo = v, cx))
-                                .child(field("Summary", options.summary, |o, v| o.summary = v, cx))
-                                .child(field(
-                                    "Transcript",
-                                    options.transcript,
-                                    |o, v| o.transcript = v,
-                                    cx,
-                                ))
-                                .child(field(
-                                    "Collect action items",
-                                    options.action_items,
-                                    |o, v| o.action_items = v,
-                                    cx,
-                                )),
-                        )
-                        .when(!options.has_content(), |view| {
-                            view.child(
+                div()
+                    .child(label(crate::i18n::t("Include", cx)).mb_2())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
                                 div()
-                                    .text_xs()
-                                    .line_height(px(16.))
-                                    .text_color(colors.destructive)
-                                    .child("Choose at least one section to export."),
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap_x_4()
+                                    .gap_y_2()
+                                    .child(field("Memo", options.memo, |o, v| o.memo = v, cx))
+                                    .child(field(
+                                        "Summary",
+                                        options.summary,
+                                        |o, v| o.summary = v,
+                                        cx,
+                                    ))
+                                    .child(field(
+                                        "Transcript",
+                                        options.transcript,
+                                        |o, v| o.transcript = v,
+                                        cx,
+                                    ))
+                                    .child(field(
+                                        "Collect action items",
+                                        options.action_items,
+                                        |o, v| o.action_items = v,
+                                        cx,
+                                    )),
                             )
-                        }),
-                ),
+                            .when(!options.has_content(), |view| {
+                                view.child(
+                                    div()
+                                        .text_xs()
+                                        .line_height(px(16.))
+                                        .text_color(colors.destructive)
+                                        .child(crate::i18n::t(
+                                            "Choose at least one section to export.",
+                                            cx,
+                                        )),
+                                )
+                            }),
+                    ),
             )
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .child(label("Filename"))
+                    .child(label(crate::i18n::t("Filename", cx)))
                     .child(
                         div()
                             .h(px(32.))
                             .w_full()
                             .px_3()
+                            .rounded(radius::FULL)
                             .flex()
                             .items_center()
                             .border_1()
@@ -1831,7 +2005,10 @@ impl AutomationsView {
                             .text_xs()
                             .line_height(px(16.))
                             .text_color(colors.muted_foreground)
-                            .child("Leave blank to use the meeting date and title."),
+                            .child(crate::i18n::t(
+                                "Leave blank to use the meeting date and title.",
+                                cx,
+                            )),
                     )
                     .child(
                         div()
@@ -1848,7 +2025,7 @@ impl AutomationsView {
                                     .items_center()
                                     .gap(px(6.))
                                     .child(code("{title}"))
-                                    .child("Session title"),
+                                    .child(crate::i18n::t("Session title", cx)),
                             )
                             .child(
                                 div()
@@ -1856,7 +2033,7 @@ impl AutomationsView {
                                     .items_center()
                                     .gap(px(6.))
                                     .child(code("{date}"))
-                                    .child("Date"),
+                                    .child(crate::i18n::t("Date", cx)),
                             ),
                     ),
             )
@@ -1889,7 +2066,7 @@ impl AutomationsView {
                     .text_xs()
                     .line_height(px(16.))
                     .text_color(colors.muted_foreground)
-                    .child("Checking connection…")
+                    .child(crate::i18n::t("Checking connection…", cx))
                     .into_any_element());
             }
             Some(Load::Ready(connections)) => connections
@@ -1904,7 +2081,7 @@ impl AutomationsView {
                 let label = if connection.is_some() {
                     format!("Reconnect {name}")
                 } else {
-                    format!("Connect {name}")
+                    crate::i18n::tf("Connect {0}", &[("0", name)], cx)
                 };
                 Err(button(
                     ElementId::Name(format!("connect-{integration}").into()),
@@ -1922,6 +2099,361 @@ impl AutomationsView {
         }
     }
 
+    fn brief_config(
+        &mut self,
+        lead_minutes: u32,
+        crm_provider: Option<&str>,
+        workflow: Option<Arc<str>>,
+        step: Arc<str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = theme(window);
+        let menu_key: Arc<str> = workflow
+            .as_ref()
+            .map_or_else(|| STARTER_MENU.into(), |_| step.clone());
+        let lead_open = self.menu == Some(Menu::BriefLead(menu_key.clone()));
+        let crm_open = self.menu == Some(Menu::BriefCrm(menu_key.clone()));
+        let apply_lead = Arc::new({
+            let workflow = workflow.clone();
+            let step = step.clone();
+            move |this: &mut Self, next_lead: u32, cx: &mut Context<Self>| match &workflow {
+                Some(workflow) => this.edit_step(
+                    workflow,
+                    &step,
+                    |step| {
+                        if let Step::Brief { lead_minutes, .. } = step {
+                            *lead_minutes = next_lead;
+                        }
+                    },
+                    cx,
+                ),
+                None => this.starter(
+                    StarterId::PreMeetingBrief,
+                    StarterCommand::SetBriefLead(next_lead),
+                    cx,
+                ),
+            }
+        });
+        let apply_crm = Arc::new({
+            let workflow = workflow.clone();
+            let step = step.clone();
+            move |this: &mut Self, next_crm: Option<String>, cx: &mut Context<Self>| match &workflow
+            {
+                Some(workflow) => this.edit_step(
+                    workflow,
+                    &step,
+                    |step| {
+                        if let Step::Brief { crm_provider, .. } = step {
+                            *crm_provider = next_crm;
+                        }
+                    },
+                    cx,
+                ),
+                None => this.starter(
+                    StarterId::PreMeetingBrief,
+                    StarterCommand::SetBriefCrm(next_crm),
+                    cx,
+                ),
+            }
+        });
+        let current_crm = crm_provider.map(str::to_owned);
+        let auto_crm_label = crate::i18n::t_shared("Connected CRMs (auto)", cx);
+        let past_notes_label = crate::i18n::t_shared("Past notes only", cx);
+        let crm_label: SharedString = match current_crm.as_deref() {
+            Some("none") => past_notes_label.clone(),
+            Some(id) => CRM_PROVIDERS
+                .iter()
+                .find(|(k, _)| *k == id)
+                .map_or_else(|| auto_crm_label.clone(), |(_, name)| (*name).into()),
+            None => auto_crm_label.clone(),
+        };
+        let lead_label: SharedString = crate::i18n::tf(
+            "{0} minutes before start",
+            &[("0", &lead_minutes.to_string())],
+            cx,
+        )
+        .into();
+        let when_label = crate::i18n::t("When to generate", cx);
+        let crm_context_label = crate::i18n::t("CRM context", cx);
+
+        let lead_select = div()
+            .relative()
+            .w(px(208.))
+            .child(
+                select_trigger(
+                    ElementId::Name(format!("brief-lead-{menu_key}").into()),
+                    lead_label.clone(),
+                    false,
+                    true,
+                    colors,
+                )
+                .aria_label(when_label)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener({
+                        let menu_key = menu_key.clone();
+                        move |this, _, _, cx| this.toggle(Menu::BriefLead(menu_key.clone()), cx)
+                    }),
+                ),
+            )
+            .when(lead_open, |view| {
+                let options = BRIEF_LEAD_OPTIONS
+                    .into_iter()
+                    .map(|minutes| {
+                        let apply_lead = apply_lead.clone();
+                        SelectOption {
+                            key: format!("lead-{minutes}").into(),
+                            label: crate::i18n::tf(
+                                "{0} minutes before start",
+                                &[("0", &minutes.to_string())],
+                                cx,
+                            )
+                            .into(),
+                            selected: lead_minutes == minutes,
+                            enabled: true,
+                            on_select: Box::new(
+                                cx.listener(move |this, _, _, cx| apply_lead(this, minutes, cx)),
+                            ),
+                        }
+                    })
+                    .collect();
+                view.child(select_menu(options, Some(208.), colors))
+            })
+            .into_any_element();
+
+        let crm_select = div()
+            .relative()
+            .w(px(208.))
+            .child(
+                select_trigger(
+                    ElementId::Name(format!("brief-crm-{menu_key}").into()),
+                    crm_label.clone(),
+                    current_crm.as_deref() == Some("none"),
+                    true,
+                    colors,
+                )
+                .aria_label(crm_context_label)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener({
+                        let menu_key = menu_key.clone();
+                        move |this, _, _, cx| this.toggle(Menu::BriefCrm(menu_key.clone()), cx)
+                    }),
+                ),
+            )
+            .when(crm_open, |view| {
+                let mut options = vec![
+                    SelectOption {
+                        key: "auto".into(),
+                        label: auto_crm_label.clone(),
+                        selected: current_crm.is_none(),
+                        enabled: true,
+                        on_select: Box::new(cx.listener({
+                            let apply_crm = apply_crm.clone();
+                            move |this, _, _, cx| apply_crm(this, None, cx)
+                        })),
+                    },
+                    SelectOption {
+                        key: "none".into(),
+                        label: past_notes_label.clone(),
+                        selected: current_crm.as_deref() == Some("none"),
+                        enabled: true,
+                        on_select: Box::new(cx.listener({
+                            let apply_crm = apply_crm.clone();
+                            move |this, _, _, cx| apply_crm(this, Some("none".to_owned()), cx)
+                        })),
+                    },
+                ];
+                for (id, name) in SELECTABLE_CRM_PROVIDERS {
+                    let apply_crm = apply_crm.clone();
+                    options.push(SelectOption {
+                        key: id.into(),
+                        label: name.into(),
+                        selected: current_crm.as_deref() == Some(id),
+                        enabled: true,
+                        on_select: Box::new(cx.listener(move |this, _, _, cx| {
+                            apply_crm(this, Some(id.to_owned()), cx)
+                        })),
+                    });
+                }
+                view.child(select_menu(options, Some(208.), colors))
+            })
+            .into_any_element();
+
+        let crm_gate = current_crm.as_deref().and_then(|provider_id| {
+            CRM_PROVIDERS
+                .iter()
+                .find(|(id, _)| *id == provider_id)
+                .map(|(id, name)| match self.gate(id, name, cx, colors) {
+                    Err(btn) => btn,
+                    Ok(connection) => button(
+                        ElementId::Name(format!("reconnect-{id}").into()),
+                        None,
+                        crate::i18n::tf("Reconnect {0}", &[("0", name)], cx),
+                        Variant::Link,
+                        !self.opening,
+                        colors,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.connect(id, Some(connection.clone()), cx)
+                    }))
+                    .into_any_element(),
+                })
+        });
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(config_row(
+                when_label,
+                lead_label,
+                Some(lead_select),
+                colors,
+            ))
+            .child(config_row(
+                crm_context_label,
+                crm_label,
+                Some(crm_select),
+                colors,
+            ))
+            .when_some(crm_gate, |view, gate| {
+                view.child(div().flex().justify_end().child(gate))
+            })
+            .into_any_element()
+    }
+
+    fn crm_update_config(
+        &mut self,
+        selected: Option<&Target>,
+        workflow: Option<Arc<str>>,
+        step: Arc<str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = theme(window);
+        let menu_key: Arc<str> = workflow
+            .as_ref()
+            .map_or_else(|| STARTER_MENU.into(), |_| step.clone());
+        let open = self.menu == Some(Menu::Targets(menu_key.clone()));
+        let valid_selected = selected.filter(|target| {
+            CRM_PROVIDERS
+                .iter()
+                .any(|(id, _)| *id == target.id.as_ref())
+        });
+        let value: SharedString = valid_selected
+            .map(|target| target.name.clone().into())
+            .unwrap_or_else(|| crate::i18n::t_shared("No CRM selected yet.", cx));
+        let choose_crm = crate::i18n::t("Choose a CRM", cx);
+        let apply = Arc::new({
+            let workflow = workflow.clone();
+            let step = step.clone();
+            move |this: &mut Self, target: Target, cx: &mut Context<Self>| match &workflow {
+                Some(workflow) => this.edit_step(
+                    workflow,
+                    &step,
+                    |step| {
+                        if let Step::Target {
+                            target: current, ..
+                        } = step
+                        {
+                            *current = Some(target);
+                        }
+                    },
+                    cx,
+                ),
+                None => {
+                    let stored =
+                        serde_json::json!({"id": target.id, "name": target.name}).to_string();
+                    this.starter(StarterId::CrmUpdate, StarterCommand::SetTarget(stored), cx)
+                }
+            }
+        });
+        let picker = div()
+            .relative()
+            .w(px(208.))
+            .child(
+                select_trigger(
+                    ElementId::Name(format!("targets-{menu_key}").into()),
+                    valid_selected
+                        .map(|target| SharedString::from(target.name.to_string()))
+                        .unwrap_or_else(|| choose_crm.into()),
+                    valid_selected.is_none(),
+                    true,
+                    colors,
+                )
+                .aria_label(choose_crm)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener({
+                        let menu_key = menu_key.clone();
+                        move |this, _, _, cx| this.toggle(Menu::Targets(menu_key.clone()), cx)
+                    }),
+                ),
+            )
+            .when(open, |view| {
+                let options = SELECTABLE_CRM_PROVIDERS
+                    .into_iter()
+                    .map(|(id, name)| {
+                        let apply = apply.clone();
+                        let target = Target {
+                            id: id.into(),
+                            name: name.into(),
+                        };
+                        SelectOption {
+                            key: id.into(),
+                            label: name.into(),
+                            selected: valid_selected
+                                .is_some_and(|current| current.id.as_ref() == id),
+                            enabled: true,
+                            on_select: Box::new(
+                                cx.listener(move |this, _, _, cx| apply(this, target.clone(), cx)),
+                            ),
+                        }
+                    })
+                    .collect();
+                view.child(select_menu(options, Some(208.), colors))
+            })
+            .into_any_element();
+
+        let gate = valid_selected.and_then(|target| {
+            CRM_PROVIDERS
+                .iter()
+                .find(|(id, _)| *id == target.id.as_ref())
+                .map(|(id, name)| match self.gate(id, name, cx, colors) {
+                    Err(btn) => btn,
+                    Ok(connection) => button(
+                        ElementId::Name(format!("reconnect-{id}").into()),
+                        None,
+                        crate::i18n::tf("Reconnect {0}", &[("0", name)], cx),
+                        Variant::Link,
+                        !self.opening,
+                        colors,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.connect(id, Some(connection.clone()), cx)
+                    }))
+                    .into_any_element(),
+                })
+        });
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(config_row(
+                crate::i18n::t("CRM", cx),
+                value,
+                Some(picker),
+                colors,
+            ))
+            .when_some(gate, |view, gate| {
+                view.child(div().flex().justify_end().child(gate))
+            })
+            .into_any_element()
+    }
+
     /// `SlackRecapConfig`, `LinearIssuesConfig` and `NotionUpdateConfig`.
     fn target_config(
         &mut self,
@@ -1935,13 +2467,23 @@ impl AutomationsView {
         let colors = theme(window);
         let (title, empty, integration, name) = match kind {
             StepType::Slack => (
-                "Slack channel",
-                "No channel selected yet.",
+                crate::i18n::t("Slack channel", cx),
+                crate::i18n::t("No channel selected yet.", cx),
                 "slack",
                 "Slack",
             ),
-            StepType::Linear => ("Linear team", "No team selected yet.", "linear", "Linear"),
-            _ => ("Notion page", "No page selected yet.", "notion", "Notion"),
+            StepType::Linear => (
+                crate::i18n::t("Linear team", cx),
+                crate::i18n::t("No team selected yet.", cx),
+                "linear",
+                "Linear",
+            ),
+            _ => (
+                crate::i18n::t("Notion page", cx),
+                crate::i18n::t("No page selected yet.", cx),
+                "notion",
+                "Notion",
+            ),
         };
         let value: SharedString = match (kind, selected) {
             (StepType::Slack, Some(target)) => format!("#{}", target.name).into(),
@@ -2016,12 +2558,15 @@ impl AutomationsView {
                     _ => None,
                 };
                 let loading = matches!(self.targets.get(&list), Some(Load::Loading));
-                let placeholder = match (kind, loading) {
-                    (StepType::Slack, true) => "Loading channels…",
-                    (StepType::Slack, false) => "Choose a channel",
-                    (_, true) => "Loading teams…",
-                    (_, false) => "Choose a team",
-                };
+                let placeholder = crate::i18n::t(
+                    match (kind, loading) {
+                        (StepType::Slack, true) => "Loading channels…",
+                        (StepType::Slack, false) => "Choose a channel",
+                        (_, true) => "Loading teams…",
+                        (_, false) => "Choose a team",
+                    },
+                    cx,
+                );
                 let open = self.menu == Some(Menu::Targets(menu_key.clone()));
                 let label = selected.map(|target| SharedString::from(target.name.to_string()));
                 let apply = Arc::new(apply);
@@ -2128,6 +2673,7 @@ impl AutomationsView {
                                     .flex_1()
                                     .min_w_0()
                                     .px_3()
+                                    .rounded(radius::FULL)
                                     .flex()
                                     .items_center()
                                     .border_1()
@@ -2144,7 +2690,7 @@ impl AutomationsView {
                                     } else {
                                         catalog_icons::path("Search01Icon")
                                     }),
-                                    "Search",
+                                    crate::i18n::t("Search", cx),
                                     Variant::Outline,
                                     !fetching,
                                     colors,
@@ -2165,6 +2711,7 @@ impl AutomationsView {
                                     .id(ElementId::Name(format!("notion-{}", page.id).into()))
                                     .px_3()
                                     .py(px(6.))
+                                    .rounded(radius::FULL)
                                     .text_xs()
                                     .line_height(px(16.))
                                     .cursor_pointer()
@@ -2184,7 +2731,10 @@ impl AutomationsView {
                                 .text_xs()
                                 .line_height(px(16.))
                                 .text_color(colors.muted_foreground)
-                                .child("No pages found. Share the page with the Anarlog integration in Notion first."),
+                                .child(crate::i18n::t(
+                                    "No pages found. Share the page with the Anarlog integration in Notion first.",
+                                    cx,
+                                )),
                         ),
                         None => view,
                     }),
@@ -2239,6 +2789,7 @@ impl AutomationsView {
             }
         };
         let change = Arc::new(change);
+        let file_format = crate::i18n::t("File format", cx);
         let format = div()
             .w_full()
             .flex()
@@ -2246,7 +2797,7 @@ impl AutomationsView {
             .gap_2()
             .text_sm()
             .line_height(px(20.))
-            .child("File format")
+            .child(file_format)
             .child(
                 div()
                     .relative()
@@ -2254,17 +2805,19 @@ impl AutomationsView {
                     .child(
                         select_trigger(
                             ElementId::Name(format!("drive-format-{key}").into()),
-                            if *google_docs {
-                                "Google Docs"
-                            } else {
-                                "Markdown (.md)"
-                            }
-                            .into(),
+                            crate::i18n::t_shared(
+                                if *google_docs {
+                                    "Google Docs"
+                                } else {
+                                    "Markdown (.md)"
+                                },
+                                cx,
+                            ),
                             false,
                             true,
                             colors,
                         )
-                        .aria_label("File format")
+                        .aria_label(file_format)
                         .h(px(36.))
                         .text_sm()
                         .on_mouse_down(
@@ -2284,7 +2837,7 @@ impl AutomationsView {
                                 let change = change.clone();
                                 SelectOption {
                                     key: label.into(),
-                                    label: label.into(),
+                                    label: crate::i18n::t_shared(label, cx),
                                     selected: *google_docs == google,
                                     enabled: true,
                                     on_select: Box::new(
@@ -2312,7 +2865,7 @@ impl AutomationsView {
                             Some(target) if connection_id.as_str() == connection.id.as_ref() => {
                                 target.name.to_string()
                             }
-                            _ => "Choose Google Drive folder".into(),
+                            _ => crate::i18n::t("Choose Google Drive folder", cx).into(),
                         },
                         Variant::Outline,
                         true,
@@ -2330,7 +2883,7 @@ impl AutomationsView {
                     button(
                         "drive-reconnect",
                         None,
-                        "Reconnect Google Drive",
+                        crate::i18n::t("Reconnect Google Drive", cx),
                         Variant::Link,
                         !self.opening,
                         colors,
@@ -2350,7 +2903,10 @@ impl AutomationsView {
                                 .text_xs()
                                 .line_height(px(16.))
                                 .text_color(colors.destructive)
-                                .child("Your Google account changed. Choose a folder again."),
+                                .child(crate::i18n::t(
+                                    "Your Google account changed. Choose a folder again.",
+                                    cx,
+                                )),
                         )
                     },
                 )
@@ -2373,7 +2929,7 @@ impl AutomationsView {
                         button(
                             "drive-open",
                             None,
-                            "Open exported file in Google Drive",
+                            crate::i18n::t("Open exported file in Google Drive", cx),
                             Variant::Link,
                             true,
                             colors,
@@ -2383,7 +2939,7 @@ impl AutomationsView {
                     None => view
                         .child(div().text_color(colors.destructive).child(
                             if run.detail.is_empty() {
-                                "Google Drive export did not finish.".to_owned()
+                                crate::i18n::t("Google Drive export did not finish.", cx).to_owned()
                             } else {
                                 run.detail.to_string()
                             },
@@ -2391,7 +2947,7 @@ impl AutomationsView {
                         .child(button(
                             "drive-retry",
                             None,
-                            "Retry Google Drive export",
+                            crate::i18n::t("Retry Google Drive export", cx),
                             Variant::Outline,
                             false,
                             colors,
@@ -2410,7 +2966,10 @@ impl AutomationsView {
                         .text_xs()
                         .line_height(px(16.))
                         .text_color(colors.muted_foreground)
-                        .child("Updating a note replaces the Google document's content, including edits made in Google Docs. Changing formats keeps previously exported files."),
+                        .child(crate::i18n::t(
+                            "Updating a note replaces the Google document's content, including edits made in Google Docs. Changing formats keeps previously exported files.",
+                            cx,
+                        )),
                 )
             })
             .child(picker)
@@ -2419,7 +2978,10 @@ impl AutomationsView {
                     .text_xs()
                     .line_height(px(16.))
                     .text_color(colors.muted_foreground)
-                    .child("Every note summarized after enabling this automation is saved here as one file with its summary and transcript in the selected format. Anarlog must be open."),
+                    .child(crate::i18n::t(
+                        "Every note summarized after enabling this automation is saved here as one file with its summary and transcript in the selected format. Anarlog must be open.",
+                        cx,
+                    )),
             )
             .children(result)
             .into_any_element()
@@ -2465,10 +3027,10 @@ impl AutomationsView {
                                     .text_sm()
                                     .line_height(px(20.))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child(starter.title),
+                                    .child(crate::i18n::t(starter.title, cx)),
                             )
                             .child(badge(
-                                if enabled { "Enabled" } else { "Draft" },
+                                crate::i18n::t(if enabled { "Enabled" } else { "Draft" }, cx),
                                 false,
                                 colors,
                             )),
@@ -2479,7 +3041,7 @@ impl AutomationsView {
                             .text_xs()
                             .line_height(px(16.))
                             .text_color(colors.muted_foreground)
-                            .child("Steps run from top to bottom."),
+                            .child(crate::i18n::t("Steps run from top to bottom.", cx)),
                     ),
             )
             .child(
@@ -2492,11 +3054,14 @@ impl AutomationsView {
                         button(
                             "starter-preview",
                             Some(assets::path("EyeIcon").into()),
-                            if self.show_preview {
-                                "Hide preview"
-                            } else {
-                                "Preview"
-                            },
+                            crate::i18n::t(
+                                if self.show_preview {
+                                    "Hide preview"
+                                } else {
+                                    "Preview"
+                                },
+                                cx,
+                            ),
                             Variant::Outline,
                             true,
                             colors,
@@ -2509,7 +3074,7 @@ impl AutomationsView {
                     .child(button(
                         "starter-test",
                         Some(assets::path("PlayIcon").into()),
-                        "Test",
+                        crate::i18n::t("Test", cx),
                         Variant::Outline,
                         false,
                         colors,
@@ -2518,7 +3083,7 @@ impl AutomationsView {
                         button(
                             "starter-save",
                             Some(assets::path("FloppyDiskIcon").into()),
-                            "Save draft",
+                            crate::i18n::t("Save draft", cx),
                             Variant::Primary,
                             billing && !pending,
                             colors,
@@ -2536,7 +3101,7 @@ impl AutomationsView {
                         button(
                             "starter-disable",
                             None,
-                            "Disable",
+                            crate::i18n::t("Disable", cx),
                             Variant::Outline,
                             billing && !pending,
                             colors,
@@ -2550,7 +3115,7 @@ impl AutomationsView {
                         button(
                             "starter-enable",
                             Some(catalog_icons::path("ZapIcon")),
-                            "Save & enable",
+                            crate::i18n::t("Save & enable", cx),
                             Variant::Primary,
                             !enable_blocked,
                             colors,
@@ -2581,6 +3146,7 @@ impl AutomationsView {
                     .flex()
                     .items_start()
                     .gap_3()
+                    .rounded(radius::LG)
                     .border_1()
                     .border_color(colors.border)
                     .bg(colors.card)
@@ -2588,6 +3154,7 @@ impl AutomationsView {
                         div()
                             .mt(px(2.))
                             .size(px(28.))
+                            .rounded(radius::LG)
                             .flex_shrink_0()
                             .flex()
                             .items_center()
@@ -2619,14 +3186,17 @@ impl AutomationsView {
                                             .text_sm()
                                             .line_height(px(20.))
                                             .font_weight(crate::ui::theme::MEDIUM)
-                                            .child(*title),
+                                            .child(crate::i18n::t(title, cx)),
                                     )
                                     .child(badge(
-                                        match kind {
-                                            StepKind::Ai => "AI step",
-                                            StepKind::Trigger => "Trigger",
-                                            StepKind::Action => "Action",
-                                        },
+                                        crate::i18n::t(
+                                            match kind {
+                                                StepKind::Ai => "AI step",
+                                                StepKind::Trigger => "Trigger",
+                                                StepKind::Action => "Action",
+                                            },
+                                            cx,
+                                        ),
                                         true,
                                         colors,
                                     )),
@@ -2637,7 +3207,7 @@ impl AutomationsView {
                                     .text_xs()
                                     .line_height(px(19.5))
                                     .text_color(colors.muted_foreground)
-                                    .child(*detail),
+                                    .child(crate::i18n::t(detail, cx)),
                             ),
                     ),
             );
@@ -2659,6 +3229,14 @@ impl AutomationsView {
             Some([_, target_key, _]) => {
                 let raw = self.settings.text(target_key).to_owned();
                 let step = match id {
+                    StarterId::PreMeetingBrief => {
+                        let (lead_minutes, crm_provider) = self.settings.brief_starter_config();
+                        Step::Brief {
+                            id: STARTER_MENU.into(),
+                            lead_minutes,
+                            crm_provider,
+                        }
+                    }
                     StarterId::MarkdownExport => Step::Markdown {
                         id: STARTER_MENU.into(),
                         directory: raw,
@@ -2667,6 +3245,7 @@ impl AutomationsView {
                     _ => Step::Target {
                         id: STARTER_MENU.into(),
                         kind: match id {
+                            StarterId::CrmUpdate => StepType::CrmUpdate,
                             StarterId::SlackRecap => StepType::Slack,
                             StarterId::LinearActionItems => StepType::Linear,
                             _ => StepType::Notion,
@@ -2679,6 +3258,7 @@ impl AutomationsView {
         };
         let last_run = self.settings.starter_last_run(id);
         let section = div()
+            .rounded(radius::XL)
             .overflow_hidden()
             .border_1()
             .border_color(colors.border)
@@ -2692,7 +3272,7 @@ impl AutomationsView {
                     .border_t_1()
                     .border_color(colors.border)
                     .child(config)
-                    .children(last_run_line(last_run.as_ref(), colors)),
+                    .children(last_run_line(last_run.as_ref(), colors, cx)),
             )
             .when(self.show_preview, |view| {
                 view.child(
@@ -2722,7 +3302,7 @@ impl AutomationsView {
                                                 .text_xs()
                                                 .line_height(px(16.))
                                                 .font_weight(FontWeight::SEMIBOLD)
-                                                .child("Expected output"),
+                                                .child(crate::i18n::t("Expected output", cx)),
                                         )
                                         .child(
                                             div()
@@ -2730,14 +3310,14 @@ impl AutomationsView {
                                                 .text_xs()
                                                 .line_height(px(19.5))
                                                 .text_color(colors.muted_foreground)
-                                                .child(starter.preview),
+                                                .child(crate::i18n::t(starter.preview, cx)),
                                         ),
                                 ),
                         ),
                 )
             });
         let actions = self.actions_menu(
-            "Remove automation",
+            crate::i18n::t("Remove automation", cx),
             Selection::Starter(id),
             window,
             colors,
@@ -2745,8 +3325,8 @@ impl AutomationsView {
         );
         self.details(
             starter_icon(id, 16., true, colors),
-            starter.title.into(),
-            Some(starter.description.into()),
+            crate::i18n::t_shared(starter.title, cx),
+            Some(crate::i18n::t_shared(starter.description, cx)),
             actions,
             section.into_any_element(),
             colors,
@@ -2786,7 +3366,7 @@ impl AutomationsView {
                 window,
                 colors,
             ),
-            Notice::Toast(toast) => toast.render(pause, window, colors),
+            Notice::Toast(toast) => toast.render(pause, window, colors, cx),
         })
     }
 }
@@ -2803,6 +3383,7 @@ impl Toast {
         on_pause: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
         window: &Window,
         colors: Theme,
+        cx: &gpui::App,
     ) -> AnyElement {
         let (icon, color, bar): (SharedString, Hsla, Hsla) = match self.tone {
             Tone::Success => (
@@ -2825,6 +3406,7 @@ impl Toast {
                 .bottom(px(16.))
                 .right(px(16.))
                 .w(px(320.))
+                .rounded(radius::XL)
                 .overflow_hidden()
                 .border_1()
                 .border_color(colors.border.opacity(0.7))
@@ -2899,7 +3481,10 @@ impl Toast {
                             div()
                                 .text_color(colors.foreground)
                                 .font_weight(crate::ui::theme::MEDIUM)
-                                .child(if self.paused { "Resume" } else { "Pause" }),
+                                .child(crate::i18n::t(
+                                    if self.paused { "Resume" } else { "Pause" },
+                                    cx,
+                                )),
                         )
                         .child(
                             div()
@@ -2928,7 +3513,7 @@ impl Render for AutomationsView {
         let colors = theme(window);
         let current = self.current();
         let content = match &current {
-            None => self.render_overview(colors),
+            None => self.render_overview(colors, cx),
             Some(Selection::Starter(id)) => self.render_starter(*id, window, cx),
             Some(selection) => self.render_workflow(selection, window, cx),
         };
@@ -2999,6 +3584,22 @@ fn description_text(text: SharedString, colors: Theme) -> Div {
 /// A starter's brand mark. The Markdown mark is wide; the 16px sidebar box squeezes it.
 fn starter_icon(id: StarterId, size: f32, header: bool, colors: Theme) -> AnyElement {
     let name = match id {
+        StarterId::PreMeetingBrief => {
+            return svg()
+                .path(catalog_icons::path("SparkleIcon"))
+                .size(px(size))
+                .flex_shrink_0()
+                .text_color(colors.primary)
+                .into_any_element();
+        }
+        StarterId::CrmUpdate => {
+            return svg()
+                .path(catalog_icons::path("Briefcase01Icon"))
+                .size(px(size))
+                .flex_shrink_0()
+                .text_color(colors.primary)
+                .into_any_element();
+        }
         StarterId::GoogleDrive => "google-drive",
         StarterId::SlackRecap => "slack-icon",
         StarterId::NotionProjectNotes => "notion-icon",
@@ -3044,7 +3645,8 @@ fn button(
     div()
         .id(id)
         .h(px(28.))
-        .px_2()
+        .px_3()
+        .rounded(radius::FULL)
         .flex_shrink_0()
         .flex()
         .items_center()
@@ -3060,7 +3662,7 @@ fn button(
             // Enabled buttons draw their smooth-corner border inside the padding; disabled
             // ones fall back to the CSS border.
             Variant::Outline => button
-                .when(enabled, |button| button.px(px(7.)))
+                .when(enabled, |button| button.px(px(11.)))
                 .border_1()
                 .border_color(colors.input)
                 .bg(colors.background)
@@ -3095,6 +3697,7 @@ fn button_ghost_icon(id: &str, colors: Theme) -> Stateful<Div> {
         .id(ElementId::Name(id.to_owned().into()))
         .ml_auto()
         .size(px(28.))
+        .rounded(radius::FULL)
         .flex_shrink_0()
         .flex()
         .items_center()
@@ -3116,6 +3719,7 @@ fn badge(label: &'static str, small: bool, colors: Theme) -> Div {
         .flex_shrink_0()
         .px(px(if small { 7. } else { 9. }))
         .py(px(1.))
+        .rounded(radius::FULL)
         .border_1()
         .border_color(colors.border)
         .text_xs()
@@ -3151,7 +3755,8 @@ fn select_trigger(
         .a11y_pointer_press()
         .h(px(32.))
         .w_full()
-        .px(px(11.))
+        .px_3()
+        .rounded(radius::FULL)
         .flex()
         .items_center()
         .justify_between()
@@ -3195,6 +3800,7 @@ fn select_menu(options: Vec<SelectOption>, width: Option<f32>, colors: Theme) ->
             .mt_1()
             .min_w(px(width.unwrap_or(128.).max(128.)))
             .p_1()
+            .rounded(radius::LG)
             .flex()
             .flex_col()
             .border_1()
@@ -3210,8 +3816,9 @@ fn select_menu(options: Vec<SelectOption>, width: Option<f32>, colors: Theme) ->
                     .relative()
                     .w_full()
                     .py(px(6.))
-                    .pl_2()
-                    .pr_8()
+                    .pl_3()
+                    .pr(px(36.))
+                    .rounded(radius::FULL)
                     .text_sm()
                     .line_height(px(20.))
                     .whitespace_nowrap()
@@ -3231,7 +3838,7 @@ fn select_menu(options: Vec<SelectOption>, width: Option<f32>, colors: Theme) ->
                         item.child(
                             div()
                                 .absolute()
-                                .right_2()
+                                .right_3()
                                 .top_0()
                                 .bottom_0()
                                 .flex()
@@ -3266,6 +3873,7 @@ fn page_title(title: &'static str) -> Div {
 fn checkbox(checked: bool, colors: Theme) -> Div {
     div()
         .size(px(13.))
+        .rounded(radius::SM)
         .flex_shrink_0()
         .flex()
         .items_center()
@@ -3359,6 +3967,7 @@ fn step_colors(kind: WorkflowCardKind, window: &Window) -> (Hsla, Hsla) {
 }
 
 /// `WorkflowCard`: the trigger ("1") or an action ("+") with its badges and content.
+#[allow(clippy::too_many_arguments)]
 fn workflow_card(
     kind: WorkflowCardKind,
     title: SharedString,
@@ -3367,6 +3976,7 @@ fn workflow_card(
     remove: Option<AnyElement>,
     content: AnyElement,
     colors: Theme,
+    cx: &gpui::App,
 ) -> AnyElement {
     let (bg, fg) = match kind {
         WorkflowCardKind::Trigger => (rgb(0xfef3c7), rgb(0xb45309)),
@@ -3377,6 +3987,7 @@ fn workflow_card(
         .flex()
         .items_start()
         .gap_3()
+        .rounded(radius::LG)
         .border_1()
         .border_color(colors.border)
         .bg(colors.card)
@@ -3384,6 +3995,7 @@ fn workflow_card(
             div()
                 .mt(px(2.))
                 .size(px(28.))
+                .rounded(radius::LG)
                 .flex_shrink_0()
                 .flex()
                 .items_center()
@@ -3417,7 +4029,7 @@ fn workflow_card(
                         )
                         .child(badge(label, true, colors))
                         .when(!ready, |view| {
-                            view.child(badge("Needs setup", true, colors))
+                            view.child(badge(crate::i18n::t("Needs setup", cx), true, colors))
                         })
                         .children(remove),
                 )
@@ -3427,7 +4039,11 @@ fn workflow_card(
 }
 
 /// `AutomationLastRunLine`.
-fn last_run_line(run: Option<&super::RunRecord>, colors: Theme) -> Option<AnyElement> {
+fn last_run_line(
+    run: Option<&super::RunRecord>,
+    colors: Theme,
+    cx: &gpui::App,
+) -> Option<AnyElement> {
     let run = run?;
     let when = relative(&run.at).unwrap_or_default();
     Some(
@@ -3442,9 +4058,17 @@ fn last_run_line(run: Option<&super::RunRecord>, colors: Theme) -> Option<AnyEle
                 colors.destructive
             })
             .child(if run.success {
-                format!("Last run {when}: {}", run.detail)
+                crate::i18n::tf(
+                    "Last run {relative}: {0}",
+                    &[("relative", &when), ("0", run.detail.as_ref())],
+                    cx,
+                )
             } else {
-                format!("Last run failed {when}: {}", run.detail)
+                crate::i18n::tf(
+                    "Last run failed {relative}: {0}",
+                    &[("relative", &when), ("0", run.detail.as_ref())],
+                    cx,
+                )
             })
             .into_any_element(),
     )

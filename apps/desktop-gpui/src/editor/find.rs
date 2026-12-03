@@ -16,7 +16,7 @@ use super::{
 use crate::ui::a11y::Accessible;
 use crate::ui::{
     input::{InputEvent, TextInput},
-    theme::{Theme, theme},
+    theme::{Theme, radius, theme},
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -251,27 +251,40 @@ pub struct FindBar {
     target: Option<FindTarget>,
     focus: FocusHandle,
     _target_changes: Option<Subscription>,
-    _subscriptions: [Subscription; 1],
+    _subscriptions: [Subscription; 2],
 }
 
 impl FindBar {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let query = cx.new(|cx| {
-            TextInput::new("Search...", cx)
+            TextInput::new(crate::i18n::t("Search...", cx), cx)
                 .inline()
                 .text_size(px(12.))
                 .label("Find")
         });
         let replacement = cx.new(|cx| {
-            TextInput::new("Replace with...", cx)
+            TextInput::new(crate::i18n::t("Replace with...", cx), cx)
                 .inline()
                 .text_size(px(12.))
-                .label("Replace")
+                .label(crate::i18n::t("Replace", cx))
         });
         let subscription = cx.subscribe(&query, |this, _, event, cx| {
             if matches!(event, InputEvent::Changed) {
                 this.search(cx);
             }
+        });
+        let locale_subscription = cx.observe_global::<crate::i18n::LocaleState>(|this, cx| {
+            let query_placeholder = crate::i18n::t("Search...", cx);
+            this.query.update(cx, |input, cx| {
+                input.set_placeholder(query_placeholder);
+                cx.notify();
+            });
+            let replace_placeholder = crate::i18n::t("Replace with...", cx);
+            this.replacement.update(cx, |input, cx| {
+                input.set_placeholder(replace_placeholder);
+                cx.notify();
+            });
+            cx.notify();
         });
         Self {
             query,
@@ -283,7 +296,7 @@ impl FindBar {
             target: None,
             focus: cx.focus_handle(),
             _target_changes: None,
-            _subscriptions: [subscription],
+            _subscriptions: [subscription, locale_subscription],
         }
     }
 
@@ -414,6 +427,7 @@ impl FindBar {
         active: bool,
         disabled: bool,
         colors: Theme,
+        cx: &App,
     ) -> gpui::Stateful<gpui::Div> {
         let color = if disabled {
             colors.muted_foreground.opacity(0.7)
@@ -421,14 +435,14 @@ impl FindBar {
             colors.muted_foreground
         };
         let label = match id {
-            "find-match-case" => "Match case",
+            "find-match-case" => crate::i18n::t("Match case", cx),
             "find-whole-word" => "Whole word",
             "find-toggle-replace" => "Toggle replace",
-            "find-previous" => "Previous match",
-            "find-next" => "Next match",
-            "find-close" => "Close",
-            "find-replace" => "Replace",
-            _ => "Replace all",
+            "find-previous" => crate::i18n::t("Previous match", cx),
+            "find-next" => crate::i18n::t("Next match", cx),
+            "find-close" => crate::i18n::t("Close", cx),
+            "find-replace" => crate::i18n::t("Replace", cx),
+            _ => crate::i18n::t("Replace all", cx),
         };
         div()
             .id(id)
@@ -442,6 +456,7 @@ impl FindBar {
             )
             .a11y_disabled(disabled)
             .p(px(2.))
+            .rounded(radius::FULL)
             .flex_shrink_0()
             .when(active, |view| view.bg(colors.accent))
             .when(!disabled, |view| {
@@ -473,10 +488,11 @@ impl Render for FindBar {
         let row = || {
             div()
                 .h(px(28.))
+                .rounded(radius::FULL)
                 .flex()
                 .items_center()
                 .gap(px(6.))
-                .px_2()
+                .px_3()
                 .bg(colors.muted)
                 .text_xs()
         };
@@ -511,6 +527,7 @@ impl Render for FindBar {
                                     self.options.case_sensitive,
                                     false,
                                     colors,
+                                    cx,
                                 )
                                 .on_click(
                                     cx.listener(|this, _, _, cx| this.toggle_option(false, cx)),
@@ -523,6 +540,7 @@ impl Render for FindBar {
                                     self.options.whole_word,
                                     false,
                                     colors,
+                                    cx,
                                 )
                                 .on_click(
                                     cx.listener(|this, _, _, cx| this.toggle_option(true, cx)),
@@ -536,6 +554,7 @@ impl Render for FindBar {
                                         self.show_replace,
                                         false,
                                         colors,
+                                        cx,
                                     )
                                     .on_click(cx.listener(
                                         |this, _, window, cx| {
@@ -567,6 +586,7 @@ impl Render for FindBar {
                                     false,
                                     total == 0,
                                     colors,
+                                    cx,
                                 )
                                 .when(total > 0, |view| {
                                     view.on_click(
@@ -581,6 +601,7 @@ impl Render for FindBar {
                                     false,
                                     total == 0,
                                     colors,
+                                    cx,
                                 )
                                 .when(total > 0, |view| {
                                     view.on_click(cx.listener(|this, _, _, cx| this.step(true, cx)))
@@ -588,7 +609,7 @@ impl Render for FindBar {
                             ),
                     )
                     .child(
-                        Self::button("find-close", "editor/XIcon.svg", false, false, colors)
+                        Self::button("find-close", "editor/XIcon.svg", false, false, colors, cx)
                             .on_click(cx.listener(|this, _, window, cx| this.dismiss(window, cx))),
                     ),
             )
@@ -624,6 +645,7 @@ impl Render for FindBar {
                                         false,
                                         false,
                                         colors,
+                                        cx,
                                     )
                                     .on_click(
                                         cx.listener(|this, _, _, cx| this.replace(false, cx)),
@@ -636,6 +658,7 @@ impl Render for FindBar {
                                         false,
                                         false,
                                         colors,
+                                        cx,
                                     )
                                     .on_click(cx.listener(|this, _, _, cx| this.replace(true, cx))),
                                 ),

@@ -16,6 +16,9 @@ use time::OffsetDateTime;
 use url::Url;
 
 mod download;
+mod sign;
+
+pub use sign::{sign_artifact, sign_artifact_with_filename};
 
 const UPDATER_USER_AGENT: &str = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"));
 
@@ -53,6 +56,10 @@ pub enum Error {
     HttpHeader(#[from] http::Error),
     #[error(transparent)]
     HeaderValue(#[from] reqwest::header::InvalidHeaderValue),
+    #[error("invalid private key: {0}")]
+    InvalidPrivateKey(String),
+    #[error(transparent)]
+    SignatureSign(#[from] minisign::PError),
     #[error(transparent)]
     SignatureVerify(#[from] minisign_verify::Error),
     #[error(transparent)]
@@ -455,5 +462,18 @@ mod tests {
         let release = serde_json::from_value::<RemoteRelease>(json).unwrap();
         assert_eq!(release.version, Version::from_str("1.2.3").unwrap());
         assert!(matches!(release.data, RemoteReleaseInner::Dynamic(_)));
+
+        let maintained = serde_json::from_value::<RemoteRelease>(serde_json::json!({
+            "version": "2.0.7-ads.1",
+            "platforms": {
+                "darwin-aarch64": {"url": "https://example.com/app.tar.gz", "signature": "Zm9v"}
+            }
+        }))
+        .unwrap();
+        assert!(maintained.version > Version::from_str("2.0.3-ads.1").unwrap());
+        assert_eq!(
+            maintained.download_url("darwin-aarch64").unwrap().as_str(),
+            "https://example.com/app.tar.gz"
+        );
     }
 }

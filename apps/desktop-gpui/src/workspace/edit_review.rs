@@ -19,7 +19,7 @@ use super::{
 use crate::ui::a11y::Accessible;
 use crate::{
     meeting::{ai_view::AiViewServices, model::failure, tools::Approvals},
-    ui::theme::{MEDIUM, Theme, monospace_font, theme},
+    ui::theme::{MEDIUM, Theme, monospace_font, radius, theme},
 };
 
 /// Bumped whenever a proposal is created, applied or declined, so banners refresh at once.
@@ -48,12 +48,13 @@ pub fn button(
     div()
         .id(id.into())
         .h_7()
-        .px_2()
+        .px_3()
         .flex()
         .flex_shrink_0()
         .items_center()
         .justify_center()
         .gap_2()
+        .rounded(radius::FULL)
         .text_xs()
         .line_height(px(16.))
         .font_weight(MEDIUM)
@@ -297,12 +298,26 @@ impl Render for EditReview {
         };
         let Some(edit) = self.edit.clone() else {
             return if self.loading {
-                centered("Loading edit…")
+                centered(crate::i18n::t("Loading edit…", cx))
             } else {
-                centered("This edit is no longer pending.")
+                centered(crate::i18n::t("This edit is no longer pending.", cx))
             };
         };
         let name = if edit.memo { "memo.md" } else { "summary.md" };
+        let untitled_session = crate::i18n::t("Untitled session", cx);
+        let subtitle = if edit.memo {
+            crate::i18n::t("Memo", cx).to_owned()
+        } else {
+            self.summary_title
+                .clone()
+                .unwrap_or_else(|| crate::i18n::t("Summary", cx).to_owned())
+        };
+        let decline_label = crate::i18n::t("Decline", cx);
+        let apply_label = if edit.memo {
+            crate::i18n::t("Apply to memo", cx)
+        } else {
+            crate::i18n::t("Apply to summary", cx)
+        };
         div()
             .size_full()
             .flex()
@@ -330,7 +345,7 @@ impl Render for EditReview {
                                     .child(
                                         self.session_title
                                             .clone()
-                                            .unwrap_or_else(|| "Untitled session".into()),
+                                            .unwrap_or_else(|| untitled_session.to_owned()),
                                     ),
                             )
                             .child(
@@ -338,13 +353,7 @@ impl Render for EditReview {
                                     .text_size(px(12.))
                                     .line_height(px(18.))
                                     .text_color(colors.muted_foreground)
-                                    .child(if edit.memo {
-                                        "Memo".to_owned()
-                                    } else {
-                                        self.summary_title
-                                            .clone()
-                                            .unwrap_or_else(|| "Summary".into())
-                                    }),
+                                    .child(subtitle),
                             ),
                     )
                     .child(
@@ -353,32 +362,22 @@ impl Render for EditReview {
                             .flex_shrink_0()
                             .gap_2()
                             .child(
-                                button("edit-decline", "Decline", false, !self.busy, &colors).when(
-                                    !self.busy,
-                                    |button| {
+                                button("edit-decline", decline_label, false, !self.busy, &colors)
+                                    .when(!self.busy, |button| {
                                         button.on_click(
                                             cx.listener(|this, _, _, cx| this.review(false, cx)),
                                         )
-                                    },
-                                ),
+                                    }),
                             )
                             .child(
-                                button(
-                                    "edit-apply",
-                                    if edit.memo {
-                                        "Apply to memo"
-                                    } else {
-                                        "Apply to summary"
-                                    },
-                                    true,
+                                button("edit-apply", apply_label, true, !self.busy, &colors).when(
                                     !self.busy,
-                                    &colors,
-                                )
-                                .when(!self.busy, |button| {
-                                    button.on_click(
-                                        cx.listener(|this, _, _, cx| this.review(true, cx)),
-                                    )
-                                }),
+                                    |button| {
+                                        button.on_click(
+                                            cx.listener(|this, _, _, cx| this.review(true, cx)),
+                                        )
+                                    },
+                                ),
                             ),
                     ),
             )
@@ -765,9 +764,10 @@ fn diff_view(name: &str, lines: &[DiffLine], ends_with_newline: bool, cx: &App) 
                         .flex()
                         .items_center()
                         .justify_center()
+                        .rounded(radius::SM)
                         .border(px(1.5))
                         .border_color(rgb(0x009fff))
-                        .child(div().size(px(6.)).bg(rgb(0x009fff))),
+                        .child(div().size(px(6.)).rounded(radius::FULL).bg(rgb(0x009fff))),
                 )
                 .child(
                     div()
@@ -884,6 +884,7 @@ impl Render for PendingEdits {
                 .items_center()
                 .justify_between()
                 .gap_3()
+                .rounded(radius::LG)
                 .border_1()
                 .border_color(colors.border.opacity(0.7))
                 .bg(colors.card.opacity(0.8))
@@ -896,9 +897,10 @@ impl Render for PendingEdits {
                         .font_weight(MEDIUM)
                         .text_color(colors.foreground)
                         .child(if count == 1 {
-                            "1 pending edit".to_owned()
+                            crate::i18n::t("1 pending edit", cx).to_owned()
                         } else {
-                            format!("{count} pending edits")
+                            let count_str = count.to_string();
+                            crate::i18n::tf("{0} pending edits", &[("0", count_str.as_str())], cx)
                         }),
                 )
                 .child(div().flex().flex_wrap().justify_end().gap_2().children(
@@ -907,9 +909,9 @@ impl Render for PendingEdits {
                         button(
                             format!("review-{id}"),
                             if proposal.memo() {
-                                "Review memo"
+                                crate::i18n::t("Review memo", cx)
                             } else {
-                                "Review summary"
+                                crate::i18n::t("Review summary", cx)
                             },
                             false,
                             true,

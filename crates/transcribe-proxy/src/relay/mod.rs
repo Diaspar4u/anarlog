@@ -8,21 +8,55 @@ mod upstream_error;
 use std::collections::HashMap;
 use std::time::Duration;
 
+use anlg_http::ANARLOG_USER_AGENT;
 use axum::body::Body;
-use axum::extract::ws::WebSocketUpgrade;
-use axum::http::Response;
+use axum::extract::ws::{WebSocket, WebSocketUpgrade};
+use axum::http::{HeaderMap, HeaderValue, Response};
 use owhisper_client::Auth;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 pub use builder::ClientRequestBuilder;
 pub use handler::WebSocketProxy;
 pub use types::{
     ClientBinaryMessage, ClientBinaryMessageMapper, ClientMessageFilter, FirstMessageTransformer,
-    InitialMessage, OnCloseCallback, ResponseTransformer, UpstreamEvent,
+    InitialMessage, OnCloseCallback, ResponseTransformer, StartupFailoverMode, StreamingRunOutcome,
+    TerminalProviderError, UpstreamEvent,
 };
 pub use upstream_error::{UpstreamError, detect_upstream_error};
 
 use crate::provider_selector::SelectedProvider;
 use channel_split::ChannelSplitProxy;
+
+fn append_anarlog_user_agent(headers: &mut HeaderMap) {
+    let Some(existing) = headers.get("user-agent") else {
+        headers.insert("user-agent", HeaderValue::from_static(ANARLOG_USER_AGENT));
+        return;
+    };
+
+    let existing_bytes = existing.as_bytes().trim_ascii();
+    if existing_bytes.is_empty() {
+        headers.insert("user-agent", HeaderValue::from_static(ANARLOG_USER_AGENT));
+        return;
+    }
+
+    let already_present = existing_bytes
+        .split(|byte| byte.is_ascii_whitespace())
+        .any(|product| {
+            product.split(|byte| *byte == b'/').next() == Some(ANARLOG_USER_AGENT.as_bytes())
+        });
+    if already_present {
+        return;
+    }
+
+    let mut value = Vec::with_capacity(existing_bytes.len() + 1 + ANARLOG_USER_AGENT.len());
+    value.extend_from_slice(existing_bytes);
+    value.push(b' ');
+    value.extend_from_slice(ANARLOG_USER_AGENT.as_bytes());
+    headers.insert(
+        "user-agent",
+        HeaderValue::from_bytes(&value).expect("appended User-Agent value is valid"),
+    );
+}
 
 #[derive(Clone, Copy)]
 pub enum StreamingTransport {
@@ -65,6 +99,7 @@ impl StreamingTransport {
 
 pub struct StreamingProxyPlan {
     transport: StreamingTransport,
+    provider_name: Option<String>,
     headers: HashMap<String, String>,
     control_message_types: Vec<&'static str>,
     transform_first_message: Option<FirstMessageTransformer>,
@@ -81,15 +116,31 @@ pub struct StreamingProxyPlan {
     upstream_completion: Option<UpstreamEvent>,
 }
 
+#[derive(Clone)]
 pub enum StreamingProxy {
     Single(WebSocketProxy),
     ChannelSplit(ChannelSplitProxy),
+}
+
+type UpstreamStream = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+
+pub enum ConnectedStreamingProxy {
+    Single {
+        proxy: Box<WebSocketProxy>,
+        upstream: Box<UpstreamStream>,
+    },
+    ChannelSplit {
+        proxy: Box<ChannelSplitProxy>,
+        mic_upstream: Box<UpstreamStream>,
+        spk_upstream: Box<UpstreamStream>,
+    },
 }
 
 impl StreamingProxyPlan {
     pub fn new(transport: StreamingTransport) -> Self {
         Self {
             transport,
+            provider_name: None,
             headers: HashMap::new(),
             control_message_types: Vec::new(),
             transform_first_message: None,
@@ -189,6 +240,7 @@ impl StreamingProxyPlan {
     pub fn apply_auth(mut self, selected: &SelectedProvider) -> Self {
         let provider = selected.provider();
         let api_key = selected.api_key();
+        self.provider_name = Some(format!("{:?}", provider).to_lowercase());
 
         match provider.auth() {
             Auth::Header { .. } => {
@@ -256,6 +308,9 @@ impl StreamingProxyPlan {
                 if let Some(readiness) = self.upstream_readiness {
                     proxy = proxy.with_upstream_readiness(readiness);
                 }
+                if let Some(provider_name) = self.provider_name {
+                    proxy = proxy.with_provider_name(provider_name);
+                }
                 StreamingProxy::Single(proxy)
             }
             StreamingTransport::SplitStereo => {
@@ -309,6 +364,9 @@ impl StreamingProxyPlan {
         if let Some(completion) = self.upstream_completion {
             proxy = proxy.with_upstream_completion(completion);
         }
+        if let Some(provider_name) = self.provider_name {
+            proxy = proxy.with_provider_name(provider_name);
+        }
         StreamingProxy::ChannelSplit(proxy)
     }
 }
@@ -316,6 +374,26 @@ impl StreamingProxyPlan {
 impl StreamingProxy {
     pub fn single(proxy: WebSocketProxy) -> Self {
         Self::Single(proxy)
+    }
+
+    pub async fn connect(&self) -> Result<ConnectedStreamingProxy, crate::ProxyError> {
+        match self {
+            Self::Single(proxy) => {
+                let upstream = proxy.connect_upstream().await?;
+                Ok(ConnectedStreamingProxy::Single {
+                    proxy: Box::new(proxy.clone()),
+                    upstream: Box::new(upstream),
+                })
+            }
+            Self::ChannelSplit(proxy) => {
+                let (mic_upstream, spk_upstream) = proxy.connect_upstreams().await?;
+                Ok(ConnectedStreamingProxy::ChannelSplit {
+                    proxy: Box::new(proxy.clone()),
+                    mic_upstream: Box::new(mic_upstream),
+                    spk_upstream: Box::new(spk_upstream),
+                })
+            }
+        }
     }
 
     pub async fn handle_upgrade_with_guard<G: Send + 'static>(
@@ -326,6 +404,43 @@ impl StreamingProxy {
         match self {
             Self::Single(proxy) => proxy.handle_upgrade_with_guard(ws, guard).await,
             Self::ChannelSplit(proxy) => proxy.handle_upgrade_with_guard(ws, guard).await,
+        }
+    }
+}
+
+impl ConnectedStreamingProxy {
+    pub async fn run_with_failover(
+        self,
+        client_socket: WebSocket,
+        replay_messages: Vec<axum::extract::ws::Message>,
+        failover_mode: StartupFailoverMode,
+    ) -> StreamingRunOutcome {
+        match self {
+            Self::Single { proxy, upstream } => {
+                proxy
+                    .run_connected_with_failover(
+                        client_socket,
+                        *upstream,
+                        replay_messages,
+                        failover_mode,
+                    )
+                    .await
+            }
+            Self::ChannelSplit {
+                proxy,
+                mic_upstream,
+                spk_upstream,
+            } => {
+                proxy
+                    .run_connected_with_failover(
+                        client_socket,
+                        *mic_upstream,
+                        *spk_upstream,
+                        replay_messages,
+                        failover_mode,
+                    )
+                    .await
+            }
         }
     }
 }

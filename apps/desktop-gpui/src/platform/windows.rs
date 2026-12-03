@@ -249,8 +249,9 @@ const FLOATING_PANEL_STYLE_MASK: usize = 1 << 7;
 #[cfg(target_os = "macos")]
 const FLOATING_PANEL_COLLECTION_BEHAVIOR: usize = (1 << 0) | (1 << 4) | (1 << 8);
 
-/// Removes native titled panel chrome, backdrop, and shadow on macOS (`FloatingBarManager.swift`)
-/// and excludes the window from Windows screen capture (`WDA_EXCLUDEFROMCAPTURE`).
+/// Removes native titled panel chrome, backdrop, and shadow on macOS (`FloatingBarManager.swift`),
+/// and on Windows excludes the window from screen capture (`WDA_EXCLUDEFROMCAPTURE`) and prevents
+/// clicks or drags from taking focus from the active app (`WS_EX_NOACTIVATE` + `MA_NOACTIVATE`).
 ///
 /// Apple deprecated `NSWindowSharingNone` and ScreenCaptureKit does not honor an AppKit window
 /// exclusion flag on modern macOS, so macOS screen shares can still capture floating panels.
@@ -258,9 +259,110 @@ pub fn configure_floating_panel(window: &Window) {
     #[cfg(target_os = "macos")]
     macos::configure_floating_panel(window);
     #[cfg(target_os = "windows")]
-    win32::exclude_from_capture(window);
+    win32::configure_floating_panel(window);
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let _ = window;
+}
+
+/// Action returned by the floating-drag controller on each Windows global pointer poll.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FloatingDragPoll {
+    Wait,
+    Move(i32, i32),
+    Stop,
+}
+
+/// Screen-coordinate anchor captured when a left-button press starts on a floating panel.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FloatingDragAnchor {
+    pointer_x: f64,
+    pointer_y: f64,
+    origin_x: f64,
+    origin_y: f64,
+}
+
+impl FloatingDragAnchor {
+    #[cfg(test)]
+    pub(crate) fn new(pointer_x: f64, pointer_y: f64, origin_x: f64, origin_y: f64) -> Self {
+        Self {
+            pointer_x,
+            pointer_y,
+            origin_x,
+            origin_y,
+        }
+    }
+
+    pub(crate) fn pointer(self) -> (f64, f64) {
+        (self.pointer_x, self.pointer_y)
+    }
+
+    pub(crate) fn next_origin(self, pointer_x: f64, pointer_y: f64) -> (f64, f64) {
+        (
+            self.origin_x + (pointer_x - self.pointer_x),
+            self.origin_y + (pointer_y - self.pointer_y),
+        )
+    }
+}
+
+/// Captures the global pointer and native window origin for dragging a borderless floating panel.
+pub fn floating_drag_anchor(window: &Window) -> Option<FloatingDragAnchor> {
+    #[cfg(target_os = "macos")]
+    {
+        appkit::floating_drag_anchor(window)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        win32::floating_drag_anchor(window)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::floating_drag_anchor(window)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        let _ = window;
+        None
+    }
+}
+
+/// Repositions a floating panel relative to its drag anchor using current global pointer
+/// coordinates, matching shipping's `FloatingBarView` drag behavior without activating the app.
+/// Returns `false` on platforms that delegate dragging to `window.start_window_move()` (Wayland).
+pub fn move_floating_panel(window: &Window, anchor: FloatingDragAnchor, cx: &App) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        appkit::move_floating_panel(window, anchor, cx)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        win32::move_floating_panel(window, anchor, cx)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::move_floating_panel(window, anchor, cx)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        let _ = (window, anchor, cx);
+        false
+    }
+}
+
+/// Polls global pointer state while dragging a `WS_EX_NOACTIVATE` floating panel on Windows so
+/// drags keep moving smoothly even after the cursor leaves the panel bounds.
+pub fn start_floating_drag_poll<F>(window: &Window, cx: &App, on_tick: F) -> Option<gpui::Task<()>>
+where
+    F: FnMut(Option<(f64, f64)>) -> FloatingDragPoll + 'static,
+{
+    #[cfg(target_os = "windows")]
+    {
+        win32::start_floating_drag_poll(window, cx, on_tick)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (window, cx, on_tick);
+        None
+    }
 }
 
 /// Hides only the main window like shipping's `AppWindow::Main.hide` (`orderOut:`), leaving
@@ -281,8 +383,7 @@ pub fn hide_main(window: &Window, cx: &App) -> Result<()> {
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = cx;
-        win32::show(window, windows::Win32::UI::WindowsAndMessaging::SW_HIDE)
+        win32::hide_main(window, cx)
     }
     #[cfg(target_os = "linux")]
     {
@@ -301,18 +402,19 @@ pub fn hide_main(window: &Window, cx: &App) -> Result<()> {
 /// Shows a main window `hide_main` hid, before GPUI activates it: GPUI's Windows activation
 /// restores minimized windows but does not show hidden ones, and its X11 activation only asks
 /// the window manager for focus.
-pub fn show_main(window: &Window) -> Result<()> {
+pub fn show_main(window: &Window, cx: &App) -> Result<()> {
     #[cfg(target_os = "windows")]
     {
-        win32::show(window, windows::Win32::UI::WindowsAndMessaging::SW_SHOW)
+        win32::show_main(window, cx)
     }
     #[cfg(target_os = "linux")]
     {
+        let _ = cx;
         linux::set_visible(window, true)
     }
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
-        let _ = window;
+        let _ = (window, cx);
         Ok(())
     }
 }
@@ -328,10 +430,160 @@ pub fn toggle_maximize(window: &Window) {
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) fn is_withdrawn(window: &Window) -> bool {
+    linux::is_withdrawn(window)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn apply_x11_theme_variant(x_window: u32, variant: Option<&str>) {
+    linux::apply_theme_variant(x_window, variant);
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn is_hidden(window: &Window) -> bool {
+    win32::is_hidden(window)
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn apply_dark_mode(hwnd: windows::Win32::Foundation::HWND, dark: bool) {
+    win32::apply_dark_mode(hwnd, dark);
+}
+
+#[cfg(target_os = "linux")]
 mod linux {
+    use std::cell::RefCell;
+
     use desktop_runtime::{Result, ServiceError};
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use x11rb::{connection::Connection, protocol::xproto::ConnectionExt};
+    use x11rb::{
+        connection::Connection,
+        properties::WmSizeHints,
+        protocol::xproto::{
+            AtomEnum, ConfigureWindowAux, ConnectionExt, EventMask, MapState, PropMode,
+            UNMAP_NOTIFY_EVENT, UnmapNotifyEvent,
+        },
+        rust_connection::RustConnection,
+        wrapper::ConnectionExt as _,
+    };
+
+    /// ICCCM §4.1.3.1 `WM_STATE` value for a minimized/iconified window.
+    const ICONIC_STATE: u32 = 3;
+
+    thread_local! {
+        static DRAG_CONNECTION: RefCell<Option<RustConnection>> = const { RefCell::new(None) };
+    }
+
+    fn with_drag_connection<T>(
+        f: impl FnOnce(&RustConnection) -> std::result::Result<T, ()>,
+    ) -> Option<T> {
+        DRAG_CONNECTION.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot.is_none() {
+                *slot = x11rb::connect(None).ok().map(|(connection, _)| connection);
+            }
+            let connection = slot.as_ref()?;
+            match f(connection) {
+                Ok(value) => Some(value),
+                Err(()) => {
+                    *slot = None;
+                    None
+                }
+            }
+        })
+    }
+
+    /// X11 `WindowKind::PopUp` windows set `override_redirect`, so window managers ignore
+    /// `_NET_WM_MOVERESIZE` from `window.start_window_move()`. Move them directly via X11.
+    pub(super) fn floating_drag_anchor(window: &gpui::Window) -> Option<super::FloatingDragAnchor> {
+        let handle = HasWindowHandle::window_handle(window).ok()?;
+        let RawWindowHandle::Xcb(handle) = handle.as_raw() else {
+            // Wayland panels delegate dragging to `window.start_window_move()`.
+            return None;
+        };
+        let x_window = handle.window.get();
+        with_drag_connection(|connection| {
+            let root = connection
+                .get_geometry(x_window)
+                .map_err(|_| ())?
+                .reply()
+                .map_err(|_| ())?
+                .root;
+            let pointer = connection
+                .query_pointer(root)
+                .map_err(|_| ())?
+                .reply()
+                .map_err(|_| ())?;
+            if !pointer.same_screen {
+                return Ok(None);
+            }
+            let origin = connection
+                .translate_coordinates(x_window, root, 0, 0)
+                .map_err(|_| ())?
+                .reply()
+                .map_err(|_| ())?;
+            if !origin.same_screen {
+                return Ok(None);
+            }
+            Ok(Some(super::FloatingDragAnchor {
+                pointer_x: f64::from(pointer.root_x),
+                pointer_y: f64::from(pointer.root_y),
+                origin_x: f64::from(origin.dst_x),
+                origin_y: f64::from(origin.dst_y),
+            }))
+        })
+        .flatten()
+    }
+
+    pub(super) fn move_floating_panel(
+        window: &gpui::Window,
+        anchor: super::FloatingDragAnchor,
+        cx: &gpui::App,
+    ) -> bool {
+        let Ok(handle) = HasWindowHandle::window_handle(window) else {
+            return false;
+        };
+        let RawWindowHandle::Xcb(handle) = handle.as_raw() else {
+            return false;
+        };
+        let x_window = handle.window.get();
+        let Some(target) = with_drag_connection(|connection| {
+            let root = connection
+                .get_geometry(x_window)
+                .map_err(|_| ())?
+                .reply()
+                .map_err(|_| ())?
+                .root;
+            let pointer = connection
+                .query_pointer(root)
+                .map_err(|_| ())?
+                .reply()
+                .map_err(|_| ())?;
+            if !pointer.same_screen {
+                // Skip off-screen pointer samples without disconnecting or triggering WM move.
+                return Ok(None);
+            }
+            let (x, y) = anchor.next_origin(f64::from(pointer.root_x), f64::from(pointer.root_y));
+            Ok(Some((x.round() as i32, y.round() as i32)))
+        }) else {
+            return false;
+        };
+        let Some((x, y)) = target else {
+            return true;
+        };
+        cx.foreground_executor()
+            .spawn(async move {
+                let _ = with_drag_connection(|connection| {
+                    let aux = ConfigureWindowAux::new().x(x).y(y);
+                    connection
+                        .configure_window(x_window, &aux)
+                        .map_err(|_| ())?;
+                    connection.flush().map_err(|_| ())?;
+                    Ok(())
+                });
+            })
+            .detach();
+        true
+    }
 
     /// What GPUI still has to do after the native visibility change.
     #[derive(Debug, PartialEq)]
@@ -364,17 +616,181 @@ mod linux {
             }
         };
         let failed = |error: &dyn std::fmt::Display| ServiceError::Failed(error.to_string().into());
-        let (connection, _) = x11rb::connect(None).map_err(|error| failed(&error))?;
+        let (connection, screen_num) = x11rb::connect(None).map_err(|error| failed(&error))?;
+        let x_window = handle.window.get();
         // GPUI's X11 activate() only asks the WM for focus; it does not map a hidden window.
-        let request = if visible {
-            connection.map_window(handle.window.get())
+        if visible {
+            connection
+                .map_window(x_window)
+                .map_err(|error| failed(&error))?
+                .check()
+                .map_err(|error| failed(&error))?;
         } else {
-            connection.unmap_window(handle.window.get())
+            // ICCCM §4.1.4: withdrawing a top-level window requires UnmapWindow followed by a
+            // synthetic UnmapNotify sent to the root window so reparenting WMs transition the
+            // window cleanly to WithdrawnState instead of keeping an empty frame.
+            connection
+                .unmap_window(x_window)
+                .map_err(|error| failed(&error))?
+                .check()
+                .map_err(|error| failed(&error))?;
+            if let Some(screen) = connection.setup().roots.get(screen_num) {
+                let root = screen.root;
+                let event = UnmapNotifyEvent {
+                    response_type: UNMAP_NOTIFY_EVENT,
+                    sequence: 0,
+                    event: root,
+                    window: x_window,
+                    from_configure: false,
+                };
+                connection
+                    .send_event(
+                        false,
+                        root,
+                        EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                        event,
+                    )
+                    .map_err(|error| failed(&error))?
+                    .check()
+                    .map_err(|error| failed(&error))?;
+            }
         }
-        .map_err(|error| failed(&error))?;
-        request.check().map_err(|error| failed(&error))?;
         connection.flush().map_err(|error| failed(&error))?;
         Ok(Followup::None)
+    }
+
+    pub(super) fn set_min_size(
+        window: &gpui::Window,
+        minimum: gpui::Size<gpui::Pixels>,
+        native_scale: f32,
+    ) -> Result<()> {
+        let handle = HasWindowHandle::window_handle(window)
+            .map_err(|error| ServiceError::Failed(error.to_string().into()))?;
+        let RawWindowHandle::Xcb(handle) = handle.as_raw() else {
+            return Err(ServiceError::Unsupported(
+                "Changing minimum size after open is unsupported on this Linux display backend"
+                    .into(),
+            ));
+        };
+        let failed = |error: &dyn std::fmt::Display| ServiceError::Failed(error.to_string().into());
+        let (connection, _) = x11rb::connect(None).map_err(|error| failed(&error))?;
+        let x_window = handle.window.get();
+        let reply = connection
+            .get_property(
+                false,
+                x_window,
+                AtomEnum::WM_NORMAL_HINTS,
+                AtomEnum::WM_SIZE_HINTS,
+                0,
+                18,
+            )
+            .map_err(|error| failed(&error))?
+            .reply()
+            .map_err(|error| failed(&error))?;
+        let mut hints = WmSizeHints::from_reply(&reply)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let scale = if native_scale.is_finite() && native_scale > 0.0 {
+            native_scale
+        } else {
+            1.0
+        };
+        let mut width = (f32::from(minimum.width) * scale).round().max(1.0) as i32;
+        let mut height = (f32::from(minimum.height) * scale).round().max(1.0) as i32;
+        if let Some((max_w, max_h)) = hints.max_size {
+            if max_w > 0 {
+                width = width.min(max_w);
+            }
+            if max_h > 0 {
+                height = height.min(max_h);
+            }
+        }
+        hints.min_size = Some((width, height));
+        hints
+            .set_normal_hints(&connection, x_window)
+            .map_err(|error| failed(&error))?
+            .check()
+            .map_err(|error| failed(&error))?;
+        connection.flush().map_err(|error| failed(&error))?;
+        Ok(())
+    }
+
+    pub(super) fn is_withdrawn(window: &gpui::Window) -> bool {
+        let Ok(handle) = HasWindowHandle::window_handle(window) else {
+            return false;
+        };
+        let RawWindowHandle::Xcb(handle) = handle.as_raw() else {
+            return false;
+        };
+        let Ok((connection, _)) = x11rb::connect(None) else {
+            return false;
+        };
+        let x_window = handle.window.get();
+        let Ok(attrs) = connection
+            .get_window_attributes(x_window)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .ok_or(())
+        else {
+            return false;
+        };
+        if attrs.map_state != MapState::UNMAPPED {
+            return false;
+        }
+        // Distinguish withdrawn (hidden to tray) from minimized (`WM_STATE == IconicState`).
+        let wm_state_atom = connection
+            .intern_atom(true, b"WM_STATE")
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .map(|reply| reply.atom)
+            .filter(|atom| *atom != 0);
+        if let Some(atom) = wm_state_atom
+            && let Some(reply) = connection
+                .get_property(false, x_window, atom, atom, 0, 2)
+                .ok()
+                .and_then(|cookie| cookie.reply().ok())
+            && let Some(mut values) = reply.value32()
+            && values.next() == Some(ICONIC_STATE)
+        {
+            return false;
+        }
+        true
+    }
+
+    pub(super) fn apply_theme_variant(x_window: u32, variant: Option<&str>) {
+        let Ok((connection, _)) = x11rb::connect(None) else {
+            return;
+        };
+        let Some(property) = connection
+            .intern_atom(false, b"_GTK_THEME_VARIANT")
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+        else {
+            return;
+        };
+        match variant {
+            Some(variant) => {
+                let Some(utf8) = connection
+                    .intern_atom(false, b"UTF8_STRING")
+                    .ok()
+                    .and_then(|cookie| cookie.reply().ok())
+                else {
+                    return;
+                };
+                let _ = connection.change_property8(
+                    PropMode::REPLACE,
+                    x_window,
+                    property.atom,
+                    utf8.atom,
+                    variant.as_bytes(),
+                );
+            }
+            None => {
+                let _ = connection.delete_property(x_window, property.atom);
+            }
+        }
+        let _ = connection.flush();
     }
 
     #[cfg(test)]
@@ -454,15 +870,25 @@ pub fn perform_close(window: &Window, cx: &App) {
 
 /// Changes a window's minimum content size after it opened, as shipping's zoom does
 /// (`setMinSize`); GPUI only sets it when the window opens.
-pub fn set_min_size(window: &Window, minimum: gpui::Size<Pixels>) -> Result<()> {
+pub fn set_min_size(window: &Window, minimum: gpui::Size<Pixels>, native_scale: f32) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
+        let _ = native_scale;
         appkit::set_content_min_size(&*macos::ns_window(window)?, minimum);
         Ok(())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
     {
-        let _ = (window, minimum);
+        let _ = native_scale;
+        win32::set_min_size(window, minimum)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::set_min_size(window, minimum, native_scale)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        let _ = (window, minimum, native_scale);
         Err(ServiceError::Unsupported(
             "This platform cannot change a window's minimum size".into(),
         ))
@@ -471,16 +897,44 @@ pub fn set_min_size(window: &Window, minimum: gpui::Size<Pixels>) -> Result<()> 
 
 #[cfg(target_os = "windows")]
 mod win32 {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windows::Win32::{
-        Foundation::HWND,
-        UI::WindowsAndMessaging::{
-            IsZoomed, SHOW_WINDOW_CMD, SW_MAXIMIZE, SW_RESTORE, SetWindowDisplayAffinity,
-            ShowWindowAsync, WDA_EXCLUDEFROMCAPTURE,
-        },
+    use std::{
+        collections::HashMap,
+        sync::{Mutex, OnceLock},
+        time::Duration,
     };
 
-    use super::{Result, ServiceError, Window};
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::{
+        Win32::{
+            Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+            Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute},
+            UI::{
+                HiDpi::GetDpiForWindow,
+                Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON},
+                Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+                WindowsAndMessaging::{
+                    GWL_EXSTYLE, GetClientRect, GetCursorPos, GetSystemMetrics, GetWindowLongPtrW,
+                    GetWindowRect, IsIconic, IsWindow, IsWindowVisible, IsZoomed, MA_NOACTIVATE,
+                    MINMAXINFO, SHOW_WINDOW_CMD, SM_SWAPBUTTON, SW_HIDE, SW_MAXIMIZE, SW_RESTORE,
+                    SW_SHOW, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowDisplayAffinity,
+                    SetWindowLongPtrW, SetWindowPos, ShowWindow, ShowWindowAsync,
+                    WDA_EXCLUDEFROMCAPTURE, WM_GETMINMAXINFO, WM_MOUSEACTIVATE, WM_NCDESTROY,
+                    WS_EX_NOACTIVATE,
+                },
+            },
+        },
+        core::BOOL,
+    };
+
+    use super::{App, FloatingDragAnchor, FloatingDragPoll, Pixels, Result, ServiceError, Window};
+
+    const MIN_SIZE_SUBCLASS_ID: usize = 0x414E_4C47;
+    const FLOATING_NOACTIVATE_SUBCLASS_ID: usize = 0x414E_4C48;
+
+    fn min_sizes() -> &'static Mutex<HashMap<isize, (f32, f32)>> {
+        static MIN_SIZES: OnceLock<Mutex<HashMap<isize, (f32, f32)>>> = OnceLock::new();
+        MIN_SIZES.get_or_init(|| Mutex::new(HashMap::new()))
+    }
 
     fn hwnd(window: &Window) -> Result<HWND> {
         let unavailable = || ServiceError::Unsupported("The native window is unavailable".into());
@@ -491,6 +945,11 @@ mod win32 {
         Ok(HWND(handle.hwnd.get() as *mut _))
     }
 
+    pub fn configure_floating_panel(window: &Window) {
+        exclude_from_capture(window);
+        keep_focus_elsewhere(window);
+    }
+
     pub fn exclude_from_capture(window: &Window) {
         let Ok(native) = hwnd(window) else {
             return;
@@ -499,6 +958,305 @@ mod win32 {
         if let Err(error) = unsafe { SetWindowDisplayAffinity(native, WDA_EXCLUDEFROMCAPTURE) } {
             tracing::warn!(%error, "Could not exclude floating panel from screen capture");
         }
+    }
+
+    pub fn keep_focus_elsewhere(window: &Window) {
+        let Ok(native) = hwnd(window) else {
+            return;
+        };
+        // SAFETY: GPUI owns this live HWND on its UI thread. Preserve existing extended styles
+        // and install an idempotent subclass so clicks and drags do not steal focus.
+        unsafe {
+            let style = GetWindowLongPtrW(native, GWL_EXSTYLE);
+            SetWindowLongPtrW(native, GWL_EXSTYLE, style | WS_EX_NOACTIVATE.0 as isize);
+            if !SetWindowSubclass(
+                native,
+                Some(floating_noactivate_subclass_proc),
+                FLOATING_NOACTIVATE_SUBCLASS_ID,
+                0,
+            )
+            .as_bool()
+            {
+                tracing::warn!("Could not prevent floating panel clicks from taking focus");
+            }
+        }
+    }
+
+    unsafe extern "system" fn floating_noactivate_subclass_proc(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        id: usize,
+        _: usize,
+    ) -> LRESULT {
+        // GPUI otherwise returns MA_ACTIVATE even on a WS_EX_NOACTIVATE window.
+        // MA_NOACTIVATE preserves the external app's focus while delivering pointer events.
+        if message == WM_MOUSEACTIVATE {
+            return LRESULT(MA_NOACTIVATE as isize);
+        }
+        // SAFETY: comctl32 invokes this subclass proc on the window's UI thread.
+        unsafe {
+            if message == WM_NCDESTROY {
+                let _ = RemoveWindowSubclass(hwnd, Some(floating_noactivate_subclass_proc), id);
+            }
+            DefSubclassProc(hwnd, message, wparam, lparam)
+        }
+    }
+
+    pub fn floating_drag_anchor(window: &Window) -> Option<FloatingDragAnchor> {
+        let native = hwnd(window).ok()?;
+        let mut pointer = POINT::default();
+        let mut rect = RECT::default();
+        // SAFETY: Read-only Win32 cursor and window rect queries on a live HWND.
+        unsafe {
+            GetCursorPos(&mut pointer).ok()?;
+            GetWindowRect(native, &mut rect).ok()?;
+        }
+        Some(FloatingDragAnchor {
+            pointer_x: f64::from(pointer.x),
+            pointer_y: f64::from(pointer.y),
+            origin_x: f64::from(rect.left),
+            origin_y: f64::from(rect.top),
+        })
+    }
+
+    pub fn move_floating_panel(window: &Window, anchor: FloatingDragAnchor, cx: &App) -> bool {
+        let Ok(native) = hwnd(window) else {
+            return false;
+        };
+        let mut pointer = POINT::default();
+        // SAFETY: Read-only cursor query on the UI thread.
+        if unsafe { GetCursorPos(&mut pointer) }.is_err() {
+            return false;
+        }
+        let (x, y) = anchor.next_origin(f64::from(pointer.x), f64::from(pointer.y));
+        let (x, y) = (x.round() as i32, y.round() as i32);
+        cx.foreground_executor()
+            .spawn(async move {
+                // SAFETY: Deferring `SetWindowPos` avoids reentering GPUI's wndproc while `App`
+                // is borrowed, and `SWP_NOACTIVATE` keeps the floating panel from stealing focus.
+                if unsafe { IsWindow(Some(native)) }.as_bool() {
+                    let _ = unsafe {
+                        SetWindowPos(
+                            native,
+                            None,
+                            x,
+                            y,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                        )
+                    };
+                }
+            })
+            .detach();
+        true
+    }
+
+    pub fn start_floating_drag_poll<F>(
+        window: &Window,
+        cx: &App,
+        mut on_tick: F,
+    ) -> Option<gpui::Task<()>>
+    where
+        F: FnMut(Option<(f64, f64)>) -> FloatingDragPoll + 'static,
+    {
+        let native = hwnd(window).ok()?;
+        let background = cx.background_executor().clone();
+        Some(cx.foreground_executor().spawn(async move {
+            let mut last_origin: Option<(i32, i32)> = None;
+            loop {
+                background.timer(Duration::from_millis(8)).await;
+                if !unsafe { IsWindow(Some(native)) }.as_bool() {
+                    on_tick(None);
+                    break;
+                }
+                // `GetAsyncKeyState` reads physical buttons, so honor Windows' button-swap setting.
+                let primary = if unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0 {
+                    VK_RBUTTON
+                } else {
+                    VK_LBUTTON
+                };
+                let pressed = unsafe { GetAsyncKeyState(i32::from(primary.0)) } < 0;
+                if !pressed {
+                    on_tick(None);
+                    break;
+                }
+                let mut pointer = POINT::default();
+                if unsafe { GetCursorPos(&mut pointer) }.is_err() {
+                    continue;
+                }
+                match on_tick(Some((f64::from(pointer.x), f64::from(pointer.y)))) {
+                    FloatingDragPoll::Wait => {}
+                    FloatingDragPoll::Move(x, y) => {
+                        if last_origin != Some((x, y)) {
+                            last_origin = Some((x, y));
+                            let _ = unsafe {
+                                SetWindowPos(
+                                    native,
+                                    None,
+                                    x,
+                                    y,
+                                    0,
+                                    0,
+                                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                                )
+                            };
+                        }
+                    }
+                    FloatingDragPoll::Stop => break,
+                }
+            }
+        }))
+    }
+
+    pub fn hide_main(window: &Window, cx: &App) -> Result<()> {
+        let native = hwnd(window)?;
+        cx.foreground_executor()
+            .spawn(async move {
+                // SAFETY: Deferring `ShowWindow` avoids reentering GPUI's wndproc while the view
+                // is borrowed, and FIFO ordering keeps hide/show/activate strictly serialized.
+                if unsafe { IsWindow(Some(native)) }.as_bool() {
+                    unsafe {
+                        let _ = ShowWindow(native, SW_HIDE);
+                    }
+                }
+            })
+            .detach();
+        Ok(())
+    }
+
+    pub fn show_main(window: &Window, cx: &App) -> Result<()> {
+        let native = hwnd(window)?;
+        cx.foreground_executor()
+            .spawn(async move {
+                // SAFETY: Runs synchronously on the UI thread ahead of GPUI's deferred
+                // `activate()` task, preventing `SetForegroundWindow` from racing `ShowWindowAsync`.
+                if unsafe { IsWindow(Some(native)) }.as_bool() {
+                    let command = if unsafe { IsIconic(native) }.as_bool() {
+                        SW_RESTORE
+                    } else {
+                        SW_SHOW
+                    };
+                    unsafe {
+                        let _ = ShowWindow(native, command);
+                    }
+                }
+            })
+            .detach();
+        Ok(())
+    }
+
+    pub fn is_hidden(window: &Window) -> bool {
+        let Ok(native) = hwnd(window) else {
+            return false;
+        };
+        // SAFETY: Read-only Win32 visibility queries on a live HWND.
+        unsafe { !IsWindowVisible(native).as_bool() && !IsIconic(native).as_bool() }
+    }
+
+    pub fn apply_dark_mode(hwnd: HWND, dark: bool) {
+        if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+            return;
+        }
+        let enabled: BOOL = dark.into();
+        // SAFETY: `DWMWA_USE_IMMERSIVE_DARK_MODE` takes a `BOOL` on a live top-level HWND.
+        if let Err(error) = unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                &enabled as *const BOOL as *const _,
+                std::mem::size_of::<BOOL>() as u32,
+            )
+        } {
+            tracing::debug!(%error, "Could not update DWM dark mode attribute");
+        }
+    }
+
+    pub fn set_min_size(window: &Window, minimum: gpui::Size<Pixels>) -> Result<()> {
+        let native = hwnd(window)?;
+        min_sizes()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(
+                native.0 as isize,
+                (f32::from(minimum.width), f32::from(minimum.height)),
+            );
+        // SAFETY: `SetWindowSubclass` is idempotent for `(proc, MIN_SIZE_SUBCLASS_ID)` and does
+        // not disturb GPUI's `GWLP_USERDATA` slot.
+        if !unsafe {
+            SetWindowSubclass(
+                native,
+                Some(min_size_subclass_proc),
+                MIN_SIZE_SUBCLASS_ID,
+                0,
+            )
+        }
+        .as_bool()
+        {
+            return Err(ServiceError::Failed(
+                "Could not install minimum-size window subclass".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    unsafe extern "system" fn min_size_subclass_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        uid_subclass: usize,
+        _dw_ref_data: usize,
+    ) -> LRESULT {
+        if msg == WM_NCDESTROY {
+            min_sizes()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&(hwnd.0 as isize));
+            // SAFETY: Removes our own subclass before the HWND finishes tearing down.
+            unsafe {
+                let _ = RemoveWindowSubclass(hwnd, Some(min_size_subclass_proc), uid_subclass);
+            }
+            return unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+        }
+        if msg == WM_GETMINMAXINFO {
+            let result = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+            let target = min_sizes()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&(hwnd.0 as isize))
+                .copied();
+            if let Some((min_w, min_h)) = target
+                && lparam.0 != 0
+                && !unsafe { IsIconic(hwnd) }.as_bool()
+            {
+                let dpi = unsafe { GetDpiForWindow(hwnd) };
+                let scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
+                let (mut border_w, mut border_h) = (0, 0);
+                let mut window_rect = RECT::default();
+                let mut client_rect = RECT::default();
+                if unsafe { GetWindowRect(hwnd, &mut window_rect) }.is_ok()
+                    && unsafe { GetClientRect(hwnd, &mut client_rect) }.is_ok()
+                {
+                    border_w = ((window_rect.right - window_rect.left)
+                        - (client_rect.right - client_rect.left))
+                        .max(0);
+                    border_h = ((window_rect.bottom - window_rect.top)
+                        - (client_rect.bottom - client_rect.top))
+                        .max(0);
+                }
+                // SAFETY: Windows passes a valid `*mut MINMAXINFO` in `lparam` for WM_GETMINMAXINFO.
+                unsafe {
+                    let info = &mut *(lparam.0 as *mut MINMAXINFO);
+                    info.ptMinTrackSize.x = (min_w * scale).round() as i32 + border_w;
+                    info.ptMinTrackSize.y = (min_h * scale).round() as i32 + border_h;
+                }
+            }
+            return result;
+        }
+        unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
     }
 
     pub fn show(window: &Window, command: SHOW_WINDOW_CMD) -> Result<()> {
@@ -760,6 +1518,46 @@ mod appkit {
         unsafe {
             let _: () = msg_send![window, setContentMinSize: size];
         }
+    }
+
+    pub fn floating_drag_anchor(window: &gpui::Window) -> Option<super::FloatingDragAnchor> {
+        let panel = AppKitWindow::of(window)?;
+        // SAFETY: AppKit runs on the main thread; `mouseLocation` is a class method on `NSEvent`
+        // and `frame` is a plain getter on the retained `NSWindow`.
+        unsafe {
+            let pointer: CGPoint = msg_send![objc2::class!(NSEvent), mouseLocation];
+            let frame: CGRect = msg_send![&*panel.0, frame];
+            Some(super::FloatingDragAnchor {
+                pointer_x: pointer.x,
+                pointer_y: pointer.y,
+                origin_x: frame.origin.x,
+                origin_y: frame.origin.y,
+            })
+        }
+    }
+
+    pub fn move_floating_panel(
+        window: &gpui::Window,
+        anchor: super::FloatingDragAnchor,
+        cx: &gpui::App,
+    ) -> bool {
+        let Some(panel) = AppKitWindow::of(window) else {
+            return false;
+        };
+        // SAFETY: `NSEvent.mouseLocation` reads global pointer coordinates on the main thread.
+        let pointer: CGPoint = unsafe { msg_send![objc2::class!(NSEvent), mouseLocation] };
+        let (x, y) = anchor.next_origin(pointer.x, pointer.y);
+        let origin = CGPoint { x, y };
+        cx.foreground_executor()
+            .spawn(async move {
+                // SAFETY: Deferred until GPUI releases its `App` borrow because `setFrameOrigin:`
+                // notifies `windowDidMove:` synchronously on the main thread.
+                unsafe {
+                    let _: () = msg_send![&*panel.0, setFrameOrigin: origin];
+                }
+            })
+            .detach();
+        true
     }
 
     pub struct AppKitWindow(Retained<AnyObject>);
@@ -1134,5 +1932,17 @@ mod tests {
             FLOATING_PANEL_COLLECTION_BEHAVIOR
         );
         assert!(at_order_front.floating_panel);
+    }
+
+    #[test]
+    fn floating_drag_anchor_computes_origin_from_pointer_delta() {
+        let anchor = FloatingDragAnchor {
+            pointer_x: 500.0,
+            pointer_y: 300.0,
+            origin_x: 450.0,
+            origin_y: 280.0,
+        };
+        assert_eq!(anchor.next_origin(560.0, 255.0), (510.0, 235.0));
+        assert_eq!(anchor.next_origin(500.0, 300.0), (450.0, 280.0));
     }
 }

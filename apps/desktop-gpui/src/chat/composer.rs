@@ -15,7 +15,7 @@ use gpui::{
 };
 use serde_json::{Map, Value, json};
 
-use super::search::{MentionItem, MentionKind, SearchIndex};
+use super::search::{MentionItem, MentionKind};
 use crate::ui::a11y::Accessible;
 use crate::{
     editor::{
@@ -23,7 +23,10 @@ use crate::{
         model::{EditorModel, Selection},
         surface::{BlockStyle, Row, Span, VisibleLayout},
     },
-    ui::{caret::Caret, theme::theme},
+    ui::{
+        caret::Caret,
+        theme::{radius, theme},
+    },
 };
 
 pub enum ComposerEvent {
@@ -69,7 +72,6 @@ struct Mention {
 
 pub struct Composer {
     runtime: RuntimeHandle,
-    index: SearchIndex,
     model: EditorModel,
     rows: Vec<Arc<Row>>,
     layouts: Vec<VisibleLayout>,
@@ -92,6 +94,8 @@ pub struct Composer {
     pub paragraph_gap: f32,
     pub max_height: f32,
     pub placeholder: SharedString,
+    placeholder_locale: &'static str,
+    _locale_subscription: gpui::Subscription,
 }
 
 impl EventEmitter<ComposerEvent> for Composer {}
@@ -114,12 +118,23 @@ fn model(doc: &Value) -> EditorModel {
 }
 
 impl Composer {
-    pub fn new(runtime: RuntimeHandle, index: SearchIndex, cx: &mut Context<Self>) -> Self {
+    pub fn new(runtime: RuntimeHandle, cx: &mut Context<Self>) -> Self {
         let model = model(&empty_doc());
         let rows = project(&model);
+        let placeholder_locale = crate::i18n::current_locale(cx);
+        let placeholder = crate::i18n::t_for_shared(placeholder_locale, "Ask anything");
+        let _locale_subscription = cx.observe_global::<crate::i18n::LocaleState>(|this, cx| {
+            let next_locale = crate::i18n::current_locale(cx);
+            if this.placeholder
+                == crate::i18n::t_for_shared(this.placeholder_locale, "Ask anything")
+            {
+                this.placeholder = crate::i18n::t_for_shared(next_locale, "Ask anything");
+            }
+            this.placeholder_locale = next_locale;
+            cx.notify();
+        });
         Self {
             runtime,
-            index,
             model,
             rows,
             layouts: Vec::new(),
@@ -137,7 +152,9 @@ impl Composer {
             padding_right: 0.,
             paragraph_gap: 0.,
             max_height: 144.,
-            placeholder: "Ask anything".into(),
+            placeholder,
+            placeholder_locale,
+            _locale_subscription,
         }
     }
 
@@ -351,8 +368,7 @@ impl Composer {
             items,
             generation,
         });
-        let search =
-            super::search::mentions(&self.index, &self.runtime, query, self.search.clone());
+        let search = super::search::mentions(&self.runtime, query, self.search.clone());
         cx.spawn(async move |this, cx| {
             let items = search.await;
             let _ = this.update(cx, |this, cx| {
@@ -796,13 +812,19 @@ impl Composer {
     ) -> AnyElement {
         let attr = |key| node.attr(key).and_then(Value::as_str).unwrap_or_default();
         let thumbnail = self.thumbnails.get(attr("id")).cloned();
+        let has_thumbnail = thumbnail.is_some();
         div()
             .mt(px(-1.))
             .flex()
             .items_center()
             .gap_1()
-            .px(px(6.))
+            .when_else(
+                has_thumbnail,
+                |view| view.pl(px(4.)).pr_2(),
+                |view| view.px_2(),
+            )
             .py(px(2.))
+            .rounded(radius::FULL)
             .border_1()
             .border_color(colors.border)
             .bg(colors.muted)
@@ -812,6 +834,7 @@ impl Composer {
             .child(match thumbnail {
                 Some(image) => gpui::img(image)
                     .size(px(16.))
+                    .rounded(radius::SM)
                     .flex_shrink_0()
                     .object_fit(gpui::ObjectFit::Cover)
                     .into_any_element(),
@@ -828,15 +851,20 @@ impl Composer {
                     .truncate()
                     .child(attachment_label(attr("name"))),
             )
-            .child(
+            .child({
+                let name = attachment_label(attr("name"));
+                let (remove_label, remove_locale) =
+                    crate::i18n::tf_resolved("Remove {0}", &[("0", &name)], cx);
                 div()
                     .id(("chat-attachment-remove", position))
-                    .a11y_button(format!("Remove {}", attachment_label(attr("name"))))
+                    .a11y_button(remove_label)
+                    .a11y_language(remove_locale)
                     .a11y_press(cx, move |this, _, cx| {
                         this.apply(|model| model.replace(position..position + 1, ""), cx)
                     })
                     .flex_shrink_0()
                     .p(px(2.))
+                    .rounded(radius::FULL)
                     .cursor_pointer()
                     .hover(|style| style.bg(colors.accent))
                     .on_mouse_down(
@@ -851,8 +879,8 @@ impl Composer {
                             .path("editor/XIcon.svg")
                             .size(px(10.))
                             .text_color(colors.muted_foreground),
-                    ),
-            )
+                    )
+            })
             .into_any_element()
     }
 
@@ -1042,7 +1070,8 @@ impl Composer {
                 .a11y_press(cx, move |this, _, cx| this.insert_mention(index, cx))
                 .w_full()
                 .h(px(32.))
-                .px_2()
+                .px_3()
+                .rounded(radius::FULL)
                 .flex()
                 .items_center()
                 .gap(px(6.))
@@ -1092,6 +1121,7 @@ impl Composer {
                             .occlude()
                             .max_w(px(280.))
                             .p_1()
+                            .rounded(radius::LG)
                             .border_1()
                             .border_color(colors.border)
                             .bg(colors.popover)
@@ -1162,6 +1192,7 @@ fn mention_avatar(node: &NodeRef, colors: &crate::ui::theme::Theme) -> AnyElemen
                     .bg(ink.opacity(0.7))
             };
             tile.relative()
+                .rounded(radius::SM)
                 .bg(rgb(background))
                 .child(eye(5.5))
                 .child(eye(10.5))
@@ -1746,8 +1777,7 @@ mod tests {
         .unwrap();
         futures::executor::block_on(ready.receive()).unwrap();
         cx.update(crate::ui::theme::UiFonts::init);
-        let (composer, cx) =
-            cx.add_window_view(|_, cx| Composer::new(runtime.clone(), SearchIndex::default(), cx));
+        let (composer, cx) = cx.add_window_view(|_, cx| Composer::new(runtime.clone(), cx));
         let photo = directory.path().join("whiteboard.png");
         let notes = directory.path().join("notes.txt");
         std::fs::write(&photo, b"\x89PNG\r\n\x1a\n").unwrap();
@@ -1816,8 +1846,7 @@ mod tests {
         .unwrap();
         futures::executor::block_on(ready.receive()).unwrap();
         cx.update(crate::ui::theme::UiFonts::init);
-        let (composer, cx) =
-            cx.add_window_view(|_, cx| Composer::new(runtime.clone(), SearchIndex::default(), cx));
+        let (composer, cx) = cx.add_window_view(|_, cx| Composer::new(runtime.clone(), cx));
         composer.update(cx, |composer, cx| {
             composer.set_doc(
                 &doc(json!([{"type": "paragraph", "content": [

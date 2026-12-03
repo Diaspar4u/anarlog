@@ -13,7 +13,7 @@ use super::{
 };
 use crate::ui::{
     input::{InputEvent, TextInput},
-    theme::{Theme, theme},
+    theme::{Theme, radius, theme},
 };
 
 const COLORS: [u32; 9] = [
@@ -102,8 +102,10 @@ pub struct IconPicker {
 
 impl IconPicker {
     pub fn new(selected: Glyph, cx: &mut Context<Self>) -> Self {
-        let icon_search = cx.new(|cx| TextInput::new("Search icons...", cx).inline());
-        let emoji_search = cx.new(|cx| TextInput::new("Search emoji...", cx).inline());
+        let icon_placeholder = crate::i18n::t("Search icons...", cx);
+        let emoji_placeholder = crate::i18n::t("Search emoji...", cx);
+        let icon_search = cx.new(|cx| TextInput::new(icon_placeholder, cx).inline());
+        let emoji_search = cx.new(|cx| TextInput::new(emoji_placeholder, cx).inline());
         let subscriptions = [&icon_search, &emoji_search]
             .map(|input| cx.subscribe(input, |_, _, _: &InputEvent, cx| cx.notify()))
             .into();
@@ -185,6 +187,7 @@ impl IconPicker {
                     div()
                         .id("picker-clear")
                         .p_1()
+                        .rounded(radius::FULL)
                         .cursor_pointer()
                         .hover(|style| style.bg(colors.accent))
                         .on_click(cx.listener(move |_, _, _, cx| {
@@ -219,6 +222,7 @@ impl IconPicker {
                                 div()
                                     .id(SharedString::from(format!("color-{swatch:06x}")))
                                     .size(px(28.))
+                                    .rounded(radius::FULL)
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -237,6 +241,7 @@ impl IconPicker {
                                 div()
                                     .id("custom-color")
                                     .size(px(28.))
+                                    .rounded(radius::FULL)
                                     .overflow_hidden()
                                     .cursor_pointer()
                                     .when(self.hex.is_some(), |view| {
@@ -255,7 +260,7 @@ impl IconPicker {
                                 .flex()
                                 .items_center()
                                 .gap_2()
-                                .child(div().size(px(24.)).bg(rgb(color)))
+                                .child(div().size(px(24.)).rounded(radius::FULL).bg(rgb(color)))
                                 .child(
                                     div()
                                         .text_xs()
@@ -288,6 +293,7 @@ impl IconPicker {
                                 div()
                                     .id(SharedString::from(format!("icon-{key}")))
                                     .size(px(28.))
+                                    .rounded(radius::FULL)
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -310,7 +316,7 @@ impl IconPicker {
                             && TEMPLATE_ICONS
                                 .iter()
                                 .all(|(key, _)| !key.replace('-', " ").contains(&query)),
-                        |view| view.child(empty("No icons found", colors)),
+                        |view| view.child(empty(crate::i18n::t("No icons found", cx), colors)),
                     ),
             )
             .into_any_element()
@@ -371,7 +377,7 @@ impl IconPicker {
                                             .line_height(px(20.))
                                             .font_weight(crate::ui::theme::MEDIUM)
                                             .text_color(colors.muted_foreground)
-                                            .child(label),
+                                            .child(crate::i18n::t(label, cx)),
                                     )
                                     .child(div().grid().grid_cols(12).gap_1().children(
                                         items.into_iter().map(|emoji| {
@@ -379,6 +385,7 @@ impl IconPicker {
                                             div()
                                                 .id(SharedString::from(format!("{label}-{id}")))
                                                 .size(px(28.))
+                                                .rounded(radius::FULL)
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
@@ -400,7 +407,9 @@ impl IconPicker {
                                     ))
                             }),
                     )
-                    .when(!found, |view| view.child(empty("No emoji found", colors))),
+                    .when(!found, |view| {
+                        view.child(empty(crate::i18n::t("No emoji found", cx), colors))
+                    }),
             )
             .into_any_element()
     }
@@ -439,7 +448,7 @@ impl Render for IconPicker {
                     this.emojis = emojis;
                     cx.notify();
                 }))
-                .child(label)
+                .child(crate::i18n::t(label, cx))
                 .when(active, |view| {
                     view.child(
                         div()
@@ -460,12 +469,14 @@ impl Render for IconPicker {
         div()
             .w(px(420.))
             .p(px(2.))
+            .rounded(radius::XL)
             .border_1()
             .border_color(colors.app_floating_border)
             .bg(colors.app_floating_chrome)
             .shadow_lg()
             .child(
                 div()
+                    .rounded(radius::LG)
                     .overflow_hidden()
                     .border_1()
                     .border_color(colors.app_floating_border)

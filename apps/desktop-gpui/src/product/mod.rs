@@ -8,13 +8,14 @@ mod dictation_shortcut;
 mod insights;
 pub mod integrations;
 pub mod local;
-mod locale;
+pub(crate) mod locale;
 pub(crate) mod navigation;
 pub mod onboarding;
 mod pages;
 mod preferences_view;
 mod profile;
 pub(crate) mod provider_catalog;
+mod provider_models;
 pub(crate) mod providers;
 mod service_view;
 pub mod services;
@@ -35,7 +36,7 @@ use crate::{
     contracts::{LaneContext, ProductEvent, ProductRoute},
     ui::{
         input::{InputEvent, TextInput},
-        theme::{Theme, system_font, theme},
+        theme::{Theme, radius, system_font, theme},
     },
 };
 
@@ -65,12 +66,14 @@ pub struct ProductPane {
     scope: Scope,
     search: Entity<TextInput>,
     preferences: Option<Entity<PreferencesView>>,
+    preferences_root: Option<Entity<crate::i18n::LocalizedRoot<PreferencesView>>>,
     providers: Option<Entity<providers::ProviderView>>,
     service: Option<Entity<SurfaceView>>,
     active: navigation::Page,
     account_ui: account_view::AccountUi,
     profile: Option<(profile::ProfileKey, Entity<profile::ProfileCard>)>,
     onboarding: Option<Entity<OnboardingView>>,
+    onboarding_root: Option<Entity<crate::i18n::LocalizedRoot<OnboardingView>>>,
     notice: String,
     pro_notice: Option<ProNotice>,
     insights: Option<(String, Entity<insights::InsightsView>)>,
@@ -88,7 +91,7 @@ pub struct ProductPane {
     surface_plan_subscription: Option<Subscription>,
     open_page_subscription: Option<Subscription>,
     scope_subscription: Option<Subscription>,
-    _account_subscriptions: [Subscription; 1],
+    _account_subscriptions: [Subscription; 2],
 }
 
 impl ProductPane {
@@ -119,7 +122,7 @@ impl ProductPane {
         cx: &mut Context<Self>,
     ) -> Self {
         let search = cx.new(|cx| {
-            TextInput::new("Search settings...", cx)
+            TextInput::new(crate::i18n::t("Search settings...", cx), cx)
                 .inline()
                 .label("Search settings")
         });
@@ -128,7 +131,15 @@ impl ProductPane {
                 cx.notify();
             }
         });
-        let account_subscriptions = [cx.observe_global::<account::Account>(|_, cx| cx.notify())];
+        let account_subscriptions = [
+            cx.observe_global::<account::Account>(|_, cx| cx.notify()),
+            cx.observe_global::<crate::i18n::LocaleState>(|this, cx| {
+                let placeholder = crate::i18n::t("Search settings...", cx);
+                this.search
+                    .update(cx, |input, _| input.set_placeholder(placeholder));
+                cx.notify();
+            }),
+        ];
         let providers = cx
             .try_global::<crate::meeting::config::ProviderServices>()
             .cloned()
@@ -141,12 +152,14 @@ impl ProductPane {
             scope,
             search,
             preferences: None,
+            preferences_root: None,
             providers,
             service: None,
             active: navigation::page("app"),
             account_ui: Default::default(),
             profile: None,
             onboarding: None,
+            onboarding_root: None,
             notice: String::new(),
             pro_notice: None,
             insights: None,
@@ -169,9 +182,15 @@ impl ProductPane {
         this
     }
 
+    #[cfg(test)]
+    pub(crate) fn search(&self) -> &Entity<TextInput> {
+        &self.search
+    }
+
     pub fn set_scope(&mut self, scope: Scope, cx: &mut Context<Self>) {
         if self.scope != scope {
             self.preferences = None;
+            self.preferences_root = None;
             self.settings_subscription = None;
             self.scope = scope.clone();
             if let Some(service) = &self.service {
@@ -216,6 +235,7 @@ impl ProductPane {
             _ => None,
         };
         self.onboarding = None;
+        self.onboarding_root = None;
         let (page, surface) = match route {
             ProductRoute::Settings => ("app", None),
             ProductRoute::Transcription => ("transcription", None),
@@ -244,7 +264,11 @@ impl ProductPane {
                     Some(cx.subscribe(&view, |_, _, event: &ProductEvent, cx| {
                         cx.emit(event.clone())
                     }));
+                let root = cx.new(|cx| {
+                    crate::i18n::LocalizedRoot::with_id("onboarding-locale-root", view.clone(), cx)
+                });
                 self.onboarding = Some(view);
+                self.onboarding_root = Some(root);
                 cx.notify();
                 return;
             }
@@ -259,6 +283,29 @@ impl ProductPane {
 
     pub fn active_section(&self) -> &'static str {
         self.active.id
+    }
+
+    pub fn cancel_shortcut_capture(&mut self, cx: &mut Context<Self>) {
+        if let Some(preferences) = &self.preferences {
+            preferences.update(cx, |view, cx| view.cancel_shortcut_capture(cx));
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_recording_shortcut_capture(&mut self, cx: &mut Context<Self>) {
+        if let Some(preferences) = &self.preferences {
+            preferences.update(cx, |view, cx| {
+                view.set_shortcut_capture(Some(preferences_view::ShortcutCapture::Recording), cx);
+                cx.notify();
+            });
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_capturing_shortcut(&self, cx: &gpui::App) -> bool {
+        self.preferences
+            .as_ref()
+            .is_some_and(|preferences| preferences.read(cx).shortcut_capture.is_some())
     }
 
     fn show_surface(&mut self, surface: Option<Surface>, cx: &mut Context<Self>) {
@@ -291,6 +338,7 @@ impl ProductPane {
             self.scope_subscription = Some(cx.subscribe(&view, |this, _, scope: &Scope, cx| {
                 this.scope = scope.clone();
                 this.preferences = None;
+                this.preferences_root = None;
                 this.settings_subscription = None;
                 cx.emit(scope.clone());
                 cx.notify();
@@ -331,7 +379,11 @@ impl ProductPane {
                         this.select_page(navigation::page(id), cx)
                     },
                 ));
+                let root = cx.new(|cx| {
+                    crate::i18n::LocalizedRoot::with_id("settings-locale-root", view.clone(), cx)
+                });
                 self.preferences = Some(view);
+                self.preferences_root = Some(root);
             }
             if let Some(view) = &self.preferences {
                 view.update(cx, |view, cx| view.select(self.active.id, cx));
@@ -373,6 +425,11 @@ impl ProductPane {
             "sync" => Some(Surface::CloudSync),
             "permissions" => Some(Surface::Permissions),
             "developers" => Some(Surface::Developers),
+            "changelog" => {
+                cx.emit(OpenWorkspaceSection("changelog"));
+                cx.notify();
+                return;
+            }
             _ if navigation::opens_workspace(page) => {
                 cx.emit(OpenWorkspaceSection(page.id));
                 cx.notify();
@@ -417,8 +474,8 @@ impl ProductPane {
         self.pro_notice = Some((
             id,
             crate::workspace::resource_list::WarningToast {
-                message: "This requires Anarlog Pro",
-                action: "Upgrade",
+                message: crate::i18n::t("This requires Anarlog Pro", cx),
+                action: crate::i18n::t("Upgrade", cx),
                 remaining_ms: TOTAL,
                 total_ms: TOTAL,
                 paused: false,
@@ -519,13 +576,14 @@ impl ProductPane {
     fn sidebar(&self, colors: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let query = self.search.read(cx).buffer.text.clone();
         let searching = !query.is_empty();
+        let locale = crate::i18n::current_locale(cx);
         let account = account::current(cx);
         let focused = self.search.focus_handle(cx).is_focused(window);
         let mut groups: Vec<(&'static str, Vec<navigation::Page>)> = Vec::new();
         for page in navigation::PAGES
             .iter()
             .copied()
-            .filter(|page| navigation::matches(*page, &query))
+            .filter(|page| navigation::matches(*page, &query, locale))
         {
             match groups.last_mut() {
                 Some((group, pages)) if *group == page.group => pages.push(page),
@@ -534,6 +592,11 @@ impl ProductPane {
         }
         let muted = colors.muted_foreground;
         let hover = colors.sidebar_accent.opacity(0.5);
+        let go_home = crate::i18n::t_resolved("Go home", cx);
+        let clear_search = crate::i18n::t_resolved("Clear search", cx);
+        let no_results = crate::i18n::t_resolved("No results found.", cx);
+        let requires_pro = crate::i18n::t_resolved("Requires Anarlog Pro", cx);
+        let settings_nav_label = crate::i18n::t_resolved("Settings", cx);
         let header = div()
             .h(px(48.))
             .flex_shrink_0()
@@ -545,12 +608,14 @@ impl ProductPane {
             .child(
                 div()
                     .id("settings-back")
-                    .a11y_button("Go home")
+                    .a11y_button(go_home.text)
+                    .a11y_language(go_home.locale)
                     .group("settings-back")
                     .size(px(28.))
                     .flex()
                     .items_center()
                     .justify_center()
+                    .rounded(radius::FULL)
                     .cursor_pointer()
                     .hover(|style| style.bg(colors.accent))
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -573,6 +638,7 @@ impl ProductPane {
                 .flex()
                 .items_center()
                 .gap_2()
+                .rounded(radius::FULL)
                 .border_1()
                 .border_color(colors.border)
                 .bg(if focused {
@@ -595,7 +661,8 @@ impl ProductPane {
                     view.child(
                         div()
                             .id("clear-settings-search")
-                            .a11y_button("Clear search")
+                            .a11y_button(clear_search.text)
+                            .a11y_language(clear_search.locale)
                             .group("clear-settings-search")
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -630,16 +697,19 @@ impl ProductPane {
                         .child(
                             div()
                                 .id("settings-no-results")
-                                .a11y_text("No results found.")
+                                .a11y_text(no_results.text)
+                                .a11y_language(no_results.locale)
                                 .text_sm()
-                                .child("No results found."),
+                                .child(no_results.text),
                         ),
                 )
             })
             .children(groups.into_iter().map(|(group, pages)| {
+                let group_label = crate::i18n::t_resolved(group, cx);
                 div()
                     .id(group)
-                    .a11y_group(gpui::Role::List, group)
+                    .a11y_group(gpui::Role::List, group_label.text)
+                    .a11y_language(group_label.locale)
                     .flex()
                     .flex_col()
                     .gap(px(2.))
@@ -651,23 +721,28 @@ impl ProductPane {
                             .line_height(px(16.5))
                             .font_weight(crate::ui::theme::MEDIUM)
                             .text_color(muted.opacity(0.6))
-                            .child(group.to_uppercase()),
+                            .child(group_label.text.to_uppercase()),
                     )
                     .children(pages.into_iter().map(|page| {
                         let active = page.id == self.active.id;
                         let locked = account::locked(page.id, page.requires_pro, &account);
                         let tint = if active { colors.foreground } else { muted };
                         let group = SharedString::from(format!("settings-nav-{}", page.id));
+                        let page_label = crate::i18n::t_resolved(page.label, cx);
                         div()
                             .id(page.id)
+                            .when(page.id == "changelog", |view| {
+                                view.debug_selector(|| "settings-release-notes".into())
+                            })
                             .a11y_row(
                                 if locked {
-                                    format!("{}, Requires Anarlog Pro", page.label)
+                                    format!("{}, {}", page_label.text, requires_pro.text)
                                 } else {
-                                    page.label.to_owned()
+                                    page_label.text.to_owned()
                                 },
                                 active,
                             )
+                            .a11y_language(page_label.locale)
                             .group(group.clone())
                             .w_full()
                             .px_3()
@@ -675,6 +750,7 @@ impl ProductPane {
                             .flex()
                             .items_center()
                             .gap_2()
+                            .rounded(radius::FULL)
                             .text_sm()
                             .line_height(px(20.))
                             .cursor_pointer()
@@ -693,7 +769,7 @@ impl ProductPane {
                                         style.text_color(colors.foreground)
                                     }),
                             )
-                            .child(div().flex_1().min_w_0().truncate().child(page.label))
+                            .child(div().flex_1().min_w_0().truncate().child(page_label.text))
                             .when(locked, |view| {
                                 view.child(
                                     controls::icon("product/LockPasswordIcon.svg", 14., tint)
@@ -704,39 +780,6 @@ impl ProductPane {
                             })
                     }))
             }));
-        let release_notes = div()
-            .flex_shrink_0()
-            .py_2()
-            .border_t_1()
-            .border_color(colors.border)
-            .child(
-                div()
-                    .id("settings-release-notes")
-                    .debug_selector(|| "settings-release-notes".into())
-                    .a11y_button("Release notes")
-                    .group("settings-release-notes")
-                    .w_full()
-                    .px_3()
-                    .py_2()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .text_sm()
-                    .line_height(px(20.))
-                    .cursor_pointer()
-                    .text_color(muted)
-                    .hover(|style| style.bg(hover).text_color(colors.foreground))
-                    .on_click(cx.listener(|_, _, _, cx| {
-                        cx.emit(OpenWorkspaceSection("changelog"));
-                    }))
-                    .child(
-                        controls::icon("workspace/FileTextIcon.svg", 15., muted)
-                            .group_hover("settings-release-notes", |style| {
-                                style.text_color(colors.foreground)
-                            }),
-                    )
-                    .child(div().flex_1().min_w_0().truncate().child("Release notes")),
-            );
         div()
             .w(px(200.))
             .h_full()
@@ -749,13 +792,13 @@ impl ProductPane {
             .child(
                 div()
                     .id("settings-navigation")
-                    .a11y_group(gpui::Role::Navigation, "Settings")
+                    .a11y_group(gpui::Role::Navigation, settings_nav_label.text)
+                    .a11y_language(settings_nav_label.locale)
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
                     .child(list),
             )
-            .child(release_notes)
     }
 
     fn page(&mut self, colors: &Theme, cx: &mut Context<Self>) -> Div {
@@ -772,6 +815,9 @@ impl ProductPane {
                     | "todo"
             );
         if preferences && let Some(view) = self.preferences.clone() {
+            if let Some(localized) = self.preferences_root.clone() {
+                return div().child(localized);
+            }
             return div().child(view);
         }
         let surface = self.service.as_ref().map(|view| view.read(cx).surface);
@@ -780,11 +826,13 @@ impl ProductPane {
         {
             return page;
         }
-        let title = self
-            .service
-            .as_ref()
-            .map(|view| view.read(cx).surface.title())
-            .unwrap_or(self.active.label);
+        let title = crate::i18n::t_resolved(
+            self.service
+                .as_ref()
+                .map(|view| view.read(cx).surface.title())
+                .unwrap_or(self.active.label),
+            cx,
+        );
         // These surfaces lay out their own title row, like shipping's pages.
         let titled = matches!(surface, Some(Surface::Permissions | Surface::Developers))
             || self
@@ -804,25 +852,30 @@ impl ProductPane {
                     None
                 };
                 if let Some((id, label, target)) = action {
+                    let action_label = crate::i18n::t_resolved(label, cx);
                     view.child(
                         div()
                             .flex()
                             .items_center()
                             .justify_between()
                             .gap_4()
-                            .child(controls::page_title(title))
-                            .child(controls::outline_button(
-                                id,
-                                label,
-                                true,
-                                colors,
-                                Some(Box::new(cx.listener(move |this, _, _, cx| {
-                                    this.show_surface(target, cx)
-                                }))),
+                            .child(controls::page_title(title.text).a11y_language(title.locale))
+                            .child(crate::i18n::locale_scope(
+                                SharedString::from(format!("locale:{id}")),
+                                action_label.locale,
+                                controls::outline_button(
+                                    id,
+                                    action_label.text,
+                                    true,
+                                    colors,
+                                    Some(Box::new(cx.listener(move |this, _, _, cx| {
+                                        this.show_surface(target, cx)
+                                    }))),
+                                ),
                             )),
                     )
                 } else {
-                    view.child(controls::page_title(title))
+                    view.child(controls::page_title(title.text).a11y_language(title.locale))
                 }
             })
             .when(!self.notice.is_empty(), |view| {
@@ -851,6 +904,9 @@ impl ProductPane {
 impl Render for ProductPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Onboarding is edge to edge, without the settings sidebar or content card.
+        if let Some(onboarding) = self.onboarding_root.clone() {
+            return div().size_full().child(onboarding);
+        }
         if let Some(onboarding) = self.onboarding.clone() {
             return div().size_full().child(onboarding);
         }
@@ -947,11 +1003,27 @@ mod tests {
 
         assert!(!navigation::matches(
             navigation::page("app"),
-            "Show release notes"
+            "Show release notes",
+            crate::i18n::SOURCE_LOCALE,
         ));
+        // Inside the scrollable Advanced section (not sticky at the bottom of the 640px viewport).
+        let below_fold = cx
+            .debug_bounds("settings-release-notes")
+            .expect("sidebar release notes row");
+        assert!(
+            below_fold.top() > px(640.),
+            "release notes should scroll with Advanced instead of staying sticky"
+        );
+        pane.update(cx, |pane, cx| {
+            pane.search
+                .update(cx, |search, cx| search.set_text("Release notes".into(), cx));
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
         let button = cx
             .debug_bounds("settings-release-notes")
-            .expect("sidebar release notes button");
+            .expect("filtered release notes row");
         cx.simulate_click(button.center(), Modifiers::none());
         cx.run_until_parked();
         assert_eq!(*opened.lock().unwrap(), vec!["changelog"]);

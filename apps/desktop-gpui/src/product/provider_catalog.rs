@@ -13,6 +13,14 @@ pub struct ProviderInfo {
     pub built_in: bool,
 }
 
+impl ProviderInfo {
+    /// Providers whose settings card shows an API key input, including Custom
+    /// where the key is optional.
+    pub fn shows_api_key(&self) -> bool {
+        self.needs_api_key || self.id == "custom"
+    }
+}
+
 pub const STT: &[ProviderInfo] = &[
     ProviderInfo {
         id: "anarlog",
@@ -410,7 +418,7 @@ pub const STT: &[ProviderInfo] = &[
         badge: None,
         base_url: "",
         needs_base_url: true,
-        needs_api_key: true,
+        needs_api_key: false,
         subscription: false,
         built_in: false,
     },
@@ -753,7 +761,7 @@ pub const LLM: &[ProviderInfo] = &[
         badge: None,
         base_url: "",
         needs_base_url: true,
-        needs_api_key: true,
+        needs_api_key: false,
         subscription: false,
         built_in: false,
     },
@@ -774,7 +782,13 @@ pub fn stt_models(provider: &str) -> &'static [&'static str] {
             "nova-3-general",
             "nova-3-medical",
         ],
-        "assemblyai" => &["universal-3-5-pro", "universal-3-5-pro-realtime"],
+        "assemblyai" => &[
+            "assemblyai-stt-3-7",
+            "assemblyai-stt-3-7-realtime",
+            "universal-3-5-pro",
+            "universal-3-6-pro-realtime",
+            "universal-3-5-pro-realtime",
+        ],
         "openai" => &[
             "gpt-live-transcribe",
             "gpt-transcribe",
@@ -783,6 +797,7 @@ pub fn stt_models(provider: &str) -> &'static [&'static str] {
         ],
         "openrouter" => &[
             "openai/gpt-transcribe",
+            "assemblyai/universal-3-6-pro",
             "mistralai/voxtral-mini-transcribe",
             "openai/whisper-large-v3-turbo",
             "openai/whisper-large-v3",
@@ -836,9 +851,14 @@ pub fn stt_models(provider: &str) -> &'static [&'static str] {
         "cartesia" => &["ink-2"],
         "cloudflare_workers_ai" => &["nova-3"],
         "gladia" => &["solaria-3", "solaria-1"],
-        "soniox" => &["stt-rt-v5"],
+        "soniox" => &["stt-rt-v6"],
         "meta" => &["muse-voice-transcribe-1.0"],
-        "elevenlabs" => &["scribe_v2", "scribe_v2_realtime"],
+        "elevenlabs" => &[
+            "scribe_v3",
+            "scribe_v3_live",
+            "scribe_v2",
+            "scribe_v2_realtime",
+        ],
         "mistral" => &["voxtral-mini-2602", "voxtral-mini-transcribe-realtime-2602"],
         "pyannote" => &["parakeet-tdt-0.6b-v3", "faster-whisper-large-v3-turbo"],
         "aquavoice" => &["avalon-v1.5"],
@@ -861,16 +881,22 @@ pub fn stt_model_label(model: &str) -> &str {
         "nova-3-medical" => "Nova 3 Medical",
         "flux-general-multi" => "Flux General Multilingual",
         "flux-general-en" => "Flux General English",
+        "assemblyai-stt-3-7-realtime" => "STT 3.7 Realtime",
+        "assemblyai-stt-3-7" => "STT 3.7",
+        "universal-3-6-pro-realtime" => "Universal 3.6 Pro Realtime",
         "universal-3-5-pro-realtime" => "Universal 3.5 Pro Realtime",
         "universal-3-5-pro" => "Universal 3.5 Pro",
         "u3-rt-pro" => "Universal 3 Pro Realtime",
         "universal-3-pro" | "universal" => "Universal 3 Pro",
+        "stt-v6" | "stt-rt-v6" | "stt-async-v6" => "Soniox 6",
         "stt-v5" | "stt-rt-v5" | "stt-async-v5" => "Soniox 5",
         "muse-voice-transcribe-1.0" => "Muse Voice Transcribe",
         "stt-v4" | "stt-rt-v4" | "stt-async-v4" => "Soniox 4",
         "stt-v3" | "stt-rt-v3" | "stt-async-v3" => "Soniox 3",
         "solaria-1" => "Solaria 1",
         "solaria-3" => "Solaria 3",
+        "scribe_v3_live" => "Scribe v3 Live",
+        "scribe_v3" => "Scribe v3",
         "scribe_v2_realtime" => "Scribe V2 Realtime",
         "scribe_v2" => "Scribe V2",
         "whisper-1" => "Whisper 1",
@@ -918,6 +944,7 @@ pub fn stt_model_label(model: &str) -> &str {
         "soniqo-qwen3-large" => "Qwen3 ASR 1.7B",
         "parakeet-tdt-0.6b-v3" => "Parakeet TDT 0.6B V3",
         "faster-whisper-large-v3-turbo" => "Faster Whisper Large V3 Turbo",
+        "assemblyai/universal-3-6-pro" => "Universal 3.6 Pro",
         "fish-audio/transcribe-1" => "Transcribe 1",
         "x-ai/grok-stt-1.0" => "Grok STT 1.0",
         "deepgram/nova-3" => "Nova 3",
@@ -954,7 +981,7 @@ pub fn default_stt_model(provider: &str) -> Option<&'static str> {
         "cartesia" => "ink-2",
         "cloudflare_workers_ai" => "nova-3",
         "gladia" => "solaria-1",
-        "soniox" => "stt-rt-v5",
+        "soniox" => "stt-rt-v6",
         "elevenlabs" => "scribe_v2",
         "mistral" => "voxtral-mini-2602",
         "meta" => "muse-voice-transcribe-1.0",

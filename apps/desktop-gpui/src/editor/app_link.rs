@@ -19,13 +19,18 @@ use super::{
     document::NodeRef,
     surface::{Row, Span, VisibleLayout},
 };
-use crate::ui::theme::{MEDIUM, Theme};
+use crate::ui::theme::{MEDIUM, Theme, radius};
 
 const NO_BREAK_SPACE: &str = "\u{a0}";
 const HEIGHT: f32 = 24.;
 
 /// Shipping's `getAppLinkDisplayParts`: the chip's header and subline.
 pub fn display_parts(attrs: &Value) -> (String, String) {
+    display_parts_for_locale(attrs, crate::i18n::SOURCE_LOCALE)
+}
+
+pub fn display_parts_for_locale(attrs: &Value, locale: &'static str) -> (String, String) {
+    let tr = |msgid: &'static str| crate::i18n::t_static(locale, msgid);
     let text = |key: &str| attrs[key].as_str().filter(|value| !value.is_empty());
     let titled = |label: &str| match text("resourceTitle") {
         Some(title) => format!("{label}: {title}"),
@@ -84,19 +89,19 @@ pub fn display_parts(attrs: &Value) -> (String, String) {
             workspace("Linear"),
             match kind {
                 "issue" => numbered("Issue"),
-                "workspace" => "Workspace".into(),
+                "workspace" => tr("Workspace").into(),
                 "document" => titled("Document"),
                 "initiative" => titled("Initiative"),
                 "project" => titled("Project"),
                 "route" => titled("Route"),
-                "team" => titled("Team"),
-                _ => titled("View"),
+                "team" => titled(tr("Team")),
+                _ => titled(tr("View")),
             },
         ),
         "notion" => (
             workspace("Notion"),
             match kind {
-                "workspace" => "Workspace".into(),
+                "workspace" => tr("Workspace").into(),
                 "database" => titled("Database"),
                 _ => titled("Page"),
             },
@@ -107,8 +112,8 @@ pub fn display_parts(attrs: &Value) -> (String, String) {
                 "spreadsheet" => ("Google Sheets", "Spreadsheet"),
                 "presentation" => ("Google Slides", "Presentation"),
                 "form" => ("Google Forms", "Form"),
-                "folder" => ("Google Drive", "Folder"),
-                _ => ("Google Drive", "File"),
+                "folder" => ("Google Drive", tr("Folder")),
+                _ => ("Google Drive", tr("File")),
             };
             (header.into(), subline.into())
         }
@@ -156,16 +161,16 @@ pub fn display_parts(attrs: &Value) -> (String, String) {
                 "board" => titled("Board"),
                 "card" => titled("Card"),
                 "event" => titled("Event"),
-                "file" => titled("File"),
-                "folder" => "Folder".into(),
-                "meeting" => numbered("Meeting"),
+                "file" => titled(tr("File")),
+                "folder" => tr("Folder").into(),
+                "meeting" => numbered(tr("Meeting")),
                 "project" => numbered("Project"),
                 "recording" => "Recording".into(),
                 "share" => "Shared view".into(),
                 "table" => "Table".into(),
                 "task" => numbered("Task"),
                 "video" => "Video".into(),
-                _ => "View".into(),
+                _ => tr("View").into(),
             };
             (header.into(), subline)
         }
@@ -335,7 +340,8 @@ pub fn reserve(
         let start = text.len();
         if span.node.kind() == "appLink" {
             let attrs = attrs(&span.node);
-            let (header, subline) = display_parts(attrs);
+            let (header, subline) =
+                display_parts_for_locale(attrs, crate::i18n::current_locale(cx));
             let chip = Chip {
                 position: span.position,
                 units: span.units,
@@ -369,14 +375,14 @@ pub fn reserve(
 }
 
 impl Chip {
-    /// `border`, `px-1.5`, the mark, then `gap-1.5` between the mark, header and subline.
+    /// `border`, `px-2`, the mark, then `gap-1.5` between the mark, header and subline.
     fn width(&self) -> Pixels {
         let mark = if self.mark == Mark::Checkbox {
             20.
         } else {
             14.
         };
-        px(2. + 12. + mark + 6. + 6.) + self.header.width + self.subline.width
+        px(2. + 16. + mark + 6. + 6.) + self.header.width + self.subline.width
     }
 }
 
@@ -451,7 +457,7 @@ fn paint_chip(hitbox: &Hitbox, chip: &Chip, colors: Theme, window: &mut Window, 
     let bounds = hitbox.bounds;
     window.paint_quad(quad(
         bounds,
-        px(0.),
+        radius::clamped_quad_radii(radius::FULL, bounds.size),
         if hovered {
             colors.accent
         } else {
@@ -462,7 +468,7 @@ fn paint_chip(hitbox: &Hitbox, chip: &Chip, colors: Theme, window: &mut Window, 
         BorderStyle::Solid,
     ));
     let middle = bounds.center().y;
-    let mut x = bounds.left() + px(7.);
+    let mut x = bounds.left() + px(9.);
     let square = |x: Pixels, side: f32| {
         Bounds::new(point(x, middle - px(side / 2.)), size(px(side), px(side)))
     };
@@ -473,9 +479,10 @@ fn paint_chip(hitbox: &Hitbox, chip: &Chip, colors: Theme, window: &mut Window, 
             } else {
                 (colors.card, colors.border)
             };
+            let checkbox = square(x, 20.);
             window.paint_quad(quad(
-                square(x, 20.),
-                px(0.),
+                checkbox,
+                radius::clamped_quad_radii(radius::SM, checkbox.size),
                 fill,
                 px(2.),
                 border,

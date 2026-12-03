@@ -16,7 +16,7 @@ use gpui::{
 };
 
 use crate::ui::a11y::Accessible;
-use crate::ui::theme::{MEDIUM, system_font, theme};
+use crate::ui::theme::{MEDIUM, radius, system_font, theme};
 
 /// `TOAST_DURATIONS` in `@anlg/ui` toast.tsx.
 const SUCCESS: Duration = Duration::from_millis(3_000);
@@ -41,14 +41,22 @@ pub enum Tone {
 type Handler = Rc<dyn Fn(&mut Window, &mut App)>;
 
 #[derive(Clone)]
+struct ToastAction {
+    label: SharedString,
+    locale: Option<&'static str>,
+    handler: Handler,
+}
+
+#[derive(Clone)]
 pub struct Toast {
     id: SharedString,
     message: SharedString,
+    locale: &'static str,
     description: Option<SharedString>,
     tone: Tone,
     loading: bool,
     image: Option<SharedString>,
-    action: Option<(SharedString, Handler)>,
+    action: Option<ToastAction>,
     duration: Option<Duration>,
     dismissible: bool,
     gauge: Option<(Instant, Duration)>,
@@ -61,6 +69,7 @@ impl Toast {
         Self {
             id: format!("notification-{}", NEXT.fetch_add(1, Ordering::Relaxed) + 1).into(),
             message: message.into(),
+            locale: crate::i18n::SOURCE_LOCALE,
             description: None,
             tone,
             loading: false,
@@ -103,6 +112,11 @@ impl Toast {
         self
     }
 
+    pub fn locale(mut self, locale: &'static str) -> Self {
+        self.locale = crate::i18n::resolve_display_locale(locale);
+        self
+    }
+
     pub fn description(mut self, description: impl Into<SharedString>) -> Self {
         self.description = Some(description.into());
         self
@@ -114,7 +128,25 @@ impl Toast {
         label: impl Into<SharedString>,
         handler: impl Fn(&mut Window, &mut App) + 'static,
     ) -> Self {
-        self.action = Some((label.into(), Rc::new(handler)));
+        self.action = Some(ToastAction {
+            label: label.into(),
+            locale: None,
+            handler: Rc::new(handler),
+        });
+        self
+    }
+
+    /// The primary button tagged with its own resolved display language for screen readers.
+    pub fn localized_action(
+        mut self,
+        label: crate::i18n::LocalizedText,
+        handler: impl Fn(&mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.action = Some(ToastAction {
+            label: label.text.into(),
+            locale: Some(crate::i18n::resolve_display_locale(label.locale)),
+            handler: Rc::new(handler),
+        });
         self
     }
 
@@ -349,6 +381,37 @@ impl Toasts {
             cx.notify();
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn has_active_action(&self, id: &str) -> bool {
+        self.items.iter().any(|item| {
+            item.toast.id.as_ref() == id && item.leaving.is_none() && item.toast.action.is_some()
+        })
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn trigger_action(id: &str, window: &mut Window, cx: &mut App) -> bool {
+    let Some(store) = cx.try_global::<ToastStore>().map(|store| store.0.clone()) else {
+        return false;
+    };
+    let handler = store.read(cx).items.iter().find_map(|item| {
+        (item.toast.id.as_ref() == id && item.leaving.is_none())
+            .then(|| {
+                item.toast
+                    .action
+                    .as_ref()
+                    .map(|action| action.handler.clone())
+            })
+            .flatten()
+    });
+    let Some(handler) = handler else {
+        return false;
+    };
+    handler(window, cx);
+    let id = SharedString::from(id.to_owned());
+    store.update(cx, |this, cx| this.close(id, cx));
+    true
 }
 
 fn tone_icon(tone: Tone, colors: &crate::ui::theme::Theme) -> (&'static str, Hsla) {
@@ -360,15 +423,21 @@ fn tone_icon(tone: Tone, colors: &crate::ui::theme::Theme) -> (&'static str, Hsl
     }
 }
 
-/// A bar along the card's bottom edge.
-fn bottom_bar(fraction: f32, height: f32, color: Hsla) -> gpui::Div {
+/// A rounded progress pill inset from the toast card's edges so it stays clear of the rounded
+/// corners (GPUI's `overflow_hidden()` clips to a rectangle, not the corner arc).
+fn progress_track(fraction: f32, height: f32, track: Hsla, color: Hsla) -> gpui::Div {
     div()
-        .absolute()
-        .left_0()
-        .bottom_0()
+        .w_full()
         .h(px(height))
-        .w(relative(fraction))
-        .bg(color)
+        .rounded(radius::FULL)
+        .bg(track)
+        .child(
+            div()
+                .h_full()
+                .w(relative(fraction.clamp(0., 1.)))
+                .rounded(radius::FULL)
+                .bg(color),
+        )
 }
 
 fn button(
@@ -381,8 +450,9 @@ fn button(
         .id(id)
         .min_h(px(28.))
         .min_w_0()
-        .px(px(10.))
+        .px_3()
         .py(px(4.))
+        .rounded(radius::FULL)
         .flex()
         .items_center()
         .justify_center()
@@ -425,7 +495,10 @@ impl Toasts {
         let remaining = item.remaining(now);
         let (icon, color) = tone_icon(toast.tone, &colors);
         let leading = if let Some(image) = &toast.image {
-            img(image.clone()).size(px(20.)).into_any_element()
+            img(image.clone())
+                .size(px(20.))
+                .rounded(radius::SM)
+                .into_any_element()
         } else if toast.loading {
             svg()
                 .path("product/LoaderCircleIcon.svg")
@@ -473,20 +546,28 @@ impl Toasts {
         };
         let mut actions = Vec::new();
         if !behind {
-            if let Some((label, handler)) = toast.action.clone() {
+            if let Some(action) = toast.action.clone() {
                 actions.push(
-                    button(format!("toast-action-{id}").into(), label, true, &colors)
-                        .on_click(run(id.clone(), Some(handler))),
+                    button(
+                        format!("toast-action-{id}").into(),
+                        action.label,
+                        true,
+                        &colors,
+                    )
+                    .when_some(action.locale, |button, locale| button.a11y_language(locale))
+                    .on_click(run(id.clone(), Some(action.handler))),
                 );
             }
             if toast.dismissible {
+                let dismiss = crate::i18n::t_resolved("Dismiss", cx);
                 actions.push(
                     button(
                         format!("toast-dismiss-{id}").into(),
-                        "Dismiss".into(),
+                        dismiss.text.into(),
                         false,
                         &colors,
                     )
+                    .a11y_language(dismiss.locale)
                     .on_click(run(id.clone(), toast.on_dismiss.clone())),
                 );
             }
@@ -508,15 +589,14 @@ impl Toasts {
             let id = id.clone();
             div()
                 .id(SharedString::from(format!("toast-timer-{id}")))
-                .relative()
                 .w_full()
                 .min_h(px(32.))
                 .px(px(10.))
                 .py(px(6.))
+                .when(gauge.is_none(), |view| view.rounded_b(radius::XL - px(1.)))
                 .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(12.))
+                .flex_col()
+                .gap(px(5.))
                 .border_t_1()
                 .border_color(colors.border.opacity(0.6))
                 .bg(colors.muted.opacity(0.5))
@@ -538,31 +618,48 @@ impl Toasts {
                 }))
                 .child(
                     div()
+                        .w_full()
                         .flex()
-                        .gap(px(3.))
-                        .child(if paused { "Timer paused" } else { "Closing in" })
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.))
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(3.))
+                                .child(if paused { "Timer paused" } else { "Closing in" })
+                                .child(
+                                    div()
+                                        .text_color(colors.foreground)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(seconds.to_string()),
+                                )
+                                .child(if seconds == 1 { "second" } else { "seconds" }),
+                        )
                         .child(
                             div()
                                 .text_color(colors.foreground)
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(seconds.to_string()),
-                        )
-                        .child(if seconds == 1 { "second" } else { "seconds" }),
+                                .font_weight(MEDIUM)
+                                .child(crate::i18n::t(if paused { "Resume" } else { "Pause" }, cx)),
+                        ),
                 )
-                .child(
-                    div()
-                        .text_color(colors.foreground)
-                        .font_weight(MEDIUM)
-                        .child(if paused { "Resume" } else { "Pause" }),
-                )
-                .child(bottom_bar(progress, 2., bar))
+                .child(progress_track(
+                    progress,
+                    2.,
+                    colors.border.opacity(0.4),
+                    bar,
+                ))
         });
         let scale = (1. - depth as f32 * STACK_SCALE_STEP).max(0.88);
         let width = (window.viewport_size().width - px(32.)).min(px(WIDTH));
         let card = div()
             .id(SharedString::from(format!("toast-{id}")))
             // Sonner's toasts are live regions; errors interrupt.
-            .a11y_status(toast.message.clone(), toast.tone == Tone::Error)
+            .a11y_status_language(
+                toast.message.clone(),
+                toast.tone == Tone::Error,
+                toast.locale,
+            )
             .when_some(toast.description.clone(), |card, text| {
                 card.aria_description(text)
             })
@@ -571,6 +668,8 @@ impl Toasts {
             })
             .relative()
             .w(if behind { width * scale } else { width })
+            .overflow_hidden()
+            .rounded(radius::XL)
             .border_1()
             .border_color(colors.border.opacity(0.7))
             .bg(colors.popover)
@@ -634,8 +733,12 @@ impl Toasts {
             })
             .children(footer)
             .when_some(gauge, |card, progress| {
-                card.child(bottom_bar(1., 4., colors.muted))
-                    .child(bottom_bar(progress, 4., colors.primary))
+                card.child(div().px(px(10.)).pb(px(8.)).child(progress_track(
+                    progress,
+                    4.,
+                    colors.muted,
+                    colors.primary,
+                )))
             });
         let leaving = item.leaving.map(|left| now.saturating_duration_since(left));
         let wrapper = div()
@@ -783,5 +886,81 @@ mod tests {
         assert_eq!(toasts.items[0].toast.message.as_ref(), "Replaced");
         assert!(toasts.dismiss("c", start + Duration::from_secs(10)));
         assert!(!toasts.dismiss("c", start + Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn interrupted_recovery_toast_only_exposes_discard_action_and_closes_when_activated() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        use gpui::{Entity, Role, size};
+
+        struct ToastHost {
+            toasts: Entity<Toasts>,
+        }
+
+        impl Render for ToastHost {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(self.toasts.clone())
+            }
+        }
+
+        let discarded = Arc::new(AtomicBool::new(false));
+        let capture = crate::meeting::recovery::InterruptedCapture {
+            session: desktop_runtime::SessionId("session-1".into()),
+            transcript: "transcript-1".into(),
+            title: "".into(),
+            retained: true,
+            result: Err(desktop_runtime::ServiceError::Failed(
+                "Transcription timed out".into(),
+            )),
+        };
+        let discarded_for_action = discarded.clone();
+        let window = crate::ui::a11y::TestA11yWindow::open(
+            size(px(800.), px(600.)),
+            |cx| cx.set_global(crate::i18n::LocaleState::default()),
+            move |_, cx| {
+                let toasts = install(cx);
+                let toast = super::super::interrupted_recovery_toast(
+                    &capture,
+                    move |_, _| {
+                        discarded_for_action.store(true, Ordering::SeqCst);
+                    },
+                    cx,
+                );
+                show(toast, cx);
+                ToastHost { toasts }
+            },
+        );
+
+        let tree = window.draw_tree();
+        assert!(
+            tree.try_find(Role::Button, "Dismiss").is_none(),
+            "recovery toast must not offer a Dismiss action"
+        );
+        assert!(
+            tree.try_find(Role::Button, "Pause timer").is_none(),
+            "recovery toast must stay sticky without an auto-dismiss timer"
+        );
+        let discard = tree.find(Role::Button, "Discard");
+        assert!(discard.clickable());
+
+        window.press(discard.id);
+        assert!(
+            discarded.load(Ordering::SeqCst),
+            "activating Discard must run the discard handler"
+        );
+
+        // Once the exit animation finishes, the toast disappears from the rendered tree.
+        std::thread::sleep(EXIT + Duration::from_millis(50));
+        window
+            .platform
+            .dispatcher
+            .advance_clock(Duration::from_millis(200));
+        window.platform.dispatcher.run_until_parked();
+        let after = window.draw_tree();
+        assert!(after.try_find(Role::Button, "Discard").is_none());
     }
 }

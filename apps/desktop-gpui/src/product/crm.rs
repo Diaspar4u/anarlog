@@ -20,7 +20,10 @@ use super::{
 };
 use crate::{
     application::toasts,
-    ui::theme::{MEDIUM, Theme, theme},
+    ui::{
+        a11y::Accessible,
+        theme::{MEDIUM, Theme, radius, theme},
+    },
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -359,21 +362,44 @@ pub async fn apply(
 
 /// `EnrichContactStatus`'s message for an outcome, and whether it links to CRM settings.
 pub fn outcome_text(outcome: &Outcome) -> (String, Option<&'static str>) {
+    let locale = crate::i18n::active_locale();
     match outcome {
-        Outcome::NotConnected => ("No CRM connected.".into(), Some("Connect one in Settings")),
+        Outcome::NotConnected => (
+            crate::i18n::t_static(locale, "No CRM connected.").into(),
+            Some(crate::i18n::t_static(locale, "Connect one in Settings")),
+        ),
         Outcome::NoMatch(providers) => (
-            format!("No matching contact found in {}.", providers.join(", ")),
+            crate::i18n::tf_for(
+                locale,
+                "No matching contact found in {providers}.",
+                &[("providers", &providers.join(", "))],
+            ),
             None,
         ),
         Outcome::Matched {
             provider, changes, ..
         } => {
-            let labels = changes.labels();
+            let labels: Vec<&str> = changes
+                .labels()
+                .into_iter()
+                .map(|label| crate::i18n::t_static(locale, label))
+                .collect();
             if labels.is_empty() {
-                (format!("Matched in {provider}; nothing new to add."), None)
+                (
+                    crate::i18n::tf_for(
+                        locale,
+                        "Matched in {provider}; nothing new to add.",
+                        &[("provider", provider)],
+                    ),
+                    None,
+                )
             } else {
                 (
-                    format!("Filled {} from {provider}.", labels.join(", ")),
+                    crate::i18n::tf_for(
+                        locale,
+                        "Filled {filled} from {provider}.",
+                        &[("filled", &labels.join(", ")), ("provider", provider)],
+                    ),
                     None,
                 )
             }
@@ -491,9 +517,18 @@ impl CrmView {
                     )
                     .await
                 }
-                Err(_) => {
-                    cx.update(|cx| toasts::error(integrations::SETUP_ERROR, cx));
-                    Err(integrations::failure(integrations::SETUP_ERROR))
+                Err(ServiceError::Cancelled) => Err(ServiceError::Cancelled),
+                Err(error) => {
+                    let message = cx.update(|cx| {
+                        let message = integrations::setup_error_message(&error, cx);
+                        if integrations::is_pro_required(&error) {
+                            account::notify_plan_required(cx);
+                        } else {
+                            toasts::error(message.clone(), cx);
+                        }
+                        message
+                    });
+                    Err(integrations::failure(message))
                 }
             };
             let _ = this.update(cx, |this, cx| {
@@ -566,11 +601,17 @@ impl CrmView {
             let _ = this.update(cx, |this, cx| {
                 let row = this.rows.entry(provider.id).or_default();
                 row.disconnecting = false;
-                if result.is_ok() {
-                    row.verified = false;
-                    this.load(cx);
-                } else {
-                    toasts::error(integrations::SETUP_ERROR, cx);
+                match result {
+                    Ok(()) => {
+                        row.verified = false;
+                        this.load(cx);
+                    }
+                    Err(ServiceError::Cancelled) => {}
+                    Err(error) => {
+                        let message = integrations::setup_error_message(&error, cx);
+                        row.error = Some(message.clone());
+                        toasts::error(message, cx);
+                    }
                 }
                 cx.notify();
             });
@@ -620,7 +661,11 @@ impl CrmView {
                                 } else {
                                     icon("product/RefreshIcon.svg", 14., fg).into_any_element()
                                 })
-                                .child(hover_label(group, "Connected", "Test")),
+                                .child(hover_label(
+                                    group,
+                                    crate::i18n::t("Connected", cx),
+                                    crate::i18n::t("Test", cx),
+                                )),
                         )
                         .child(
                             group_caret(
@@ -645,7 +690,7 @@ impl CrmView {
                             .child(
                                 menu_entry(
                                     SharedString::from(format!("crm-menu-test-{id}")),
-                                    "Test",
+                                    crate::i18n::t("Test", cx),
                                     Some("product/RefreshIcon.svg"),
                                     enabled,
                                     colors,
@@ -657,7 +702,7 @@ impl CrmView {
                             .child(
                                 menu_entry(
                                     SharedString::from(format!("crm-menu-disconnect-{id}")),
-                                    "Disconnect",
+                                    crate::i18n::t("Disconnect", cx),
                                     None,
                                     enabled,
                                     colors,
@@ -688,6 +733,8 @@ impl CrmView {
                 )
                 .flex_1()
                 .min_w_0()
+                .rounded_r(radius::FULL)
+                .px_3()
                 .when(enabled, |button| {
                     button.on_click(
                         cx.listener(move |this, _: &ClickEvent, _, cx| this.connect(provider, cx)),
@@ -698,13 +745,16 @@ impl CrmView {
                 } else {
                     icon("product/ElectricPlugsIcon.svg", 14., fg).into_any_element()
                 })
-                .child(if connecting {
-                    "Cancel"
-                } else if reconnect {
-                    "Reconnect"
-                } else {
-                    "Connect"
-                }),
+                .child(crate::i18n::t(
+                    if connecting {
+                        "Cancel"
+                    } else if reconnect {
+                        "Reconnect"
+                    } else {
+                        "Connect"
+                    },
+                    cx,
+                )),
             )
             .into_any_element()
     }
@@ -719,19 +769,22 @@ impl CrmView {
     ) -> Div {
         let row = self.rows.get(provider.id);
         let connection = self.connection(provider);
-        let status = if self.connections.is_none() {
-            "Checking connection…"
-        } else if connection.as_ref().is_some_and(|c| !c.ready()) {
-            "Reconnect required"
-        } else if connection.is_some() {
-            if row.is_some_and(|row| row.verified) {
-                "Connected and working"
+        let status = crate::i18n::t(
+            if self.connections.is_none() {
+                "Checking connection…"
+            } else if connection.as_ref().is_some_and(|c| !c.ready()) {
+                "Reconnect required"
+            } else if connection.is_some() {
+                if row.is_some_and(|row| row.verified) {
+                    "Connected and working"
+                } else {
+                    "Connected"
+                }
             } else {
-                "Connected"
-            }
-        } else {
-            "Not connected"
-        };
+                "Not connected"
+            },
+            cx,
+        );
         div()
             .when(!first, |view| view.border_t_1().border_color(colors.border))
             .child(
@@ -800,18 +853,23 @@ impl Render for CrmView {
                 .text_color(colors.muted_foreground)
                 .child(text)
         };
+        let title = crate::i18n::t_resolved("CRM", cx);
         div()
             .flex()
             .flex_col()
             .gap_6()
-            .child(controls::page_title("CRM"))
-            .child(muted("Connect a CRM to look up your contacts from Anarlog. Connections are managed through your Anarlog account."))
+            .child(controls::page_title(title.text).a11y_language(title.locale))
+            .child(muted(crate::i18n::t(
+                "Connect a CRM to look up your contacts from Anarlog. Connections are managed through your Anarlog account.",
+                cx,
+            )))
             .map(|view| {
                 if !self.signed_in {
-                    return view.child(muted("Sign in to connect a CRM."));
+                    return view.child(muted(crate::i18n::t("Sign in to connect a CRM.", cx)));
                 }
                 view.child(
                     div()
+                        .rounded(radius::LG)
                         .border_1()
                         .border_color(colors.border)
                         .bg(colors.card)
@@ -983,6 +1041,76 @@ mod tests {
             assert_eq!(row[0]["job_title"], "CTO");
             assert_eq!(row[0]["company"], "Acme");
             runtime.shutdown().await.unwrap();
+        });
+    }
+
+    #[gpui::test]
+    fn crm_connect_preserves_actionable_setup_errors_and_falls_back_on_opaque_ones(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::AppContext;
+        use std::time::Duration;
+
+        cx.executor().allow_parking();
+        let fake = Arc::new(FakeIntegrations::default());
+        cx.update(|cx| {
+            cx.set_global(integrations::Installed(fake.clone()));
+            account::set(
+                account::Account {
+                    user: Some(account::User {
+                        id: "user".into(),
+                        email: None,
+                        created_at: None,
+                    }),
+                    ..Default::default()
+                },
+                cx,
+            );
+        });
+        let view = cx.new(CrmView::new);
+        let settle = |cx: &mut gpui::TestAppContext,
+                      done: &dyn Fn(&mut gpui::TestAppContext) -> bool| {
+            for _ in 0..400 {
+                cx.run_until_parked();
+                if done(cx) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("crm view did not settle");
+        };
+        settle(cx, &|cx| {
+            view.read_with(cx, |view, _| view.connections.is_some())
+        });
+
+        let hubspot = &PROVIDERS[0];
+        *fake.open_error.lock().unwrap() = Some(integrations::failure(
+            "Your session has expired. Sign in again",
+        ));
+        view.update(cx, |view, cx| view.connect(hubspot, cx));
+        settle(cx, &|cx| {
+            view.read_with(cx, |view, _| {
+                view.rows
+                    .get("hubspot")
+                    .is_some_and(|row| row.connecting.is_none() && row.error.is_some())
+            })
+        });
+        view.read_with(cx, |view, _| {
+            assert_eq!(
+                view.rows["hubspot"].error.as_deref(),
+                Some("Your session has expired. Sign in again")
+            );
+        });
+
+        *fake.open_error.lock().unwrap() = Some(ServiceError::Closed);
+        view.update(cx, |view, cx| view.connect(hubspot, cx));
+        settle(cx, &|cx| {
+            view.read_with(cx, |view, _| {
+                view.rows.get("hubspot").is_some_and(|row| {
+                    row.connecting.is_none()
+                        && row.error.as_deref() == Some(integrations::SETUP_ERROR)
+                })
+            })
         });
     }
 }

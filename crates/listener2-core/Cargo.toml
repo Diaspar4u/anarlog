@@ -5,8 +5,8 @@ edition = "2024"
 
 [features]
 default = []
+directml = ["anlg-pyannote-local/directml", "anlg-embedding/directml"]
 specta = ["dep:specta"]
-tauri-event = ["specta", "dep:tauri-specta"]
 
 [dependencies]
 anlg-audio-chunking = { workspace = true }
@@ -31,7 +31,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 specta = { workspace = true, optional = true }
 strum = { workspace = true, features = ["derive"] }
-tauri-specta = { workspace = true, optional = true, features = ["derive"] }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
 

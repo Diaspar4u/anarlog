@@ -11,6 +11,7 @@ use gpui::{
 use serde_json::{Value, json};
 
 use super::imports::{self, Direct, ImportResult, ImportRun, Mode, Provider, TextFile};
+use crate::i18n;
 use crate::ui::a11y::Accessible;
 use crate::{
     application::toasts,
@@ -19,7 +20,7 @@ use crate::{
         controls::{self, dropdown, icon, menu_panel},
         integrations::{self, Connection, Integrations},
     },
-    ui::theme::{MEDIUM, Theme, theme},
+    ui::theme::{MEDIUM, Theme, radius, theme},
 };
 
 const SYNC_INTERVAL: Duration = Duration::from_secs(5 * 60);
@@ -230,7 +231,7 @@ impl ImportsView {
                     "{} connections aren't available in this version of Anarlog yet. Use files instead.",
                     provider.name
                 ),
-                _ => integrations::SETUP_ERROR.into(),
+                _ => i18n::t(integrations::SETUP_ERROR, cx).to_string(),
             });
             cx.notify();
             return;
@@ -251,7 +252,19 @@ impl ImportsView {
                     )
                     .await
                 }
-                Err(_) => Err(integrations::failure(integrations::SETUP_ERROR)),
+                Err(ServiceError::Cancelled) => Err(ServiceError::Cancelled),
+                Err(error) => {
+                    let message = cx.update(|cx| {
+                        let message = integrations::setup_error_message(&error, cx);
+                        if integrations::is_pro_required(&error) {
+                            account::notify_plan_required(cx);
+                        } else {
+                            toasts::error(message.clone(), cx);
+                        }
+                        message
+                    });
+                    Err(integrations::failure(message))
+                }
             };
             let _ = this.update(cx, |this, cx| {
                 let row = this.row(provider);
@@ -267,7 +280,10 @@ impl ImportsView {
                         this.sync(provider, cx);
                     }
                     Err(ServiceError::Cancelled) => {}
-                    Err(error) => row.error = Some(error.to_string()),
+                    Err(error) => {
+                        row.open = true;
+                        row.error = Some(error.to_string());
+                    }
                 }
                 cx.notify();
             });
@@ -293,12 +309,17 @@ impl ImportsView {
             let _ = this.update(cx, |this, cx| {
                 let row = this.row(provider);
                 row.disconnecting = false;
-                if result.is_ok() {
-                    row.result = None;
-                    row.warnings.clear();
-                    this.load_connections(cx);
-                } else {
-                    toasts::error(integrations::SETUP_ERROR, cx);
+                match result {
+                    Ok(()) => {
+                        row.result = None;
+                        row.warnings.clear();
+                        this.load_connections(cx);
+                    }
+                    Err(ServiceError::Cancelled) => {}
+                    Err(error) => {
+                        let message = integrations::setup_error_message(&error, cx);
+                        toasts::error(message, cx);
+                    }
                 }
                 cx.notify();
             });
@@ -312,10 +333,12 @@ impl ImportsView {
         if self.rows.values().any(|row| row.importing) {
             return;
         }
-        let picker = crate::platform::os::dialog(|| {
-            rfd::AsyncFileDialog::new()
-                .set_title(format!("Choose {} export files", provider.name))
-                .add_filter("Meeting exports", imports::EXTENSIONS)
+        let title = i18n::tf("Choose {0} export files", &[("0", provider.name)], cx).to_string();
+        let filter = i18n::t("Meeting exports", cx).to_string();
+        let picker = crate::platform::os::dialog(move || {
+            crate::platform::os::file_dialog()
+                .set_title(title)
+                .add_filter(filter, imports::EXTENSIONS)
                 .pick_files()
         });
         cx.spawn(async move |this, cx| {
@@ -453,6 +476,7 @@ pub(crate) fn provider_icon(name: &str, logo: Option<&'static str>, colors: &The
                     .flex()
                     .items_center()
                     .justify_center()
+                    .rounded(radius::MD)
                     .bg(colors.muted)
                     .text_color(colors.muted_foreground)
                     .text_xs()
@@ -477,6 +501,7 @@ pub(crate) fn connect_group(
         .h(px(28.))
         .flex_none()
         .flex()
+        .rounded(radius::FULL)
         .overflow_hidden()
         .map(|group| {
             if primary {
@@ -492,18 +517,21 @@ pub(crate) fn connect_group(
                     .top_0()
                     .bottom_0()
                     .w(relative(1. / 3.))
+                    .rounded(radius::FULL)
                     .bg(colors.primary_foreground.opacity(0.2))
                     .with_animation(
                         ElementId::Name(format!("{id}-busy").into()),
                         Animation::new(Duration::from_millis(1400)).repeat(),
-                        |bar, delta| bar.left(relative(-1. / 3. + delta * 4. / 3.)),
+                        |bar, delta| {
+                            let edge = (delta * 5.).min((1. - delta) * 5.).clamp(0., 1.);
+                            bar.left(relative(delta * 2. / 3.)).opacity(edge)
+                        },
                     ),
             )
         })
 }
 
-/// A `size="sm"` button inside a connect group.
-pub(crate) fn group_button(
+fn group_segment(
     id: impl Into<ElementId>,
     primary: bool,
     enabled: bool,
@@ -533,6 +561,18 @@ pub(crate) fn group_button(
         })
 }
 
+/// A `size="sm"` button inside a connect group.
+pub(crate) fn group_button(
+    id: impl Into<ElementId>,
+    primary: bool,
+    enabled: bool,
+    colors: &Theme,
+) -> Stateful<Div> {
+    group_segment(id, primary, enabled, colors)
+        .px_1()
+        .rounded_l(radius::FULL)
+}
+
 /// The caret half of a connect group, with the divider shipping draws in `before:`.
 pub(crate) fn group_caret(
     id: impl Into<ElementId>,
@@ -545,9 +585,11 @@ pub(crate) fn group_caret(
     } else {
         colors.foreground
     };
-    group_button(id, primary, enabled, colors)
+    group_segment(id, primary, enabled, colors)
         .w(px(24.))
+        .pr(px(1.))
         .flex_none()
+        .rounded_r(radius::FULL)
         .when(enabled, |button| button.cursor_pointer())
         .child(
             div()
@@ -568,7 +610,7 @@ pub(crate) fn group_caret(
 /// An app dropdown item with an optional leading icon.
 pub(crate) fn menu_entry(
     id: impl Into<ElementId>,
-    label: &'static str,
+    label: impl Into<SharedString>,
     leading: Option<&'static str>,
     enabled: bool,
     colors: &Theme,
@@ -579,8 +621,9 @@ pub(crate) fn menu_entry(
         .flex()
         .items_center()
         .gap_2()
-        .px_2()
+        .px_3()
         .py(px(6.))
+        .rounded(radius::FULL)
         .text_sm()
         .line_height(px(20.))
         .when(!enabled, |item| item.opacity(0.5))
@@ -590,18 +633,30 @@ pub(crate) fn menu_entry(
         .when_some(leading, |item, path| {
             item.child(icon(path, 16., colors.foreground))
         })
-        .child(label)
+        .child(label.into())
 }
 
 /// A label that swaps for another while its group is hovered, keeping the wider width.
-pub(crate) fn hover_label(group: SharedString, idle: &'static str, hovered: &'static str) -> Div {
+pub(crate) fn hover_label(
+    group: SharedString,
+    idle: impl Into<SharedString>,
+    hovered: impl Into<SharedString>,
+) -> Div {
+    let idle = idle.into();
+    let hovered = hovered.into();
     div()
         .relative()
         .flex()
         .flex_col()
         .items_center()
-        .child(div().invisible().child(idle))
-        .child(div().invisible().h_0().overflow_hidden().child(hovered))
+        .child(div().invisible().child(idle.clone()))
+        .child(
+            div()
+                .invisible()
+                .h_0()
+                .overflow_hidden()
+                .child(hovered.clone()),
+        )
         .child(
             div()
                 .absolute()
@@ -647,6 +702,7 @@ impl ImportsView {
                 .items_center()
                 .justify_center()
                 .gap_2()
+                .rounded(radius::FULL)
                 .border_1()
                 .border_color(colors.input)
                 .bg(colors.background)
@@ -671,7 +727,7 @@ impl ImportsView {
                 } else {
                     icon("product/Download01Icon.svg", 14., colors.foreground).into_any_element()
                 })
-                .child("Choose files")
+                .child(i18n::t("Choose files", cx))
                 .into_any_element();
         }
         let id = provider.id;
@@ -706,7 +762,11 @@ impl ImportsView {
                 } else {
                     icon("product/RefreshIcon.svg", 14., fg).into_any_element()
                 })
-                .child(hover_label(label_group, "Connected", "Sync now")),
+                .child(hover_label(
+                    label_group,
+                    i18n::t("Connected", cx),
+                    i18n::t("Sync now", cx),
+                )),
             );
             let caret = group_caret(
                 SharedString::from(format!("import-more-{id}")),
@@ -718,7 +778,7 @@ impl ImportsView {
                 vec![
                     menu_entry(
                         SharedString::from(format!("import-disconnect-{id}")),
-                        "Disconnect",
+                        i18n::t("Disconnect", cx),
                         None,
                         enabled,
                         colors,
@@ -730,7 +790,7 @@ impl ImportsView {
                     }),
                     menu_entry(
                         SharedString::from(format!("import-use-files-{id}")),
-                        "Use files",
+                        i18n::t("Use files", cx),
                         Some("product/Download01Icon.svg"),
                         !any_importing,
                         colors,
@@ -747,6 +807,10 @@ impl ImportsView {
             let label_group = SharedString::from(format!("import-connect-{id}"));
             let primary = colors.primary;
             let text = if signed_in { fg } else { colors.foreground };
+            let sign_in_to_connect = i18n::t("Sign in to connect", cx);
+            let connect_label = i18n::t("Connect", cx);
+            let cancel_label = i18n::t("Cancel", cx);
+            let checking_label = i18n::t("Checking connection", cx);
             let button = group_button(
                 SharedString::from(format!("import-connect-{id}")),
                 signed_in,
@@ -774,7 +838,7 @@ impl ImportsView {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(div().invisible().child("Sign in to connect"))
+                            .child(div().invisible().child(sign_in_to_connect))
                             .child(
                                 div()
                                     .absolute()
@@ -785,7 +849,7 @@ impl ImportsView {
                                     .gap_2()
                                     .group_hover(label_group.clone(), |style| style.invisible())
                                     .child(icon("product/ElectricPlugsIcon.svg", 14., text))
-                                    .child("Connect"),
+                                    .child(connect_label),
                             )
                             .child(
                                 div()
@@ -796,7 +860,7 @@ impl ImportsView {
                                     .justify_center()
                                     .invisible()
                                     .group_hover(label_group.clone(), |style| style.visible())
-                                    .child("Sign in to connect"),
+                                    .child(sign_in_to_connect),
                             ),
                     );
                 }
@@ -810,13 +874,13 @@ impl ImportsView {
                     } else {
                         icon("product/ElectricPlugsIcon.svg", 14., text).into_any_element()
                     })
-                    .child(if connecting {
-                        "Cancel"
+                    .child(div().min_w_0().truncate().child(if connecting {
+                        cancel_label
                     } else if checking {
-                        "Checking connection"
+                        checking_label
                     } else {
-                        "Connect"
-                    })
+                        connect_label
+                    }))
             });
             let group =
                 connect_group(format!("import-{id}"), signed_in, false, colors).child(button);
@@ -829,7 +893,7 @@ impl ImportsView {
             let items = vec![
                 menu_entry(
                     SharedString::from(format!("import-use-files-{id}")),
-                    "Use files",
+                    i18n::t("Use files", cx),
                     Some("product/Download01Icon.svg"),
                     true,
                     colors,
@@ -868,7 +932,7 @@ impl ImportsView {
             .into_any_element()
     }
 
-    fn content(&self, provider: &Provider, colors: &Theme) -> Div {
+    fn content(&self, provider: &Provider, colors: &Theme, cx: &App) -> Div {
         let row = self.rows.get(provider.id);
         let result = row.and_then(|row| row.result);
         let error = row.and_then(|row| row.error.clone());
@@ -876,7 +940,7 @@ impl ImportsView {
             .history
             .iter()
             .find(|run| run.provider_id == provider.id);
-        let line = |text: String| {
+        let line = |text: SharedString| {
             div()
                 .mt_1()
                 .text_xs()
@@ -894,37 +958,60 @@ impl ImportsView {
                         .text_xs()
                         .line_height(px(16.))
                         .text_color(colors.muted_foreground)
-                        .child("New meetings are imported automatically while Anarlog is running."),
+                        .child(i18n::t(
+                            "New meetings are imported automatically while Anarlog is running.",
+                            cx,
+                        )),
                 )
             })
             .when_some(last.filter(|_| result.is_none()), |view, run| {
-                view.child(line(format!(
-                    "Last import: {} added, {} unchanged",
-                    run.result.imported, run.result.matched
-                )))
+                view.child(line(
+                    i18n::tf(
+                        "Last import: {0} added, {1} unchanged",
+                        &[
+                            ("0", &run.result.imported.to_string()),
+                            ("1", &run.result.matched.to_string()),
+                        ],
+                        cx,
+                    )
+                    .into(),
+                ))
             })
             .when(
                 result.is_none() && last.is_none() && error.is_none(),
-                |view| view.child(line("No imports yet.".into())),
+                |view| view.child(line(i18n::t_shared("No imports yet.", cx))),
             )
             .when_some(result, |view, result| {
-                view.child(line(if result.errors > 0 || result.conflicts > 0 {
-                    format!(
-                        "Imported: {}. Unchanged: {}. Needs review: {}. Failed: {}.",
-                        result.imported, result.matched, result.conflicts, result.errors
-                    )
-                } else {
-                    format!(
-                        "Last import: {} added, {} unchanged",
-                        result.imported, result.matched
-                    )
-                }))
+                view.child(line(
+                    if result.errors > 0 || result.conflicts > 0 {
+                        i18n::tf(
+                            "Imported: {0}. Unchanged: {1}. Needs review: {2}. Failed: {3}.",
+                            &[
+                                ("0", &result.imported.to_string()),
+                                ("1", &result.matched.to_string()),
+                                ("2", &result.conflicts.to_string()),
+                                ("3", &result.errors.to_string()),
+                            ],
+                            cx,
+                        )
+                    } else {
+                        i18n::tf(
+                            "Last import: {0} added, {1} unchanged",
+                            &[
+                                ("0", &result.imported.to_string()),
+                                ("1", &result.matched.to_string()),
+                            ],
+                            cx,
+                        )
+                    }
+                    .into(),
+                ))
             })
             .children(
                 row.map(|row| row.warnings.clone())
                     .unwrap_or_default()
                     .into_iter()
-                    .map(line),
+                    .map(|warning| line(warning.into())),
             )
             .when_some(error, |view, error| {
                 view.child(
@@ -993,7 +1080,7 @@ impl ImportsView {
                     )
                     .child(self.control(provider, colors, window, cx)),
             )
-            .when(open, |row| row.child(self.content(provider, colors)))
+            .when(open, |row| row.child(self.content(provider, colors, cx)))
     }
 }
 
@@ -1001,27 +1088,30 @@ impl Render for ImportsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = theme(window);
         let ghost_hover = colors.accent;
+        let documentation = i18n::t_resolved("Documentation", cx);
         let title = div()
             .flex()
             .items_center()
             .justify_between()
             .gap_4()
-            .child(controls::page_title("Imports"))
+            .child(controls::page_title(i18n::t("Imports", cx)))
             .child(
                 div()
                     .id("imports-documentation")
-                    .a11y_button("Documentation")
+                    .a11y_button(documentation.text)
+                    .a11y_language(documentation.locale)
                     .h(px(28.))
-                    .px_2()
+                    .px_3()
                     .flex()
                     .items_center()
                     .gap_2()
+                    .rounded(radius::FULL)
                     .text_xs()
                     .font_weight(MEDIUM)
                     .cursor_pointer()
                     .hover(move |style| style.bg(ghost_hover))
                     .on_click(|_, _, cx| cx.open_url(imports::DOCUMENTATION_URL))
-                    .child("Documentation")
+                    .child(documentation.text)
                     .child(icon("product/ExternalLinkIcon.svg", 14., colors.foreground)),
             );
         let providers = match &self.detection {
@@ -1047,7 +1137,7 @@ impl Render for ImportsView {
                         .text_xs()
                         .text_color(colors.muted_foreground)
                         .child(spinner("imports-detecting", 14., colors.muted_foreground))
-                        .child("Checking installed meeting assistants…"),
+                        .child(i18n::t("Checking installed meeting assistants…", cx)),
                 )
             })
             .when_some(
@@ -1065,6 +1155,7 @@ impl Render for ImportsView {
             .when(settled, |view| {
                 view.child(
                     div()
+                        .rounded(radius::LG)
                         .border_1()
                         .border_color(colors.border)
                         .bg(colors.card)
@@ -1077,7 +1168,7 @@ impl Render for ImportsView {
                                     .text_center()
                                     .text_sm()
                                     .text_color(colors.muted_foreground)
-                                    .child("No apps found."),
+                                    .child(i18n::t("No apps found.", cx)),
                             )
                         })
                         .children(providers.iter().enumerate().map(|(index, provider)| {

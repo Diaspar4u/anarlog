@@ -320,8 +320,30 @@ impl LocalServices {
             Surface::Calendar => {
                 let offset = self.calendar.page(&request.scope)?;
                 let mut discovered = Vec::new();
-                let connections = match self.calendar.connections(request.cancel.clone()).await {
-                    Ok(connections) => connections,
+                let connections = match self
+                    .calendar
+                    .server_connections(request.cancel.clone())
+                    .await
+                {
+                    Ok(snapshot) => {
+                        let (ready, deferred) = self
+                            .calendar
+                            .retire_missing_and_filter_connections(&self.runtime, &snapshot)
+                            .await?;
+                        for (provider, error) in deferred {
+                            tracing::warn!(
+                                ?provider,
+                                %error,
+                                "deferring calendar discovery until connection retirement succeeds"
+                            );
+                            rows.push(row(
+                                &format!("retirement-status:{}", provider_id(provider)),
+                                "Calendar account",
+                                &error.to_string(),
+                            ));
+                        }
+                        ready
+                    }
                     Err(ServiceError::Cancelled) => return Err(ServiceError::Cancelled),
                     Err(error) => {
                         rows.push(row(
@@ -349,38 +371,54 @@ impl LocalServices {
                         Action::ConnectCalendar,
                         Some(id),
                     ));
-                    let ids = if id == "apple" {
-                        vec!["apple".into()]
+                    let ids: Vec<(String, Option<String>)> = if id == "apple" {
+                        vec![("apple".into(), None)]
                     } else {
                         connections
                             .iter()
-                            .find(|entry| entry.provider == provider)
-                            .map(|entry| entry.connection_ids.clone())
-                            .unwrap_or_default()
+                            .filter(|entry| entry.provider == provider)
+                            .map(|entry| {
+                                (entry.connection_id.clone(), entry.account_identity.clone())
+                            })
+                            .collect()
                     };
-                    for connection in ids {
+                    for (connection, account_identity) in ids {
                         match self
                             .calendar
-                            .discover(
+                            .discover_with_identity(
                                 &self.runtime,
                                 provider,
                                 connection.clone(),
+                                account_identity,
                                 request.cancel.clone(),
                             )
                             .await
                         {
                             Ok(calendars) => {
+                                self.calendar.record_discovery_success(
+                                    provider,
+                                    &connection,
+                                    &calendars,
+                                );
                                 if calendars.is_empty() && id != "apple" {
                                     discovered.push(serde_json::json!({"id":format!("{id}:{connection}"),"name":format!("{id} account"),"connection_only":true,"provider":id,"connection":connection}));
                                 }
                                 discovered.extend(calendars);
                             }
                             Err(ServiceError::Cancelled) => return Err(ServiceError::Cancelled),
-                            Err(error) => rows.push(row(
-                                &format!("{id}:{connection}"),
-                                "Calendar connection",
-                                &error.to_string(),
-                            )),
+                            Err(error) => {
+                                let issue = calendar::CalendarSyncIssue::from_error(&error);
+                                self.calendar.set_discovery_issue(
+                                    provider,
+                                    &connection,
+                                    Some(issue),
+                                );
+                                rows.push(row(
+                                    &format!("{id}:{connection}"),
+                                    "Calendar connection",
+                                    issue.message(),
+                                ));
+                            }
                         }
                     }
                 }
@@ -391,9 +429,41 @@ impl LocalServices {
                     let key = calendar["id"].as_str().ok_or(ServiceError::Conflict)?;
                     let enabled = calendar["enabled"].as_bool().unwrap_or(false);
                     if enabled {
-                        self.calendar
+                        match self
+                            .calendar
                             .refresh(&self.runtime, key.into(), None, request.cancel.clone())
-                            .await?;
+                            .await
+                        {
+                            Ok(()) => {
+                                if let (Ok(provider), Some(connection)) = (
+                                    parse_provider(calendar["provider"].as_str().unwrap_or("")),
+                                    calendar["connection"].as_str(),
+                                ) {
+                                    self.calendar
+                                        .set_calendar_issue(provider, connection, key, None);
+                                }
+                            }
+                            Err(ServiceError::Cancelled) => return Err(ServiceError::Cancelled),
+                            Err(error) => {
+                                let issue = calendar::CalendarSyncIssue::from_error(&error);
+                                if let (Ok(provider), Some(connection)) = (
+                                    parse_provider(calendar["provider"].as_str().unwrap_or("")),
+                                    calendar["connection"].as_str(),
+                                ) {
+                                    self.calendar.set_calendar_issue(
+                                        provider,
+                                        connection,
+                                        key,
+                                        Some(issue),
+                                    );
+                                }
+                                rows.push(row(
+                                    &format!("calendar-error:{key}"),
+                                    calendar["name"].as_str().unwrap_or("Calendar"),
+                                    issue.message(),
+                                ));
+                            }
+                        }
                     }
                     rows.push(row(
                         key,
@@ -501,7 +571,7 @@ impl LocalServices {
             }
             (Surface::Imports, Action::ImportFiles | Action::RetryImport) => {
                 let files = crate::platform::os::dialog(|| {
-                    rfd::AsyncFileDialog::new()
+                    crate::platform::os::file_dialog()
                         .set_title("Import meetings")
                         .add_filter(
                             "Meeting exports",
@@ -543,7 +613,7 @@ impl LocalServices {
                 };
                 let meeting = data::snapshot(&self.runtime, id).await?;
                 let file = crate::platform::os::dialog(|| {
-                    rfd::AsyncFileDialog::new()
+                    crate::platform::os::file_dialog()
                         .set_title("Export meeting")
                         .set_file_name(format!(
                             "{}.{}",
@@ -604,19 +674,14 @@ impl LocalServices {
                 let (provider, connection) = target
                     .split_once(':')
                     .ok_or_else(|| failure("Missing calendar connection"))?;
+                let provider_type = parse_provider(provider)?;
                 self.calendar
                     .auth
-                    .disconnect(parse_provider(provider)?, connection.into(), request.cancel)
+                    .disconnect(provider_type, connection.into(), request.cancel)
                     .await?;
-                let provider = provider.to_owned();
-                let connection = connection.to_owned();
-                self.runtime.submit(move |services| async move {
-                    services.executor.execute_transaction(vec![
-                        anlg_db_execute::TransactionStatement {sql:"UPDATE events SET deleted_at=strftime('%Y-%m-%dT%H:%M:%SZ','now'),updated_at=strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE calendar_id IN (SELECT id FROM calendars WHERE provider=? AND connection_id=?) AND deleted_at IS NULL".into(),params:vec![serde_json::json!(provider),serde_json::json!(connection)],expected_rows_affected:None},
-                        anlg_db_execute::TransactionStatement {sql:"UPDATE calendars SET enabled=0,deleted_at=strftime('%Y-%m-%dT%H:%M:%SZ','now'),updated_at=strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE provider=? AND connection_id=?".into(),params:vec![serde_json::json!(provider),serde_json::json!(connection)],expected_rows_affected:None}
-                    ]).await.map_err(failure)?;
-                    Ok(())
-                })?.receive().await?;
+                self.calendar
+                    .retire_disconnected_connection(&self.runtime, provider_type, connection.into())
+                    .await?;
             }
             (Surface::Calendar, Action::SelectProvider) => {
                 self.calendar
@@ -630,7 +695,7 @@ impl LocalServices {
             (Surface::Storage, Action::MoveStorage) => {
                 let pointer = self.storage_pointer.clone().ok_or(ServiceError::Conflict)?;
                 let target = crate::platform::os::dialog(|| {
-                    rfd::AsyncFileDialog::new()
+                    crate::platform::os::file_dialog()
                         .set_title("Choose empty storage location")
                         .pick_folder()
                 })
