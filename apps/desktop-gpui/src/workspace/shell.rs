@@ -218,6 +218,24 @@ impl WorkspaceView {
         self.sidebar.expanded
     }
 
+    pub(crate) fn export_saved_transcript(&mut self, session: SessionId, cx: &mut Context<Self>) {
+        let reply = super::automation_runner::export_saved_transcript(&self.runtime, session);
+        cx.spawn(async move |this, cx| {
+            let result = match reply {
+                Ok(reply) => reply.receive().await,
+                Err(error) => Err(error),
+            };
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(messages) if !messages.is_empty() => {
+                    crate::application::toasts::info(messages.join(" · "), cx)
+                }
+                Err(error) => this.set_status(error.to_string(), cx),
+                _ => {}
+            });
+        })
+        .detach();
+    }
+
     pub fn run_automations(
         &mut self,
         trigger: super::automation_runner::Trigger,

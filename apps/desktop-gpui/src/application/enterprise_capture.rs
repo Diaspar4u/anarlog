@@ -29,6 +29,8 @@ pub(super) fn watch(cloud: CloudServices, cx: &mut Context<ApplicationView>) {
                             // which the native app has no server for yet.
                             let started = this.update(cx, |this, cx| {
                                 this.workspace.update(cx, |workspace, cx| {
+                                    workspace
+                                        .export_saved_transcript(completion.session.clone(), cx);
                                     workspace.run_automations(
                                         Trigger::MeetingCompleted,
                                         completion.session.clone(),

@@ -5509,18 +5509,27 @@ fn enabled_starters_run_on_their_trigger_and_record_the_last_run() {
                 .unwrap()
                 .receive()
         };
-        // Markdown refreshes on summary updates; Slack remains disabled.
-        assert_eq!(
-            run(super::automation_runner::Trigger::NoteEnhanced)
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
+        for trigger in [
+            super::automation_runner::Trigger::NoteEnhanced,
+            super::automation_runner::Trigger::MeetingCompleted,
+        ] {
+            assert!(run(trigger).await.unwrap().is_empty());
+        }
+        let words =
+            json!([{"id":"w1","text":"Weekly transcript","start_ms":0,"end_ms":1000,"channel":0}]);
+        execute(
+            &runtime,
+            "INSERT INTO transcripts (id, session_id, started_at_ms, words_json) VALUES ('starter-transcript', ?, 0, ?)",
+            vec![json!(session.0), json!(words.to_string())],
+        )
+        .await;
         for _ in 0..2 {
-            let messages = run(super::automation_runner::Trigger::MeetingCompleted)
-                .await
-                .unwrap();
+            let messages =
+                super::automation_runner::export_saved_transcript(&runtime, session.clone())
+                    .unwrap()
+                    .receive()
+                    .await
+                    .unwrap();
             assert!(messages[0].ends_with(".md"), "{messages:?}");
         }
         let settings = automations::Settings::decode(
@@ -5564,6 +5573,17 @@ fn recorded_meeting_exports_transcript_to_the_configured_vault_without_a_second_
             .unwrap()
             .summary
             .id;
+        execute(&runtime,"INSERT INTO session_documents(id,session_id,kind,body_format,body) VALUES ('summary',?,'summary','markdown','Do not export this summary')",vec![json!(session.0)]).await;
+        let export = || {
+            super::automation_runner::export_saved_transcript(&runtime, session.clone())
+                .unwrap()
+                .receive()
+        };
+        assert!(export().await.unwrap().is_empty());
+        assert!(
+            std::fs::read_dir(vault.join("sessions"))
+                .map_or(true, |mut entries| entries.next().is_none())
+        );
         let words = json!([{"id":"w1","text":"Vault intake sample","start_ms":0,"end_ms":1000,"channel":0}]);
         execute(
             &runtime,
@@ -5571,16 +5591,7 @@ fn recorded_meeting_exports_transcript_to_the_configured_vault_without_a_second_
             vec![json!(session.0), json!(words.to_string())],
         )
         .await;
-        let paths = super::automation_runner::run_starters(
-            &runtime,
-            super::automation_runner::Trigger::MeetingCompleted,
-            session.clone(),
-            None,
-        )
-        .unwrap()
-        .receive()
-        .await
-        .unwrap();
+        let paths = export().await.unwrap();
         assert_eq!(paths.len(), 1);
         let path = std::path::Path::new(&paths[0]);
         assert_eq!(path.parent(), Some(vault.join("sessions").as_path()));
@@ -5588,53 +5599,10 @@ fn recorded_meeting_exports_transcript_to_the_configured_vault_without_a_second_
         assert!(markdown.contains(&format!("- ID: `{}`", session.0)));
         assert!(markdown.contains("## Transcript"));
         assert!(markdown.contains("Vault intake sample"));
-        execute(&runtime,"INSERT INTO session_documents(id,session_id,kind,body_format,body) VALUES ('late-summary',?,'summary','markdown','Summary arrived after recording')",vec![json!(session.0)]).await;
-        execute(
-            &runtime,
-            "UPDATE sessions SET title='Renamed after summary' WHERE id=?",
-            vec![json!(session.0)],
-        )
-        .await;
-        let completion = super::automation_runner::run_starters(
-            &runtime,
-            super::automation_runner::Trigger::MeetingCompleted,
-            session.clone(),
-            None,
-        )
-        .unwrap();
-        let enhancement = super::automation_runner::run_starters(
-            &runtime,
-            super::automation_runner::Trigger::NoteEnhanced,
-            session.clone(),
-            None,
-        )
-        .unwrap();
-        let (completion, enhancement) = futures::join!(completion.receive(), enhancement.receive());
-        assert_eq!(completion.unwrap(), paths);
-        assert_eq!(enhancement.unwrap(), paths);
-        assert_eq!(
-            std::fs::read_dir(vault.join("sessions")).unwrap().count(),
-            1
-        );
-        let refreshed = std::fs::read_to_string(path).unwrap();
-        assert!(refreshed.contains("Summary arrived after recording"));
-        assert!(refreshed.contains("Vault intake sample"));
-        assert!(refreshed.contains("Renamed after summary"));
+        assert!(!markdown.contains("Do not export this summary"));
         execute(&runtime,"INSERT INTO app_settings(id,value_json) VALUES ('automation_markdown_export_enabled','false')",vec![]).await;
-        for trigger in [
-            super::automation_runner::Trigger::MeetingCompleted,
-            super::automation_runner::Trigger::NoteEnhanced,
-        ] {
-            assert!(
-                super::automation_runner::run_starters(&runtime, trigger, session.clone(), None)
-                    .unwrap()
-                    .receive()
-                    .await
-                    .unwrap()
-                    .is_empty()
-            );
-        }
-        assert_eq!(std::fs::read_to_string(path).unwrap(), refreshed);
+        assert!(export().await.unwrap().is_empty());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), markdown);
         runtime.shutdown().await.unwrap();
     });
 }

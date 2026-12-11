@@ -26,11 +26,6 @@ fn active_runs() -> &'static Mutex<HashSet<String>> {
     RUNS.get_or_init(Mutex::default)
 }
 
-fn markdown_exports() -> &'static tokio::sync::Mutex<()> {
-    static EXPORTS: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
-    EXPORTS.get_or_init(|| tokio::sync::Mutex::new(()))
-}
-
 struct RunGuard(String);
 
 impl RunGuard {
@@ -1245,6 +1240,22 @@ pub fn run_starters(
     session: SessionId,
     client: Option<AutomationClient>,
 ) -> Result<Reply<Vec<String>>> {
+    run_starters_for(runtime, Some(trigger), session, client)
+}
+
+pub(crate) fn export_saved_transcript(
+    runtime: &RuntimeHandle,
+    session: SessionId,
+) -> Result<Reply<Vec<String>>> {
+    run_starters_for(runtime, None, session, None)
+}
+
+fn run_starters_for(
+    runtime: &RuntimeHandle,
+    trigger: Option<Trigger>,
+    session: SessionId,
+    client: Option<AutomationClient>,
+) -> Result<Reply<Vec<String>>> {
     // Like `run`, destination requests stay off the database queue.
     runtime.service(move |database| async move {
         let (rows, custom_export) = database
@@ -1281,22 +1292,23 @@ pub fn run_starters(
             }
             let enabled = setting(enabled);
             let destination = setting(target);
-            let use_custom_export = kind == "markdown_export"
+            let markdown = kind == "markdown_export";
+            let use_custom_export = markdown
                 && (custom_export.is_some()
                     || destination.as_str().is_some_and(|directory| !directory.trim().is_empty()));
-            let summary_refresh = kind == "markdown_export" && trigger == Trigger::NoteEnhanced;
-            if when != trigger && !summary_refresh
+            if markdown != trigger.is_none()
+                || trigger.is_some_and(|trigger| when != trigger)
                 || !(enabled == true || use_custom_export && enabled.is_null())
             {
                 continue;
             }
             let step = match (kind, destination) {
                 ("markdown_export", Value::String(directory)) if !directory.trim().is_empty() => {
-                    json!({"type": kind, "directory": directory.trim(), "preserve_export_path": true})
+                    json!({"type": kind, "directory": directory.trim(), "options": {"include_summary": false}})
                 }
                 ("markdown_export", _) => {
                     let Some(directory) = &custom_export else { continue };
-                    json!({"type": kind, "directory": directory, "preserve_export_path": true})
+                    json!({"type": kind, "directory": directory, "options": {"include_summary": false}})
                 }
                 _ => match nested(setting(target)) {
                     target if target["id"].is_string() && target["name"].is_string() => {
@@ -1308,12 +1320,6 @@ pub fn run_starters(
             if processed.is_some_and(|key| delivered(&setting(key), &session)) {
                 continue;
             }
-            // Read the current persisted note only after earlier automatic exports finish.
-            let _export_guard = if kind == "markdown_export" {
-                Some(markdown_exports().lock().await)
-            } else {
-                None
-            };
             let _guard = RunGuard::acquire(kind, &session)?;
             if export.is_none() {
                 let session = session.clone();
@@ -1330,6 +1336,11 @@ pub fn run_starters(
                         .receive()
                         .await?,
                 );
+            }
+            if markdown && !export.as_ref().is_some_and(|export| {
+                export.transcripts.iter().any(|transcript| !transcript.words.is_empty())
+            }) {
+                continue;
             }
             let reservation = processed.map(|key| StarterReservation {
                 runtime: database.clone(),
@@ -2033,19 +2044,11 @@ fn write_export(step: &Value, export: &MeetingExport) -> Result<String> {
     static EXPORTING: Mutex<()> = Mutex::new(());
     let _exporting = EXPORTING.lock().unwrap_or_else(PoisonError::into_inner);
     std::fs::create_dir_all(&directory).map_err(failure)?;
-    let previous = if step["preserve_export_path"] == true {
-        match short_id {
-            Some(short_id) => find_meeting_export(&directory, short_id, id)?,
-            None => None,
-        }
-    } else {
-        None
-    };
-    let keep_path = previous.is_some();
-    let path = previous.unwrap_or_else(|| directory.join(markdown_file_name(stem, short_id)));
+    let path = directory.join(markdown_file_name(stem, short_id));
     // The exporter keeps no record of earlier paths, so this note's file under the old name is
     // found by recomputing that name. IDs with separators can't form a single old file name.
-    let legacy = (!keep_path && short_id.is_none_or(|id| !id.contains(['/', '\\', ':'])))
+    let legacy = short_id
+        .is_none_or(|short_id| !short_id.contains(['/', '\\', ':']))
         .then(|| directory.join(legacy_markdown_file_name(stem, short_id)))
         .filter(|legacy| *legacy != path)
         .and_then(|legacy| Some((export_permissions(&legacy, id, &header)?, legacy)));
@@ -2096,30 +2099,6 @@ fn write_export(step: &Value, export: &MeetingExport) -> Result<String> {
         remove_legacy_export(&directory, &legacy, id, &header)?;
     }
     Ok(path.to_string_lossy().into_owned())
-}
-
-/// The title can change after recording, but the inbox file must stay keyed to the same meeting.
-fn find_meeting_export(directory: &Path, short_id: &str, id: &str) -> Result<Option<PathBuf>> {
-    let current_suffix = format!(" ({}).md", sanitize_file_name(short_id, "_"));
-    let legacy_suffix = format!(" [{short_id}].md");
-    let mut previous = None;
-    for entry in std::fs::read_dir(directory).map_err(failure)? {
-        let entry = entry.map_err(failure)?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if !(name.ends_with(&current_suffix) || name.ends_with(&legacy_suffix))
-            || !entry.file_type().map_err(failure)?.is_file()
-        {
-            continue;
-        }
-        let path = entry.path();
-        if is_export_of(&std::fs::read_to_string(&path).map_err(failure)?, id)
-            && previous.replace(path).is_some()
-        {
-            return Err(failure("Multiple export files belong to this meeting"));
-        }
-    }
-    Ok(previous)
 }
 
 fn is_export_of(content: &str, id: &str) -> bool {

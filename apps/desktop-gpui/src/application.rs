@@ -217,9 +217,12 @@ impl ApplicationView {
         let upload_runtime = runtime.clone();
         let mut subscriptions = vec![
             cx.observe(&live, |this, _, cx| this.live_changed(cx)),
-            cx.subscribe(&uploads, move |_, _, event, cx| {
+            cx.subscribe(&uploads, move |this, _, event, cx| {
                 if let crate::meeting::upload::UploadEvent::Transcribed(session) = event {
                     let session = session.clone();
+                    this.workspace.update(cx, |workspace, cx| {
+                        workspace.export_saved_transcript(session.clone(), cx);
+                    });
                     let runtime = upload_runtime.clone();
                     crate::workspace::SummaryJobs::global(cx).update(cx, |jobs, cx| {
                         jobs.claim_auto_summary(runtime, session, cx);
@@ -1059,12 +1062,17 @@ impl ApplicationView {
                     }
                     lock::capture_ended(&session, cx);
                     crate::meeting::automation::capture_completed(cx);
-                    if !self.closing && !self.shutdown_begun() {
+                    let finishing = self.closing || self.shutdown_begun();
+                    if !finishing {
                         crate::meeting::upload::Uploads::global(cx).update(cx, |uploads, cx| {
                             uploads.capture_transcribed(session.clone(), cx)
                         });
                     }
                     self.workspace.update(cx, |workspace, cx| {
+                        if finishing {
+                            // Quitting skips the upload/summary notification, not transcript export.
+                            workspace.export_saved_transcript(session.clone(), cx);
+                        }
                         workspace.run_automations(
                             crate::workspace::automation_runner::Trigger::MeetingCompleted,
                             session,
