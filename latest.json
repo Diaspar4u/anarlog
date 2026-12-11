@@ -1,11 +1,11 @@
 {
-  "version": "2.0.7-ads.1",
-  "notes": "- Keep calendar discovery working when a surviving calendar has older deleted inventory copies, without deleting history or changing existing note links.\n- Refresh the same Markdown file when a meeting summary arrives, including after a title change. Preserve transcript content and saved export-off choices.\n- Keep recordings and attachments in the configured custom vault, with automatic Markdown export to its sessions folder and application state stored separately.\n- Add AssemblyAI STT 3.7 choices and dynamic OpenAI model discovery, plus improved overlapping transcript grouping and stereo bleed suppression.\n- Add recurring-series summary templates, microphone speaker naming, and Enter-to-split transcript speakers.\n- Include safer recording recovery and audio retries, smoother note editing, draggable meeting bars, and configurable recording shortcuts.\n- Preserve the maintained signed updater and disabled telemetry.",
-  "pub_date": "2026-12-03T23:49:58Z",
+  "version": "2.0.13-ads.1",
+  "notes": "- Recordings keep the audio already captured if it cuts out early, and intervals of silence no longer fail transcription.\n- Record can keep audio for later transcription when a transcription provider needs setup and audio retention allows it.\n- A completed transcript exports to the configured vault, even when you transcribe the recording later. Anarlog's summary is not needed.\n- Home separates upcoming meetings from past notes, and large note lists load sooner.\n- Updates from the maintained feed can install when quitting or reopening, without interrupting a recording.",
+  "pub_date": "2026-12-11T15:55:47Z",
   "platforms": {
     "darwin-aarch64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHJzaWduIHNlY3JldCBrZXkKUlVTRHdPV0NlSnkrekkxcE8rUGROQlRURUxCMmw3a2t6bzRWeWFLWW9TdDJqcVVUc1dKN2R1cFM0dHRnWGU2RU5nTkNXUEFUY0g3Z3hsa2ptL21LYWd1YXI1RERFS2VCNlFzPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MzQxNTczCWZpbGU6QW5hcmxvZy5hcHAudGFyLmd6CkV6bGF5eFlyWFpnQlJpcUNHY1piMnNsclRKK1grblh1b1lGVkFjbk5WcDBxaWZORHliUjFPK1BISDU1QVdWYkZNemc2bElTSVFibWdhMDdTV2F2QUFnPT0K",
-      "url": "https://github.com/Diaspar4u/anarlog/releases/download/anarlog-v2.0.7-ads.1/Anarlog-2.0.7-ads.1-macos-aarch64.app.tar.gz"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHJzaWduIHNlY3JldCBrZXkKUlVTRHdPV0NlSnkrekVRZUpZOVYrT2lsRko2aGFMb3BLL0pXSERiTVBuZ2ZBTy9TbDIxc3Y4KzhBZGZVNG5nQW96NElrRHVkSmRTSjIxenpsVnJlYWpzamw2S213ODVYOHdNPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3MDA0NDk3CWZpbGU6QW5hcmxvZy5hcHAudGFyLmd6CmI5OFB4R1hOMnpwQ21OSklZVHVibkVEbmtxOXpPWkc2VklGaFo3MERsa2hQdGpQNEZVcDlwQkVDSlROWE15anVoUEJsVm5ZN1IrRVNEOVVET1B3c0R3PT0K",
+      "url": "https://github.com/Diaspar4u/anarlog/releases/download/anarlog-v2.0.13-ads.1/Anarlog-2.0.13-ads.1-macos-aarch64.app.tar.gz"
     }
   }
 }
