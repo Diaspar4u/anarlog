@@ -3,10 +3,11 @@ import Constants from "expo-constants";
 import { fetch } from "expo/fetch";
 
 import { supabase } from "@/auth/client";
-import { requiresPro } from "@/auth/companion";
+import { iosCompanion } from "@/auth/companion";
 import { useAuth } from "@/auth/context";
 import { enrollInTrial } from "@/auth/trial";
 import { env } from "@/lib/env";
+import { usageDataHeaders } from "@/settings/privacy-store";
 
 export function useTrial() {
   const auth = useAuth();
@@ -14,7 +15,7 @@ export function useTrial() {
   return useQuery({
     queryKey: ["mobile-pro-trial", accountId],
     enabled:
-      !requiresPro &&
+      !iosCompanion &&
       Boolean(accountId) &&
       !auth.bypass &&
       !auth.billing.isPaid,
@@ -35,6 +36,7 @@ export function useTrial() {
           apiUrl: env.apiUrl,
           accessToken: session.access_token,
           appVersion: Constants.expoConfig?.version,
+          usageDataHeaders,
           signal: timeout.signal,
           request: fetch,
         });

@@ -8,6 +8,12 @@ export const TRANSCRIPTION_PROVIDERS = [
     model: "cloud",
   },
   {
+    id: "apple_speech",
+    name: "On device",
+    baseUrl: "",
+    model: "apple-speech",
+  },
+  {
     id: "deepgram",
     name: "Deepgram",
     baseUrl: "https://api.deepgram.com/v1",
@@ -17,7 +23,7 @@ export const TRANSCRIPTION_PROVIDERS = [
     id: "assemblyai",
     name: "AssemblyAI",
     baseUrl: "https://api.assemblyai.com",
-    model: "universal-3-5-pro",
+    model: "assemblyai-stt-3-7",
   },
   {
     id: "openai",
@@ -77,7 +83,7 @@ export const TRANSCRIPTION_PROVIDERS = [
     id: "elevenlabs",
     name: "ElevenLabs",
     baseUrl: "https://api.elevenlabs.io",
-    model: "scribe_v2",
+    model: "scribe_v3",
   },
   {
     id: "soniox",
@@ -101,7 +107,7 @@ export const TRANSCRIPTION_PROVIDERS = [
     id: "mistral",
     name: "Mistral",
     baseUrl: "https://api.mistral.ai/v1",
-    model: "voxtral-mini-2602",
+    model: "voxtral-mini-transcribe-3-0",
   },
   {
     id: "revai",
@@ -161,7 +167,7 @@ export const TRANSCRIPTION_PROVIDERS = [
     id: "cohere",
     name: "Cohere",
     baseUrl: "https://api.cohere.com/v2",
-    model: "cohere-transcribe-03-2026",
+    model: "cohere-transcribe-2.0",
   },
   {
     id: "wisprflow",
@@ -174,6 +180,12 @@ export const TRANSCRIPTION_PROVIDERS = [
     name: "AquaVoice",
     baseUrl: "https://api.aquavoice.com/v1",
     model: "avalon-v1.5",
+  },
+  {
+    id: "fishaudio",
+    name: "Fish Audio",
+    baseUrl: "https://api.fish.audio/v1",
+    model: "transcribe-2-pro",
   },
   {
     id: "meta",
@@ -408,6 +420,31 @@ export type ProviderConfig = {
   model: string;
 };
 
+// Apple SpeechTranscriber on the phone: needs no key or account, and sends no
+// audio anywhere, so every signed-in account can use it.
+export const ON_DEVICE_TRANSCRIPTION_PROVIDER = "apple_speech";
+
+export function isBuiltInProvider(provider: string) {
+  return (
+    provider === "anarlog" || provider === ON_DEVICE_TRANSCRIPTION_PROVIDER
+  );
+}
+
+// Anarlog Pro stays the default. An account that can't use it transcribes on
+// the device instead, when the device can.
+export function activeTranscriptionConfig(
+  saved: ProviderConfig,
+  access: { canUseAnarlog: boolean; onDeviceAvailable: boolean },
+): ProviderConfig {
+  if (
+    saved.provider === "anarlog" &&
+    !access.canUseAnarlog &&
+    access.onDeviceAvailable
+  )
+    return defaultProviderConfig("stt", ON_DEVICE_TRANSCRIPTION_PROVIDER);
+  return saved;
+}
+
 export function providersFor(kind: ProviderKind) {
   return kind === "stt" ? TRANSCRIPTION_PROVIDERS : SUMMARY_PROVIDERS;
 }
@@ -426,7 +463,8 @@ export function validateProviderConfig(
   config: ProviderConfig,
 ): ProviderConfig {
   const connection = validateProviderConnection(kind, config);
-  if (config.provider === "anarlog") return defaultProviderConfig(kind);
+  if (isBuiltInProvider(config.provider))
+    return defaultProviderConfig(kind, config.provider);
   let model = config.model.trim();
   // Nari retired its :free beta IDs on 2026-09-16 in favor of the GA models.
   if (config.provider === "nari" && /^qwen3-asr(?:-fast)?:free$/.test(model))
@@ -441,7 +479,7 @@ export function validateProviderConnection(
   config: { provider: string; baseUrl: string },
 ) {
   const definition = defaultProviderConfig(kind, config.provider);
-  if (config.provider === "anarlog") return definition;
+  if (isBuiltInProvider(config.provider)) return definition;
   let url: URL;
   try {
     url = new URL(definition.baseUrl || config.baseUrl.trim());

@@ -875,7 +875,7 @@ impl ApplicationView {
             let reply = host::start(&services, session);
             cx.spawn(async move |this, cx| {
                 if let Err(error) = host::acknowledged(reply).await {
-                    let _ = this.update(cx, |this, cx| this.status(&error.to_string(), cx));
+                    let _ = this.update(cx, |this, cx| this.capture_failed(&error, cx));
                 }
             })
             .detach();
@@ -2928,6 +2928,7 @@ mod tests {
                     retention: crate::meeting::model::Retention::Forever,
                     memo: String::new(),
                     recovery: None,
+                    setup: None,
                 })
             })
         });
@@ -3614,8 +3615,10 @@ mod tests {
                     app.native_event(
                         NativeEvent::DeepLink {
                             id: 1,
-                            raw: "anarlog://integration/callback?integration_id=hubspot&status=success"
-                                .into(),
+                            raw: format!(
+                                "anarlog://integration/callback?integration_id=hubspot&status=success&state={}",
+                                crate::product::cloud::begin_integration_flow()
+                            ),
                         },
                         window,
                         cx,

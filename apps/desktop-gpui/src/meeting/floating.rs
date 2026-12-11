@@ -176,11 +176,11 @@ impl FloatingDrag {
             }
             if !crate::platform::windows::move_floating_panel(window, anchor, cx) && !was_dragging {
                 #[cfg(not(test))]
-                window.start_window_move();
+                crate::platform::windows::start_window_move(window);
             }
         } else if !was_dragging {
             #[cfg(not(test))]
-            window.start_window_move();
+            crate::platform::windows::start_window_move(window);
         }
     }
 
@@ -268,6 +268,12 @@ pub fn container_size(expanded: bool, shows_expand: bool) -> Size<gpui::Pixels> 
 /// Shipping's `getFloatingLiveCaptionToggleVisible`: captions exist only for live transcription.
 pub fn shows_expand(live: &LiveMeeting) -> bool {
     live.capture == CaptureMode::Live || live.paused.is_some()
+}
+
+/// Whether the transcript drawer can show now. A locked app keeps the bar's controls but not the
+/// transcript, and unlocking restores the drawer as it was.
+pub fn transcript_allowed(live: &LiveMeeting, cx: &gpui::App) -> bool {
+    shows_expand(live) && !crate::application::lock::is_gated(cx)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -614,6 +620,9 @@ pub(crate) struct Palette {
     pub dots: Hsla,
     pub chip: Hsla,
     pub chip_stroke: Hsla,
+    bubble_speaker: Hsla,
+    bubble_overlap_icon: Hsla,
+    bubble_text: Hsla,
     bubble_self: Hsla,
     bubble_other: Hsla,
     overlap: Hsla,
@@ -632,15 +641,26 @@ pub(crate) fn palette_with(dark: bool, opacity: f32) -> Palette {
         content,
         surface: surface.opacity(opacity * 0.82),
         envelope: surface.opacity((opacity * 1.08).min(0.95)),
-        control: content.opacity(pick(0.08, 0.07)),
+        control: content.opacity(pick(0.10, 0.07)),
         outer: content.opacity(pick(0.14, 0.12)),
         inner: content.opacity(pick(0.28, 0.18)),
         dots: content.opacity(pick(0.48, 0.36)),
         chip: if dark { rgb(0x2e2e2b) } else { rgb(0xf2f2ed) }.into(),
         chip_stroke: if dark { rgb(0x5c5c57) } else { rgb(0xc2bfb8) }.into(),
-        bubble_self: gpui::black().opacity(pick(0.34, 0.24)),
-        bubble_other: gpui::black().opacity(pick(0.28, 0.2)),
-        overlap: gpui::white().opacity(pick(0.26, 0.34)),
+        bubble_speaker: content.opacity(pick(0.88, 0.78)),
+        bubble_overlap_icon: content.opacity(pick(0.72, 0.62)),
+        bubble_text: content,
+        bubble_self: if dark {
+            gpui::black().opacity(0.36)
+        } else {
+            gpui::white().opacity(0.62)
+        },
+        bubble_other: if dark {
+            gpui::black().opacity(0.24)
+        } else {
+            gpui::white().opacity(0.40)
+        },
+        overlap: content.opacity(pick(0.26, 0.24)),
     }
 }
 
@@ -674,7 +694,7 @@ fn bubble_row(bubble: &Bubble, label: bool, palette: &Palette) -> impl IntoEleme
                             div()
                                 .text_size(px(10.))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(gpui::white())
+                                .text_color(palette.bubble_speaker)
                                 .truncate()
                                 .child(bubble.speaker.clone()),
                         )
@@ -688,7 +708,7 @@ fn bubble_row(bubble: &Bubble, label: bool, palette: &Palette) -> impl IntoEleme
                                 .justify_center()
                                 .text_size(px(8.))
                                 .font_weight(FontWeight::BOLD)
-                                .text_color(gpui::white().opacity(0.72))
+                                .text_color(palette.bubble_overlap_icon)
                                 .child("↔"),
                         )
                     }),
@@ -710,7 +730,7 @@ fn bubble_row(bubble: &Bubble, label: bool, palette: &Palette) -> impl IntoEleme
                 })
                 .text_size(px(13.))
                 .line_height(px(17.))
-                .text_color(gpui::white())
+                .text_color(palette.bubble_text)
                 .child(bubble.text.clone()),
         );
     div()
@@ -761,14 +781,20 @@ impl Render for FloatingBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active_locale = crate::i18n::current_locale(cx);
         let Some(live) = self.live.read(cx).current().cloned() else {
+            crate::platform::windows::sync_floating_glass_backdrop(
+                window,
+                None,
+                crate::zoom::factor(cx),
+            );
             return crate::i18n::locale_scope(
                 "floating-bar-locale-root",
                 active_locale,
                 div().id("floating-bar").size_full(),
             );
         };
-        let palette = palette(theme(window).background.l < 0.5);
-        let shows_expand = shows_expand(&live);
+        let dark = theme(window).background.l < 0.5;
+        let palette = palette(dark);
+        let shows_expand = transcript_allowed(&live, cx);
         let expanded = self.expanded && shows_expand;
         let container = container_size(expanded, shows_expand);
         // The bar owns its window's size: compact, or tall enough for the live transcript.
@@ -779,6 +805,9 @@ impl Render for FloatingBar {
         let body = container.height - px(INSET * 2. + HANDLE_RESERVED);
         let handle = self.hovered && !expanded;
         let error = live.warning.is_some();
+        // A recording without transcription keeps the alert mark until it stops.
+        let setup_required = matches!(live.capture, CaptureMode::SetupRequired(_));
+        let alert = error || setup_required;
         let accent: Hsla = rgb(if error { ERROR_ACCENT } else { ACCENT }).into();
         let notice = live.warning.clone().or_else(|| live.paused.clone());
         let stop_width = if shows_expand {
@@ -793,6 +822,9 @@ impl Render for FloatingBar {
             .debug_selector(|| "floating-stop".into())
             .a11y_button(stop_listening.text)
             .a11y_language(stop_listening.locale)
+            .when(setup_required, |stop| {
+                stop.aria_description(crate::i18n::t("Recording without a transcript", cx))
+            })
             .w(px(stop_width))
             .h(px(ICON_SIZE))
             .rounded(radius::FULL)
@@ -831,7 +863,7 @@ impl Render for FloatingBar {
                                     .child(stop_text),
                             ),
                     )
-                } else if error {
+                } else if alert {
                     stop.child(
                         div()
                             .flex()
@@ -892,6 +924,20 @@ impl Render for FloatingBar {
         } else {
             px(COMPACT_HEIGHT / 2.)
         };
+        let native_glass = crate::platform::windows::sync_floating_glass_backdrop(
+            window,
+            Some(crate::platform::windows::FloatingGlassBackdrop {
+                x: INSET,
+                y: INSET,
+                width: f32::from(width),
+                height: f32::from(bar_height),
+                corner_radius: f32::from(bar_radius),
+                dark,
+                tinted: false,
+                interactive: !expanded,
+            }),
+            crate::zoom::factor(cx),
+        );
         let meeting_label = crate::i18n::t_resolved("Meeting", cx);
         crate::i18n::locale_scope(
             "floating-bar-locale-root",
@@ -916,24 +962,26 @@ impl Render for FloatingBar {
                         .h(bar_height)
                         .overflow_hidden()
                         .rounded(bar_radius)
-                        .bg(if handle {
-                            palette.envelope
-                        } else {
-                            palette.surface
+                        .when(!native_glass, |bar| {
+                            bar.bg(if handle {
+                                palette.envelope
+                            } else {
+                                palette.surface
+                            })
+                            .border(px(0.5))
+                            .border_color(palette.outer)
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top(px(1.))
+                                    .left(px(1.))
+                                    .right(px(1.))
+                                    .bottom(px(1.))
+                                    .rounded(bar_radius - px(1.))
+                                    .border(px(0.5))
+                                    .border_color(palette.inner),
+                            )
                         })
-                        .border(px(0.5))
-                        .border_color(palette.outer)
-                        .child(
-                            div()
-                                .absolute()
-                                .top(px(1.))
-                                .left(px(1.))
-                                .right(px(1.))
-                                .bottom(px(1.))
-                                .rounded(bar_radius - px(1.))
-                                .border(px(0.5))
-                                .border_color(palette.inner),
-                        )
                         .when(handle, |bar| bar.child(hover_handle(palette.dots)))
                         .child(
                             div()
@@ -1060,6 +1108,48 @@ mod tests {
         assert_eq!(container_size(false, true), size(px(108.), px(67.)));
         assert_eq!(container_size(false, false), size(px(84.), px(67.)));
         assert_eq!(container_size(true, true), size(px(368.), px(459.)));
+    }
+
+    #[gpui::test]
+    fn a_locked_app_keeps_the_live_transcript_out_of_the_floating_bar(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::sync::atomic::Ordering;
+
+        cx.update(crate::ui::theme::UiFonts::init);
+        cx.update(|cx| cx.set_global(crate::i18n::LocaleState::default()));
+        let (_, cx) = cx.add_window_view(|_, cx| {
+            let live = LiveState::install(cx);
+            let mut meeting = LiveMeeting::new(
+                SessionId("live-locked".into()),
+                super::super::live::SessionMode::Active,
+            );
+            meeting.segments = Arc::from([segment(
+                "a",
+                ChannelProfile::DirectMic,
+                None,
+                (0, 1000),
+                &["Quarterly", "numbers"],
+            )]);
+            live.update(cx, |state, cx| state.set(Some(meeting), cx));
+            let mut bar = FloatingBar::new(live, cx);
+            bar.set_expanded(true, cx);
+            bar
+        });
+        cx.simulate_resize(container_size(true, true));
+        let transcript_drawn = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.run_until_parked();
+            cx.debug_bounds("floating-transcript").is_some()
+        };
+        assert!(transcript_drawn(cx));
+
+        let approve = cx.update(|_, cx| crate::application::lock::lock_for_test(cx));
+        assert!(!transcript_drawn(cx));
+
+        approve.store(true, Ordering::SeqCst);
+        cx.update(|_, cx| crate::application::lock::unlock_app(cx).detach());
+        assert!(transcript_drawn(cx));
     }
 
     #[test]

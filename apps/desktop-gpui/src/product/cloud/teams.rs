@@ -356,6 +356,18 @@ pub mod client {
     pub struct AutoJoin {
         pub domain: Option<Arc<str>>,
         pub enabled: bool,
+        /// Whether the workspace has proven it owns `domain`; joining waits for it.
+        /// `None` from a server that predates the flag.
+        pub verified: Option<bool>,
+    }
+
+    /// A claimed email domain and the DNS TXT record that proves it.
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct DomainClaim {
+        pub domain: Arc<str>,
+        pub verified: bool,
+        pub record_name: Arc<str>,
+        pub record_value: Arc<str>,
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -597,6 +609,7 @@ pub mod client {
         Ok(AutoJoin {
             domain: optional(&row["domain"]),
             enabled: row["enabled"] == true,
+            verified: row["verified"].as_bool(),
         })
     }
 
@@ -635,6 +648,28 @@ pub mod client {
             .rpc("create_workspace", json!({"p_name": name}))
             .await?;
         id(first(&value)?, "workspace_id")
+    }
+
+    /// Claims the domain and has the API look for the claim's DNS TXT record.
+    pub async fn verify_domain(
+        calls: &dyn CloudCalls,
+        workspace: &str,
+        domain: &str,
+    ) -> Result<DomainClaim> {
+        let workspace = uuid(workspace)?;
+        let value = calls
+            .api(
+                Method::POST,
+                format!("/subscription/workspaces/{workspace}/domains/verify"),
+                Some(json!({"domain": domain})),
+            )
+            .await?;
+        Ok(DomainClaim {
+            domain: text(&value, "domain")?.into(),
+            verified: value["status"] == "verified",
+            record_name: text(&value, "txt_record_name")?.into(),
+            record_value: text(&value, "txt_record_value")?.into(),
+        })
     }
 
     /// Calls a workspace RPC whose result the page ignores.
@@ -736,7 +771,8 @@ mod tests {
         client,
     };
 
-    /// Creates invitations, but neither email nor the clipboard works.
+    /// Creates invitations, but neither email nor the clipboard works. Its auto-join setting
+    /// comes from a server that predates the `verified` flag.
     #[derive(Default)]
     struct Offline {
         revoked: Mutex<Vec<Value>>,
@@ -752,6 +788,9 @@ mod tests {
                 "revoke_workspace_invitation" => {
                     self.revoked.lock().unwrap().push(body);
                     json!(null)
+                }
+                "get_workspace_email_auto_join" => {
+                    json!([{"domain": "northwind.example", "enabled": true}])
                 }
                 _ => json!([]),
             };
@@ -788,6 +827,9 @@ mod tests {
                 "https://anarlog.invalid/team/invite/{invitation}/#token={token}"
             ))
         }
+        fn devices(&self) -> BoxFuture<'static, Result<Value>> {
+            Box::pin(async { Err(ServiceError::Failed("offline".into())) })
+        }
         fn sync_state(&self) -> BoxFuture<'static, Result<SyncState>> {
             Box::pin(async { Ok(SyncState::default()) })
         }
@@ -813,5 +855,15 @@ mod tests {
             *calls.revoked.lock().unwrap(),
             [json!({"p_invitation_id": "6e7f8a9b-0c1d-4e2f-8a3b-4c5d6e7f8a9b"})]
         );
+    }
+
+    #[tokio::test]
+    async fn auto_join_from_a_server_without_the_flag_is_not_reported_unverified() {
+        let setting =
+            client::auto_join(&Offline::default(), "5d8f2c1a-7b3e-4f6a-9c2d-1e0b7a6f5c4d")
+                .await
+                .unwrap();
+        assert!(setting.enabled);
+        assert_eq!(setting.verified, None);
     }
 }

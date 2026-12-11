@@ -124,7 +124,8 @@ beforeEach(async () => {
     readyState = 0;
     bufferedAmount = 0;
     sent = [];
-    constructor() {
+    constructor(_url, _protocols, options) {
+      this.headers = options?.headers;
       fixture.sockets.push(this);
     }
     open() {
@@ -291,6 +292,38 @@ test("own-key live recording works after trial expiry and persists the selected 
   assert.equal(fixture.failures.length, 0);
 });
 
+test("hosted live handshakes mark usage data off only while it is off, and own-key streams never carry it", async (t) => {
+  const { setPrivacyPreference } = await import("../settings/privacy-store.ts");
+  t.after(() => setPrivacyPreference("analytics", true));
+  const hostedUsageHeader = async () => {
+    const live = new SessionLiveTranscription("note-a", 16000, 1, () => {});
+    await settle();
+    await live.stop();
+    return fixture.sockets.at(-1).headers["x-anarlog-usage-data"];
+  };
+  fixture.session = session({
+    subscription_status: "active",
+    entitlements: ["hyprnote_pro"],
+  });
+
+  await setPrivacyPreference("analytics", false);
+  assert.equal(await hostedUsageHeader(), "off");
+  await setPrivacyPreference("analytics", true);
+  assert.equal(await hostedUsageHeader(), undefined);
+  assert.equal(fixture.sockets.length, 2);
+
+  await setPrivacyPreference("analytics", false);
+  providerSession();
+  const byok = new SessionLiveTranscription("note-a", 16000, 1, () => {});
+  await settle();
+  assert.equal(fixture.sockets.length, 2);
+  assert.doesNotMatch(
+    JSON.stringify(fixture.native[0].request),
+    /x-anarlog-usage-data/,
+  );
+  await byok.stop();
+});
+
 test("batch models and missing keys keep local recording without attempting a live connection", async () => {
   for (const [model, apiKey] of [
     ["universal-3-5-pro", "synthetic-key"],
@@ -302,6 +335,29 @@ test("batch models and missing keys keep local recording without attempting a li
     await settle();
     assert.equal(await live.stop(), false);
   }
+  assert.equal(fixture.native.length, 0);
+  assert.equal(fixture.failures.length, 0);
+});
+
+test("on-device transcription records locally, even for Pro, and leaves the audio for transcription after Stop", async () => {
+  fixture.session = session({
+    subscription_status: "active",
+    entitlements: ["hyprnote_pro"],
+  });
+  fixture.provider = {
+    provider: "apple_speech",
+    baseUrl: "",
+    model: "apple-speech",
+  };
+  const updates = [];
+  const live = new SessionLiveTranscription("note-a", 16000, 1, (update) =>
+    updates.push(update),
+  );
+  await settle();
+  live.sendAudio(new ArrayBuffer(16));
+  assert.equal(updates.at(-1).status, "fallback");
+  assert.equal(await live.stop(), false);
+  assert.equal(fixture.sockets.length, 0);
   assert.equal(fixture.native.length, 0);
   assert.equal(fixture.failures.length, 0);
 });
@@ -832,4 +888,38 @@ test("revoking AI consent while Stop is finalizing immediately cancels native dr
     false,
   );
   assert.equal(fixture.failures.length, 0);
+});
+
+test("a live stream that ends in an archive with untranscribed audio leaves that audio pending", async (t) => {
+  const db = new DatabaseSync(":memory:");
+  t.after(() => {
+    fixture.db = null;
+    db.close();
+  });
+  db.exec(
+    readFileSync(
+      new URL(
+        "../../../../crates/db-app/migrations/20260710223922_canonical_data_model.sql",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
+  db.exec(`INSERT INTO sessions (id) VALUES ('note-a');
+    INSERT INTO session_attachments (id, session_id, source_type, source_id, metadata_json)
+      VALUES ('session-audio:note-a', 'note-a', 'session_audio', 'primary', '{"transcript_status":"processing","untranscribed_audio":true}');`);
+  fixture.db = db;
+
+  await markSessionAudioTranscribed("note-a", { scheduleSummary: false });
+
+  assert.deepEqual(
+    JSON.parse(
+      db
+        .prepare(
+          "SELECT metadata_json FROM session_attachments WHERE id = 'session-audio:note-a'",
+        )
+        .get().metadata_json,
+    ),
+    { transcript_status: "processing", untranscribed_audio: true },
+  );
 });

@@ -9,7 +9,7 @@ use super::chunks::{
     ChunkPart, chunk_count_field, chunk_field, chunk_size_for, join_chunks, parse_array,
     parse_chunk_field, split_chunks,
 };
-use super::conflicts::{ConflictCopy, ConflictLoser, record_conflict};
+use super::conflicts::{ConflictCopy, ConflictLoser, keep_edits_to_moved_row, record_conflict};
 use super::cooperative::yield_once;
 use super::merge::merge_concurrent_field;
 use super::replica_storage::{
@@ -24,7 +24,7 @@ use super::replica_storage::{
 use super::witness::repair_e2ee_replica_from_witness_bounded_cancellable;
 use super::{
     DecryptedRecord, E2EE_APPLY_BYTE_LIMIT, E2EE_APPLY_PREFLIGHT_RECORD_LIMIT,
-    E2EE_APPLY_ROW_LIMIT, E2EE_DOMAIN_TABLES, E2EE_WITNESS_REPAIR_BYTE_LIMIT,
+    E2EE_APPLY_ROW_LIMIT, E2EE_DOMAIN_TABLES, E2EE_PERSONAL_TABLES, E2EE_WITNESS_REPAIR_BYTE_LIMIT,
     E2EE_WITNESS_REPAIR_RECORD_LIMIT, E2eeReplicaError, E2eeReplicaResult, E2eeReplicaStats,
     EncryptedRecord, EncryptedRecordMetadata, LocalState, ROW_MANIFEST_FIELD,
 };
@@ -385,6 +385,12 @@ pub(super) async fn apply_e2ee_replica_changes_inner(
     let mut opened_cache_bytes = 0_usize;
     if !selected_ids.is_empty() {
         check_e2ee_apply_cancellation(is_cancelled)?;
+        let shared_workspaces: HashSet<String> =
+            sqlx::query_scalar("SELECT id FROM workspaces WHERE kind <> 'personal'")
+                .fetch_all(pool)
+                .await?
+                .into_iter()
+                .collect();
         let records = load_encrypted_records_by_id(pool, &selected_ids).await?;
         check_e2ee_apply_cancellation(is_cancelled)?;
         for record in records {
@@ -399,6 +405,12 @@ pub(super) async fn apply_e2ee_replica_changes_inner(
             }
             let field = key.open_field(&record.workspace_id, &record.id, &record.payload)?;
             check_e2ee_apply_cancellation(is_cancelled)?;
+            if E2EE_PERSONAL_TABLES.contains(&field.table.as_str())
+                && shared_workspaces.contains(&record.workspace_id)
+            {
+                reconciled.push((record.id.clone(), selected_generations[&record.id]));
+                continue;
+            }
             // A newer client may sync tables or columns this build does not
             // have yet. Park those records instead of failing the round; the
             // rest of the row still applies.
@@ -617,6 +629,28 @@ pub(super) async fn apply_e2ee_replica_changes_inner(
             continue;
         }
         rollback_if_cancelled!(transaction, is_cancelled);
+        if let Some(edits) = keep_edits_to_moved_row(
+            &mut transaction,
+            &workspace_id,
+            &table,
+            &row_id,
+            &records,
+            &pending,
+        )
+        .await?
+        {
+            stats.recorded_conflicts += edits.recorded;
+            if !edits.deferred.is_empty() {
+                stats.skipped_local_changes += edits.deferred.len() as u64;
+                stats.incomplete_chunk_columns += 1;
+                pending.retain(|(record_id, _)| !edits.deferred.contains(record_id));
+            }
+            rollback_if_cancelled!(transaction, is_cancelled);
+            delete_reconciled_replica_entries_in_transaction(&mut transaction, &pending).await?;
+            rollback_if_cancelled!(transaction, is_cancelled);
+            commit_e2ee_apply_transaction(transaction, is_cancelled).await?;
+            continue;
+        }
         insert_apply_guard(&mut transaction, &workspace_id, &table, &row_id).await?;
         rollback_if_cancelled!(transaction, is_cancelled);
         let mut states =
@@ -1199,6 +1233,13 @@ pub(super) async fn apply_e2ee_replica_changes_inner(
         let identity =
             super::library::LibraryIdentity::load(&mut *transaction, &workspace_id).await?;
         crate::session_deletion::reconcile_session_deletion(
+            &mut transaction,
+            &identity.local_workspace_id,
+            &table,
+            identity.local_row_id(&table, &row_id),
+        )
+        .await?;
+        crate::note_homes::follow_moved_note(
             &mut transaction,
             &identity.local_workspace_id,
             &table,

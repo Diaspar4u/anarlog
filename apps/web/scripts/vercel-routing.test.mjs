@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 
+import { desktopDownloadSections } from "../src/lib/download.ts";
 import {
   desktopUpdateRoutes,
   GPUI_BRIDGE_VERSION,
@@ -8,20 +10,35 @@ import {
   versionsFrom,
 } from "../vercel-build-config.ts";
 
-function matches(condition, request) {
+const releasePlatforms = JSON.parse(
+  readFileSync(
+    new URL("../../../scripts/desktop-release-platforms.json", import.meta.url),
+    "utf8",
+  ),
+);
+
+function matches(condition, request, headers) {
   if (condition.type === "host") return condition.value === request.hostname;
   if (condition.type === "query") {
     return request.searchParams.get(condition.key) === condition.value;
   }
+  if (condition.type === "header") return condition.key in headers;
   return false;
 }
 
 // Vercel appends the request's query to a redirect's Location (desktop.anarlog.so does today).
-function routeFor(url, routes = vercelBuildConfig.routes) {
+function routeFor(url, routes = vercelBuildConfig.routes, headers = {}) {
   const request = new URL(url);
   for (const route of routes) {
     if (route.continue) continue;
-    if (route.has?.some((condition) => !matches(condition, request))) continue;
+    if (route.has?.some((condition) => !matches(condition, request, headers))) {
+      continue;
+    }
+    if (
+      route.missing?.some((condition) => matches(condition, request, headers))
+    ) {
+      continue;
+    }
     const match = new RegExp(route.src).exec(request.pathname);
     if (!match) continue;
     const destination = (route.dest ?? route.headers?.Location)?.replace(
@@ -38,6 +55,8 @@ function routeFor(url, routes = vercelBuildConfig.routes) {
 
 const TAURI_FEED = "https://cdn.crabnebula.app/update/fastrepl/hyprnote2";
 const GPUI_FEED = "https://cdn.crabnebula.app/update/fastrepl/anarlog";
+const WINDOWS_BRIDGE_FEED =
+  "https://desktop.anarlog.so/api/desktop/windows-bridge-feed?channel=stable";
 const PLATFORMS = [
   "darwin-aarch64",
   "darwin-x86_64",
@@ -81,10 +100,12 @@ test("the feed gate sends the bridge and later stable clients to the GPUI feed",
       "2.0.0",
     ]) {
       const path = `${platform}/${version}?channel=stable`;
+      const windowsBridge =
+        platform === "windows-x86_64-nsis" && version === "1.4.36";
       assert.equal(
         routeFor(`https://desktop.anarlog.so/update/${path}`, routes)
           ?.destination,
-        `${GPUI_FEED}/${path}`,
+        windowsBridge ? WINDOWS_BRIDGE_FEED : `${GPUI_FEED}/${path}`,
       );
     }
     for (const path of [
@@ -152,6 +173,79 @@ test("the deployed feed gate opens at its bridge version", () => {
       `${feed}/${path(version)}`,
     );
   }
+});
+
+test("desktop downloads serve every published platform from the GPUI app", () => {
+  const published = ["macos", "linux", "windows"].flatMap(
+    (group) => releasePlatforms[group].publicPlatforms,
+  );
+  for (const platform of published) {
+    const path = `latest/platform/${platform}?channel=stable`;
+    const route = routeFor(`https://desktop.anarlog.so/download/${path}`);
+    assert.equal(route?.status, 302);
+    assert.equal(
+      route?.destination,
+      `https://cdn.crabnebula.app/download/fastrepl/anarlog/${path}`,
+    );
+  }
+
+  const offered = desktopDownloadSections
+    .flatMap((section) => section.downloads)
+    .map((download) => new URL(download.url))
+    .filter((url) => url.hostname === "desktop.anarlog.so");
+  assert.ok(offered.length > 0);
+  for (const url of offered) {
+    const platform = /^\/download\/latest\/platform\/([^/]+)$/.exec(
+      url.pathname,
+    )?.[1];
+    assert.ok(published.includes(platform), url.href);
+    assert.equal(url.searchParams.get("channel"), "stable", url.href);
+  }
+});
+
+test("Windows 1.4.36 downloads its update through the ranged asset route", () => {
+  assert.equal(
+    routeFor(
+      "https://desktop.anarlog.so/update/windows-x86_64-nsis/1.4.36?channel=stable",
+      desktopUpdateRoutes(null),
+    )?.destination,
+    `${TAURI_FEED}/windows-x86_64-nsis/1.4.36?channel=stable`,
+  );
+  assert.equal(
+    routeFor(
+      "https://desktop.anarlog.so/update/windows-x86_64-nsis/1.4.36?channel=nightly",
+    )?.destination,
+    `${TAURI_FEED}/windows-x86_64-nsis/1.4.36?channel=nightly`,
+  );
+
+  const asset =
+    "https://desktop.anarlog.so/update-asset/01M9A2T7VSS0KEB4GGSKBS05QX";
+  const first = routeFor(asset);
+  assert.equal(
+    first?.destination,
+    "https://cdn.crabnebula.app/asset/01M9A2T7VSS0KEB4GGSKBS05QX",
+  );
+  assert.deepEqual(first?.transforms, [
+    {
+      type: "request.headers",
+      op: "set",
+      target: { key: "Range" },
+      args: "bytes=0-",
+    },
+  ]);
+  assert.equal(first?.headers["Vercel-CDN-Cache-Control"], "no-store");
+
+  const resume = routeFor(asset, vercelBuildConfig.routes, {
+    range: "bytes=1024-",
+  });
+  assert.equal(resume?.destination, first?.destination);
+  assert.equal(resume?.transforms, undefined);
+  assert.equal(resume?.headers["Vercel-CDN-Cache-Control"], "no-store");
+
+  assert.equal(
+    routeFor("https://anarlog.so/update-asset/01M9A2T7VSS0KEB4GGSKBS05QX"),
+    undefined,
+  );
 });
 
 test("desktop updater redirects are restricted to the desktop hostname", () => {

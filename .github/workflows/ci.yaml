@@ -12,6 +12,9 @@ jobs:
       - run: |
           python3 .github/scripts/test_check_license_boundary.py
           python3 .github/scripts/check_license_boundary.py
+      - run: |
+          python3 .github/scripts/test_check_swift_bridge_modules.py
+          python3 .github/scripts/check_swift_bridge_modules.py
       - run: node scripts/sync-desktop-changelogs.mjs --check
       - run: node scripts/release-version.mjs --check
       - run: node scripts/release-version.mjs --mobile --check
@@ -31,6 +34,8 @@ jobs:
           scripts/changelog-baseline.test.mjs
           scripts/verify-release-candidate.test.mjs
           scripts/desktop-release-provenance.test.mjs
+          scripts/desktop-release-train.test.mjs
+          scripts/desktop-release-watch.test.mjs
           scripts/workflow-security.test.mjs
           scripts/security-dependencies.test.mjs
           scripts/publish-anarlog-skill.test.mjs

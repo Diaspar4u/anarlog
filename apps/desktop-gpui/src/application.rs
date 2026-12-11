@@ -72,6 +72,23 @@ impl anlg_storage::StorageRuntime for ProfileStorage {
     }
 }
 
+/// How long native services may take after the runtime is ready before startup counts as failed.
+/// A start that finishes later still installs.
+const NATIVE_STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Every native-startup failure toast shares this id, so a late success can clear it.
+const STARTUP_FAILED_TOAST: &str = "native-startup-failed";
+
+/// Tests and the screens harness hold native startup here, after the runtime is ready, and
+/// release it with a result.
+#[cfg(any(test, debug_assertions))]
+pub struct HeldStartup(
+    pub std::sync::Mutex<Option<futures::channel::oneshot::Receiver<Result<(), ServiceError>>>>,
+);
+
+#[cfg(any(test, debug_assertions))]
+impl gpui::Global for HeldStartup {}
+
 struct PendingProduct {
     route: ProductRoute,
     workspace_route: Route,
@@ -95,6 +112,9 @@ pub struct ApplicationView {
     editor: Option<Entity<EditorPane>>,
     meeting: Option<Entity<MeetingPane>>,
     meeting_host: MeetingHost,
+    /// The welcome note recording whose demo page may still stop it, and the token that closes
+    /// the page's completion address when that recording ends.
+    welcome_demo: Option<(SessionId, desktop_runtime::CancellationToken)>,
     main_window_active: bool,
     floating_pinned_session: Option<SessionId>,
     automation: Entity<crate::meeting::automation::MeetingAutomation>,
@@ -104,6 +124,7 @@ pub struct ApplicationView {
     pending_product: Option<PendingProduct>,
     startup_error: Option<String>,
     trial_dialogs: Entity<crate::product::trial::TrialDialogs>,
+    device_approval: Entity<crate::product::cloud::device_approval_view::DeviceApproval>,
     instruction: Entity<instruction::Instruction>,
     services: Option<MeetingServices>,
     native: Option<NativeServices>,
@@ -118,6 +139,10 @@ pub struct ApplicationView {
     toasts: Entity<toasts::Toasts>,
     meeting_open: bool,
     capture_session: Option<SessionId>,
+    /// Why the current recording is made without transcription.
+    capture_setup: Option<crate::meeting::config::Setup>,
+    /// The last active phase seen for `capture_session`, so a failure reports where it stopped.
+    capture_phase: Phase,
     closing: bool,
     drain_timed_out: bool,
     drained: bool,
@@ -167,6 +192,7 @@ impl ApplicationView {
         // Installed first: the note and transcript views read the live meeting from it.
         let meeting_host = MeetingHost::install(cx);
         let toasts = toasts::install(cx);
+        let device_approval = crate::product::cloud::device_approval_view::install(cx);
         let live = meeting_host.live().clone();
         let automation = cx.new(|cx| {
             crate::meeting::automation::MeetingAutomation::new(
@@ -214,6 +240,7 @@ impl ApplicationView {
                     } else if let Some(product) = &this.product {
                         product.update(cx, |product, cx| product.cancel_shortcut_capture(cx));
                     }
+                    this.sync_product_window_hidden(cx);
                     this.sync_floating_bar(cx);
                 }
             }),
@@ -244,6 +271,7 @@ impl ApplicationView {
                 WorkspaceAction::OpenShared(id) => this.mount_shared(id.to_string(), false, cx),
                 WorkspaceAction::NewNoteWindow => this.open_note_window(None, cx),
                 WorkspaceAction::OpenNoteWindow(id) => this.open_note_window(Some(id.clone()), cx),
+                WorkspaceAction::RetryStartup => this.relaunch(cx),
                 WorkspaceAction::PinnedChanged(routes) => this.save_pins(routes.clone(), cx),
                 WorkspaceAction::OpenFloatingPanel => {
                     this.floating_pinned_session = this
@@ -311,6 +339,7 @@ impl ApplicationView {
         subscriptions.push(lock::install(&runtime, window, cx));
         startup::install(&runtime, cx);
         subscriptions.push(cx.observe_global::<startup::StartupGate>(|_, cx| cx.notify()));
+        subscriptions.push(cx.observe_self(|this, cx| this.publish_ready_update(cx)));
         let recording_shortcut =
             crate::recording_shortcut::RecordingShortcut::install(runtime.clone(), cx);
         let dictation = match crate::dictation::Dictation::install(runtime.clone(), cx) {
@@ -360,13 +389,14 @@ impl ApplicationView {
                 Err(error) => this.status(&error.to_string(), cx),
             });
             let _ = this.update(cx, |_, cx| {
-                release_notes::open_after_update(pins_runtime.clone(), cx)
+                release_notes::offer_after_update(pins_runtime.clone(), cx)
             });
         })
         .detach();
         let startup_runtime = runtime.clone();
         let telemetry_store = shipping_store.clone();
         let editor_vault = storage.vault();
+        let pending_update = storage.pending_update();
         let tray_settings = match shipping_store.clone() {
             Some(store) => lifecycle::TraySettings::Shipping(store),
             None => lifecycle::TraySettings::File(profile.join("tray.json")),
@@ -434,6 +464,17 @@ impl ApplicationView {
             }
         })
         .detach();
+        #[cfg(debug_assertions)]
+        let test_capture = cx
+            .try_global::<crate::meeting::capture::TestCapture>()
+            .cloned();
+        #[cfg(any(test, debug_assertions))]
+        let held_startup = cx.try_global::<HeldStartup>().and_then(|held| {
+            held.0
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .take()
+        });
         let startup = cx.background_executor().spawn(async move {
             let mut state = startup_runtime.state();
             loop {
@@ -450,6 +491,10 @@ impl ApplicationView {
                 .service(|services| async move { Ok(services.vault.as_ref().clone()) })?
                 .receive()
                 .await?;
+            #[cfg(any(test, debug_assertions))]
+            if let Some(held) = held_startup {
+                held.await.map_err(|_| ServiceError::Closed)??;
+            }
             if let Some(store) = shipping_store {
                 let imported =
                     crate::product::onboarding::import_shipping(&startup_runtime, store).await;
@@ -464,21 +509,27 @@ impl ApplicationView {
                     crate::product::settings::decode(&watch.snapshots.borrow().rows).ok();
                 let _ = watch.unsubscribe().await;
                 if let Some(snapshot) = snapshot {
-                    let (telemetry, crash) = crate::telemetry::consent_from_settings(&snapshot);
-                    crate::telemetry::set_telemetry_enabled(telemetry);
-                    crate::telemetry::set_crash_reporting_enabled(crash);
+                    crate::telemetry::apply_consent(&snapshot);
                     crate::telemetry::sync_settings_properties(&snapshot);
                 }
             }
-            crate::telemetry::track("app_started", &[]);
-            crate::telemetry::track("app_opened", &[]);
-            crate::telemetry::track_first_open_if_needed(telemetry_store.as_ref());
             if let Some(mirror) = shipping_webview {
                 crate::shipping_webview::import(&mirror, &profile);
             }
+            // Startup events and settings wait for native services to restore the saved sign-in.
             let native =
-                NativeServices::new(startup_runtime.clone(), storage, effects.clone(), host)
-                    .await?;
+                NativeServices::new(startup_runtime.clone(), storage, effects.clone(), host).await;
+            crate::telemetry::restore_identity_finished();
+            crate::telemetry::track(
+                "app_started",
+                &[(
+                    "app_start_ms",
+                    serde_json::json!(crate::telemetry::app_start_ms()),
+                )],
+            );
+            crate::telemetry::track("app_opened", &[]);
+            crate::telemetry::track_first_open_if_needed(telemetry_store.as_ref());
+            let native = native?;
             let storage = Arc::new(ProfileStorage {
                 root: profile,
                 vault: vault.clone(),
@@ -513,12 +564,14 @@ impl ApplicationView {
             };
             // Spawn CaptureService after startup recovery inspects SQLite retention markers so
             // RootActor's startup janitor cannot race ahead of recovery.
-            let capture = CaptureService::spawn(
-                startup_runtime.clone(),
+            let (audio, resolver): (Arc<dyn anlg_audio::AudioProvider>, _) = (
                 Arc::new(anlg_audio_actual::ActualAudio),
-                storage,
                 native.providers.start_resolver(),
-            )?;
+            );
+            #[cfg(debug_assertions)]
+            let (audio, resolver) =
+                test_capture.map_or((audio, resolver), |test| test.wire(&native.providers));
+            let capture = CaptureService::spawn(startup_runtime.clone(), audio, storage, resolver)?;
             let services = MeetingServices {
                 capture,
                 playback: Playback::spawn()?,
@@ -531,16 +584,46 @@ impl ApplicationView {
                 .ai_services(Arc::new(move |session| capture.is_active(session)))?;
             Ok((services, native, ai, interrupted, recovery_error))
         });
+        let ready_runtime = runtime.clone();
+        let executor = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
-            let result = startup.await;
+            let deadline = async move {
+                if runtime_bridge::ready(&ready_runtime).await {
+                    executor.timer(NATIVE_STARTUP_TIMEOUT).await;
+                } else {
+                    futures::future::pending::<()>().await;
+                }
+            };
+            futures::pin_mut!(deadline);
+            let mut startup = startup;
+            let result = match futures::future::select(&mut startup, deadline).await {
+                futures::future::Either::Left((result, _)) => result,
+                futures::future::Either::Right(_) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.native_startup_failed(
+                            format!(
+                                "native services did not start within {} seconds",
+                                NATIVE_STARTUP_TIMEOUT.as_secs()
+                            ),
+                            cx,
+                        )
+                    });
+                    startup.await
+                }
+            };
             let _ = this.update(cx, |this, cx| match result {
                 Ok((services, native, ai, interrupted, recovery_error)) => {
+                    this.startup_error = None;
+                    toasts::dismiss(STARTUP_FAILED_TOAST, cx);
+                    this.workspace
+                        .update(cx, |workspace, cx| workspace.set_native_startup(Ok(()), cx));
                     cx.set_global(services.clone());
                     cx.set_global(ai);
                     cx.set_global(native.providers.clone());
                     this.subscriptions
                         .push(crate::product::providers::configure_when_paid(
                             native.providers.clone(),
+                            crate::product::processing::os_in_eu(),
                             cx,
                         ));
                     if let Some(dictation) = &this.dictation {
@@ -602,8 +685,7 @@ impl ApplicationView {
                 }
                 Err(error) => {
                     this.pending_product = None;
-                    this.startup_error = Some(error.to_string());
-                    this.status(&format!("Meeting startup failed: {error}"), cx);
+                    this.native_startup_failed(error.to_string(), cx);
                 }
             });
         })
@@ -615,6 +697,14 @@ impl ApplicationView {
             |this, _, _: &crate::product::trial::ReferFriend, cx| {
                 this.workspace.update(cx, |workspace, cx| {
                     workspace.open_route(Route::settings("referrals"), true, cx)
+                })
+            },
+        ));
+        subscriptions.push(cx.subscribe(
+            &trial_dialogs,
+            |this, _, _: &crate::product::trial::OpenProviderSettings, cx| {
+                this.workspace.update(cx, |workspace, cx| {
+                    workspace.open_route(Route::settings("transcription"), true, cx)
                 })
             },
         ));
@@ -659,6 +749,7 @@ impl ApplicationView {
             editor: None,
             meeting: None,
             meeting_host,
+            welcome_demo: None,
             main_window_active: window.is_window_active(),
             floating_pinned_session: None,
             automation,
@@ -668,6 +759,7 @@ impl ApplicationView {
             pending_product: None,
             startup_error: None,
             trial_dialogs,
+            device_approval,
             instruction,
             services: None,
             native: None,
@@ -678,9 +770,11 @@ impl ApplicationView {
             #[cfg(test)]
             host_effects,
             background_cancel: desktop_runtime::CancellationToken::new(),
-            lifecycle: lifecycle::Lifecycle::new(tray_settings),
+            lifecycle: lifecycle::Lifecycle::new(tray_settings, pending_update),
             toasts,
             capture_session: None,
+            capture_setup: None,
+            capture_phase: Phase::Idle,
             meeting_open: false,
             closing: false,
             drain_timed_out: false,
@@ -713,11 +807,20 @@ impl ApplicationView {
             NativeEvent::Quit => self.quit_now(window, cx),
             NativeEvent::Action(action) => self.lifecycle_action(action, window, cx),
             NativeEvent::DeepLink { raw, .. } => {
-                if let Ok(link) = desktop_runtime::deeplink::DeepLink::parse(&raw)
-                    && instruction::dismissed_by(&link)
+                let link = desktop_runtime::deeplink::DeepLink::parse(&raw);
+                if let Ok(desktop_runtime::deeplink::DeepLink::Integration(callback)) = &link
+                    && !crate::product::cloud::accept_integration_callback(callback)
+                {
+                    tracing::warn!(
+                        "Ignored an integration callback for a page this app did not open"
+                    );
+                    return;
+                }
+                if let Ok(link) = &link
+                    && instruction::dismissed_by(link)
                 {
                     self.instruction.update(cx, |card, cx| card.dismiss(cx));
-                    if let desktop_runtime::deeplink::DeepLink::Integration(callback) = &link {
+                    if let desktop_runtime::deeplink::DeepLink::Integration(callback) = link {
                         self.workspace
                             .update(cx, |view, cx| view.integrations_changed(cx));
                         if callback.disconnected_connection_id.is_none() {
@@ -725,7 +828,7 @@ impl ApplicationView {
                         }
                     }
                 }
-                match desktop_runtime::deeplink::DeepLink::parse(&raw) {
+                match link {
                     Ok(desktop_runtime::deeplink::DeepLink::ShareAccount { share_id }) => {
                         self.open_shared(share_id, false, cx)
                     }
@@ -733,35 +836,13 @@ impl ApplicationView {
                         self.open_shared(request_id, true, cx)
                     }
                     Ok(desktop_runtime::deeplink::DeepLink::OnboardingComplete) => {
-                        let Some(services) = self.services.clone() else {
-                            return;
-                        };
-                        let Some(session) = services.capture.take_update(u64::MAX).session else {
-                            return;
-                        };
-                        let active = session.clone();
-                        let reply = self.runtime.read(desktop_runtime::CancellationToken::new(), move |services| async move {
-                        let rows = services.executor.execute("SELECT id FROM sessions WHERE id=? AND deleted_at IS NULL AND CASE WHEN json_valid(event_json) THEN json_extract(event_json,'$.tracking_id') END='anarlog-onboarding-demo-v1'".into(), vec![serde_json::json!(session.0)]).await.map_err(|error| ServiceError::Failed(error.to_string().into()))?;
-                        Ok(!rows.is_empty())
-                    });
-                        cx.spawn(async move |this, cx| {
-                            let result: desktop_runtime::Result<()> = async {
-                                if reply?.receive().await? && services.capture.is_active(&active) {
-                                    services
-                                        .capture
-                                        .stop()?
-                                        .await
-                                        .map_err(|_| ServiceError::Closed)??;
-                                }
-                                Ok(())
-                            }
-                            .await;
-                            if let Err(error) = result {
-                                let _ =
-                                    this.update(cx, |this, cx| this.status(&error.to_string(), cx));
-                            }
-                        })
-                        .detach();
+                        if let Some(session) = self
+                            .services
+                            .as_ref()
+                            .and_then(|services| services.capture.take_update(u64::MAX).session)
+                        {
+                            self.stop_welcome_demo(session, cx)
+                        }
                     }
                     Ok(desktop_runtime::deeplink::DeepLink::Integration(callback)) => {
                         let Some(native) = &self.native else {
@@ -815,15 +896,37 @@ impl ApplicationView {
                                 matches!(link, desktop_runtime::deeplink::DeepLink::Auth { .. });
                             let billing =
                                 matches!(link, desktop_runtime::deeplink::DeepLink::BillingRefresh);
+                            let download_labels = match &link {
+                                desktop_runtime::deeplink::DeepLink::Auth(callback) => {
+                                    callback.download_labels()
+                                }
+                                _ => Vec::new(),
+                            };
                             let result = match url::Url::parse(&raw) {
-                                Ok(url) if is_auth => cloud.handle_deep_link(url).await.map(|_| ()),
+                                Ok(url) if is_auth => {
+                                    use crate::product::processing;
+                                    let in_eu = processing::sign_in_country(&url)
+                                        .is_some_and(|country| processing::is_eu_country(&country));
+                                    if in_eu {
+                                        cx.update(|cx| {
+                                            cx.set_global(processing::SignedInFromEu(true))
+                                        });
+                                    }
+                                    cloud.handle_deep_link(url).await.map(|_| ())
+                                }
                                 Ok(_) => cloud.refresh(billing).await,
                                 Err(_) => Err(ServiceError::Failed("Invalid deep link".into())),
                             };
                             let _ = this.update(cx, |this, cx| match result {
                                 Ok(_) => {
                                     if is_auth {
-                                        crate::telemetry::track("user_signed_in", &[]);
+                                        let properties = download_labels
+                                            .into_iter()
+                                            .map(|(key, value)| {
+                                                (key, serde_json::Value::String(value))
+                                            })
+                                            .collect::<Vec<_>>();
+                                        crate::telemetry::track("user_signed_in", &properties);
                                     } else if !billing {
                                         cloud.notify_manual_refresh(false);
                                     }
@@ -928,11 +1031,32 @@ impl ApplicationView {
                         &[("provider", serde_json::json!(update.provider.as_ref()))],
                     );
                 }
-                self.capture_session = update.session
+                if let Some(setup) = update.setup
+                    && self.capture_setup.replace(setup).is_none()
+                {
+                    self.recording_without_transcript(setup, cx);
+                }
+                self.capture_session = update.session;
+                self.capture_phase = update.phase;
             }
             Phase::Idle => {
                 if let Some(session) = self.capture_session.take() {
                     crate::telemetry::track("recording_completed", &[]);
+                    if let Some(setup) = self.capture_setup.take() {
+                        self.recorded_without_transcript(setup, cx);
+                    }
+                    if let Some(stopped_at_ms) = update.audio_stopped_at_ms {
+                        crate::telemetry::track(
+                            "recording_failed",
+                            &[
+                                ("failure_stage", serde_json::json!("capture")),
+                                ("error_code", serde_json::json!("capture_interrupted")),
+                                ("retryable", serde_json::json!(false)),
+                                ("attempt", serde_json::json!(1)),
+                            ],
+                        );
+                        self.audio_stopped(stopped_at_ms, cx);
+                    }
                     lock::capture_ended(&session, cx);
                     crate::meeting::automation::capture_completed(cx);
                     if !self.closing && !self.shutdown_begun() {
@@ -949,14 +1073,28 @@ impl ApplicationView {
                     });
                 }
             }
-            Phase::Failed => {
-                if let Some(session) = self.capture_session.take() {
-                    crate::telemetry::track("recording_failed", &[]);
-                    lock::capture_ended(&session, cx);
-                }
-            }
+            Phase::Failed => self.capture_phase_failed(update.error.as_ref(), cx),
         }
         self.schedule_capture_phase(cx);
+    }
+
+    fn capture_phase_failed(&mut self, error: Option<&ServiceError>, cx: &mut Context<Self>) {
+        if self.capture_setup.take().is_some() {
+            self.recording_without_transcript_failed(cx);
+        }
+        if let Some(session) = self.capture_session.take() {
+            let stage = match self.capture_phase {
+                Phase::Loading => "start",
+                Phase::Listening => "recording",
+                _ => "finalize",
+            };
+            let properties = error.map_or(
+                crate::telemetry::failure_code_properties(stage, "unknown"),
+                |error| crate::telemetry::failure_properties(error, stage),
+            );
+            crate::telemetry::track("recording_failed", &properties);
+            lock::capture_ended(&session, cx);
+        }
     }
 
     pub(super) fn has_window_chrome(&self) -> bool {
@@ -987,8 +1125,16 @@ impl ApplicationView {
         self.background_cancel = desktop_runtime::CancellationToken::new();
         self.refresh_brief_after_account_or_client(false, cx);
         crate::editor::AttachmentService::resume_imports(&self.editor_vault);
+        if let Some(ai) = cx.try_global::<crate::meeting::ai_view::AiViewServices>() {
+            ai.ai.resume_chat();
+        }
+        if let Some(jobs) = crate::workspace::SummaryJobs::try_global(cx) {
+            jobs.update(cx, |jobs, cx| jobs.resume_all(cx));
+        }
         if let Some(editor) = &self.editor {
-            editor.update(cx, |editor, cx| editor.set_read_only(false, cx));
+            editor.update(cx, |editor, cx| {
+                editor.unlock_read_only(crate::editor::EditorReadOnlyReason::WritersPaused, cx);
+            });
         }
         let note = self.workspace.read(cx).note().clone();
         note.update(cx, |note, cx| note.resume_summaries(cx));
@@ -1045,7 +1191,7 @@ impl ApplicationView {
         let editor_flush = self.editor.as_ref().map(|editor| {
             editor.update(cx, |editor, cx| {
                 if pause {
-                    editor.set_read_only(true, cx);
+                    editor.lock_read_only(crate::editor::EditorReadOnlyReason::WritersPaused, cx);
                 }
                 editor.flush()
             })
@@ -1278,16 +1424,34 @@ impl ApplicationView {
         self.sync_input_blocked(cx);
         self.background_cancel.cancel();
         self.cancel_brief_schedule();
+        let drain_summaries = crate::workspace::SummaryJobs::try_global(cx)
+            .map(|jobs| jobs.update(cx, |jobs, cx| jobs.pause_all(cx)));
+        let drain_chat = cx
+            .try_global::<crate::meeting::ai_view::AiViewServices>()
+            .map(|ai| ai.ai.pause_chat());
         cx.notify();
         let drain_imports = crate::editor::AttachmentService::pause_imports(&self.editor_vault);
-        let import_drain_timeout = cx.background_executor().timer(Duration::from_secs(10));
+        let drain_timeout = cx.background_executor().timer(Duration::from_secs(10));
         let flush = self.start_draft_flushes(true, cx);
         let cloud = self.native.as_ref().and_then(|n| n.cloud.service.clone());
         let runtime = self.runtime.clone();
         Box::pin(async move {
+            let drain_background = futures::future::join3(
+                drain_imports,
+                async move {
+                    if let Some(drain_summaries) = drain_summaries {
+                        drain_summaries.await;
+                    }
+                },
+                async move {
+                    if let Some(drain_chat) = drain_chat {
+                        drain_chat.await;
+                    }
+                },
+            );
             let drained = {
-                let drain = std::pin::pin!(drain_imports);
-                let timeout = std::pin::pin!(import_drain_timeout);
+                let drain = std::pin::pin!(drain_background);
+                let timeout = std::pin::pin!(drain_timeout);
                 matches!(
                     futures::future::select(drain, timeout).await,
                     futures::future::Either::Left(_)
@@ -1295,7 +1459,7 @@ impl ApplicationView {
             };
             if !drained {
                 return Err(ServiceError::Failed(
-                    "Attachment import did not finish in time; try again once the transfer completes."
+                    "Background writes did not finish in time; try again once the transfer completes."
                         .into(),
                 ));
             }
@@ -1480,6 +1644,37 @@ impl ApplicationView {
         toasts::error(message.to_owned(), cx);
     }
 
+    fn native_startup_failed(&mut self, error: String, cx: &mut Context<Self>) {
+        self.workspace.update(cx, |workspace, cx| {
+            workspace.set_native_startup(Err(error.clone().into()), cx)
+        });
+        self.startup_failed_toast(format!("Meeting startup failed: {error}"), cx);
+        self.startup_error = Some(error);
+        // The update feed and "Automatically install updates" don't need native services, so a
+        // build that can't start them can still update to one that can.
+        self.watch_preferences(cx);
+        self.watch_updates(cx);
+    }
+
+    /// Native services start once per launch, so retrying relaunches the app.
+    fn startup_failed_toast(&mut self, message: String, cx: &mut Context<Self>) {
+        let view = cx.weak_entity();
+        let retry = crate::i18n::t_resolved("Retry", cx);
+        toasts::show(
+            toasts::Toast::error(message)
+                .id(STARTUP_FAILED_TOAST)
+                .localized_action(retry, move |_, cx| {
+                    let _ = view.update(cx, |this, cx| this.relaunch(cx));
+                }),
+            cx,
+        );
+    }
+
+    fn relaunch(&mut self, cx: &mut Context<Self>) {
+        crate::platform::windows::request_restart(crate::platform::windows::Restart::App);
+        self.request_quit(cx);
+    }
+
     fn workspace_event(
         &mut self,
         event: &WorkspaceEvent,
@@ -1557,6 +1752,9 @@ impl ApplicationView {
                 cx,
             );
             editor.configure_attachments(self.editor_vault.clone(), cx);
+            if self.writers_paused || self.closing {
+                editor.lock_read_only(crate::editor::EditorReadOnlyReason::WritersPaused, cx);
+            }
             let records = cx.new(|cx| {
                 crate::workspace::MeetingRecords::new(
                     self.runtime.clone(),
@@ -1675,7 +1873,8 @@ impl ApplicationView {
         if active_session != self.floating_pinned_session.as_ref() {
             self.floating_pinned_session = None;
         }
-        let enabled = self.notifications.floating_bar_enabled()
+        let enabled = !self.lifecycle.quit_hidden
+            && self.notifications.floating_bar_enabled()
             && (!self.main_window_active
                 || (active_session.is_some()
                     && active_session == self.floating_pinned_session.as_ref()));
@@ -1687,9 +1886,91 @@ impl ApplicationView {
         }
     }
 
+    /// Shipping's welcome note "Join & record": once its recording starts, the prerecorded demo
+    /// meeting opens and its end stops the recording, so the note goes on to its summary. The
+    /// page's completion address lives only as long as this recording.
+    fn join_welcome_demo(&mut self, session: SessionId, cx: &mut Context<Self>) {
+        let runtime = self.runtime.clone();
+        let stop = desktop_runtime::CancellationToken::new();
+        if let Some((_, previous)) = self.welcome_demo.replace((session.clone(), stop.clone())) {
+            previous.cancel();
+        }
+        cx.spawn(async move |this, cx| {
+            let result: desktop_runtime::Result<()> = async {
+                if !crate::product::onboarding::demo::is_welcome(&runtime, session.clone()).await? {
+                    return Ok(());
+                }
+                let token = crate::product::onboarding::demo::token();
+                let (bound, port) = futures::channel::oneshot::channel();
+                let ended = runtime.service({
+                    let token = token.clone();
+                    let stop = stop.clone();
+                    move |services| async move {
+                        tokio::select! {
+                            _ = services.shutdown_requested.cancelled() => Ok(false),
+                            ended = crate::product::onboarding::demo::wait_for_end(bound, token, stop) => ended,
+                        }
+                    }
+                })?;
+                let Ok(port) = port.await else {
+                    return ended.receive().await.map(|_| ());
+                };
+                if stop.is_cancelled() {
+                    return Ok(());
+                }
+                this.update(cx, |_, cx| {
+                    cx.open_url(&crate::product::onboarding::demo::link(port, &token))
+                })
+                .map_err(|_| ServiceError::Closed)?;
+                if ended.receive().await? {
+                    this.update(cx, |this, cx| this.stop_welcome_demo(session, cx))
+                        .map_err(|_| ServiceError::Closed)?;
+                }
+                Ok(())
+            }
+            .await;
+            if let Err(error) = result {
+                let _ = this.update(cx, |this, cx| this.status(&error.to_string(), cx));
+            }
+        })
+        .detach();
+    }
+
+    /// The demo video ended: stop listening if the welcome note is still the one recording.
+    fn stop_welcome_demo(&mut self, session: SessionId, cx: &mut Context<Self>) {
+        let Some(services) = self.services.clone() else {
+            return;
+        };
+        let runtime = self.runtime.clone();
+        cx.spawn(async move |this, cx| {
+            let result: desktop_runtime::Result<()> = async {
+                if crate::product::onboarding::demo::is_welcome(&runtime, session.clone()).await?
+                    && services.capture.is_active(&session)
+                {
+                    services
+                        .capture
+                        .stop()?
+                        .await
+                        .map_err(|_| ServiceError::Closed)??;
+                }
+                Ok(())
+            }
+            .await;
+            if let Err(error) = result {
+                let _ = this.update(cx, |this, cx| this.status(&error.to_string(), cx));
+            }
+        })
+        .detach();
+    }
+
     /// Live recording markers and the floating bar follow the live meeting.
     fn live_changed(&mut self, cx: &mut Context<Self>) {
         for (session, active) in self.meeting_host.recording_changes(cx) {
+            if !active
+                && let Some((_, stop)) = self.welcome_demo.take_if(|(demo, _)| *demo == session)
+            {
+                stop.cancel();
+            }
             self.workspace.update(cx, |workspace, cx| {
                 workspace.set_recording(session, active, cx)
             });
@@ -1705,7 +1986,14 @@ impl ApplicationView {
             return;
         }
         let Some(services) = self.services.clone() else {
-            self.status("Meeting services are still starting or recovery failed. Retry after resolving the startup error.", cx);
+            match &self.startup_error {
+                Some(error) => self
+                    .startup_failed_toast(format!("Meeting services failed to start: {error}"), cx),
+                None => self.status(
+                    "Meeting services are still starting. Try again shortly.",
+                    cx,
+                ),
+            }
             return;
         };
         self.pending_product = None;
@@ -1716,11 +2004,22 @@ impl ApplicationView {
             MeetingIntent::Open(_) => None,
         };
         if let Some(reply) = reply {
-            cx.spawn(async move |this, cx| {
-                if let Err(error) = host::acknowledged(reply).await {
-                    let _ = this.update(cx, |this, cx| this.status(&error.to_string(), cx));
-                }
-            })
+            let started = match &intent {
+                MeetingIntent::Start { session_id } => Some(session_id.clone()),
+                _ => None,
+            };
+            cx.spawn(
+                async move |this, cx| match host::acknowledged(reply).await {
+                    Ok(()) => {
+                        if let Some(session) = started {
+                            let _ = this.update(cx, |this, cx| this.join_welcome_demo(session, cx));
+                        }
+                    }
+                    Err(error) => {
+                        let _ = this.update(cx, |this, cx| this.capture_failed(&error, cx));
+                    }
+                },
+            )
             .detach();
             return;
         }
@@ -1747,7 +2046,7 @@ impl ApplicationView {
                 MeetingEvent::OpenSession(id) => this
                     .workspace
                     .update(cx, |workspace, cx| workspace.open_session(id.clone(), cx)),
-                MeetingEvent::Failed(error) => this.status(&error.to_string(), cx),
+                MeetingEvent::Failed(error) => this.capture_failed(error, cx),
             }
         }));
         self.meeting = Some(meeting);
@@ -1768,19 +2067,19 @@ impl ApplicationView {
     ) {
         let Some(native) = &self.native else {
             if let Some(error) = &self.startup_error {
-                self.status(&format!("Native services failed to start: {error}"), cx);
-            } else {
-                let workspace_route = self.workspace.read(cx).current_route();
-                let settings_section = section.or_else(|| match (&route, &workspace_route) {
-                    (ProductRoute::Settings, Route::Settings(section)) => Some(section.to_string()),
-                    _ => None,
-                });
-                self.pending_product = Some(PendingProduct {
-                    route,
-                    workspace_route,
-                    settings_section,
-                });
+                self.startup_failed_toast(format!("Native services failed to start: {error}"), cx);
             }
+            // A start that timed out can still finish and open the queued page.
+            let workspace_route = self.workspace.read(cx).current_route();
+            let settings_section = section.or_else(|| match (&route, &workspace_route) {
+                (ProductRoute::Settings, Route::Settings(section)) => Some(section.to_string()),
+                _ => None,
+            });
+            self.pending_product = Some(PendingProduct {
+                route,
+                workspace_route,
+                settings_section,
+            });
             return;
         };
         self.pending_product = None;
@@ -1832,10 +2131,14 @@ impl ApplicationView {
         self.product_subscriptions = vec![
             cx.observe(&product, |_, _, cx| cx.notify()),
             cx.subscribe(&product, |this, _, event, cx| match event {
-                ProductEvent::NavigateWorkspace => this.leave_product(Route::Empty, cx),
+                ProductEvent::NavigateWorkspace => this.leave_product(Route::Home, cx),
                 ProductEvent::OpenSession(id) => this.leave_product(Route::Session(id.clone()), cx),
                 ProductEvent::Failed(error) => this.status(&error.to_string(), cx),
             }),
+            cx.subscribe(
+                &product,
+                |this, _, _: &crate::product::RestartToUpdate, cx| this.apply_update(false, cx),
+            ),
             cx.subscribe(&product, |this, _, event: &OpenWorkspaceSection, cx| {
                 let route = match event.0 {
                     "contacts" => Route::Contacts,
@@ -1851,6 +2154,7 @@ impl ApplicationView {
             }),
         ];
         self.product = Some(product);
+        self.sync_product_window_hidden(cx);
         cx.notify();
     }
 
@@ -1906,6 +2210,18 @@ impl ApplicationView {
     }
 
     pub fn request_quit(&mut self, cx: &mut Context<Self>) {
+        self.request_quit_with(true, cx);
+    }
+
+    /// `install_update`: a downloaded automatic update installs first (`install_at_quit`).
+    fn request_quit_with(&mut self, install_update: bool, cx: &mut Context<Self>) {
+        if !self.closing && !self.drained && self.recording_in_progress() {
+            self.confirm_quit_while_recording(cx);
+            return;
+        }
+        if install_update && self.install_at_quit(cx) {
+            return;
+        }
         self.request_quit_inner(false, cx);
     }
 
@@ -1978,24 +2294,59 @@ impl ApplicationView {
         self.sync_input_blocked(cx);
         self.background_cancel.cancel();
         self.cancel_brief_schedule();
+        let drain_summaries = crate::workspace::SummaryJobs::try_global(cx)
+            .map(|jobs| jobs.update(cx, |jobs, cx| jobs.pause_all(cx)));
+        let drain_chat = cx
+            .try_global::<crate::meeting::ai_view::AiViewServices>()
+            .map(|ai| ai.ai.pause_chat());
         cx.notify();
         crate::telemetry::track("app_exit_requested", &[]);
         // Undo windows end at quit so deleted notes do not keep their folders.
         self.workspace
             .update(cx, |workspace, cx| workspace.confirm_pending_deletions(cx));
         if let Some(editor) = &self.editor {
-            editor.update(cx, |editor, cx| editor.set_read_only(true, cx));
+            editor.update(cx, |editor, cx| {
+                editor.lock_read_only(crate::editor::EditorReadOnlyReason::WritersPaused, cx);
+            });
         }
-        toasts::show(
-            toasts::Toast::loading("Finishing saves and capture before quitting…").id("quit"),
-            cx,
-        );
+        toasts::dismiss("quit", cx);
+        if self.meeting_live() {
+            self.hide_windows_for_quit(cx);
+        }
         let services = self.services.clone();
         cx.spawn(async move |this, cx| {
+            // A recording still finalizing at the cap is left to the next launch's recovery.
+            let mut finalized = true;
+            let mut draining = false;
             let result: desktop_runtime::Result<()> = async {
-                // Every started save finishes before the first error stops the quit: dropping
-                // the template save would cancel it, and its failed edits restore only from it.
+                // Every started save finishes before any error (including a summary/chat drain
+                // timeout) stops the quit: dropping the template save would cancel it, and its
+                // failed edits restore only from it.
                 let mut saved = Vec::new();
+                if drain_summaries.is_some() || drain_chat.is_some() {
+                    let drain = futures::future::join(
+                        async move {
+                            if let Some(drain_summaries) = drain_summaries {
+                                drain_summaries.await;
+                            }
+                        },
+                        async move {
+                            if let Some(drain_chat) = drain_chat {
+                                drain_chat.await;
+                            }
+                        },
+                    );
+                    let drain = std::pin::pin!(drain);
+                    let timeout = std::pin::pin!(cx.background_executor().timer(Duration::from_secs(10)));
+                    if matches!(
+                        futures::future::select(drain, timeout).await,
+                        futures::future::Either::Right(_)
+                    ) {
+                        saved.push(Err(ServiceError::Failed(
+                            "Summary generation did not stop in time; retry quitting.".into(),
+                        )));
+                    }
+                }
                 for flush in flush.into_iter().chain(summaries) { saved.push(flush.await.map_err(|_| ServiceError::Closed).and_then(|result| result)); }
                 for flush in notes { saved.push(flush.await); }
                 saved.push(pending.await);
@@ -2004,26 +2355,49 @@ impl ApplicationView {
                     services.playback.send(playback::Command::Pause)?;
                     let update = services.capture.take_update(u64::MAX);
                     if matches!(update.phase, Phase::Loading | Phase::Listening | Phase::Finalizing) {
-                        services.capture.stop()?.await.map_err(|_| ServiceError::Closed)??;
                         let deadline = std::time::Instant::now() + Duration::from_secs(30);
-                        loop {
+                        let stop = services.capture.stop()?;
+                        let cap = std::pin::pin!(cx.background_executor().timer(Duration::from_secs(30)));
+                        match futures::future::select(stop, cap).await {
+                            futures::future::Either::Left((stopped, _)) => stopped.map_err(|_| ServiceError::Closed)??,
+                            futures::future::Either::Right(_) => finalized = false,
+                        }
+                        while finalized {
                             let update = services.capture.take_update(u64::MAX);
                             match update.phase {
                                 Phase::Idle => break,
+                                Phase::Failed if matches!(update.error, Some(ServiceError::Cancelled)) => break,
                                 Phase::Failed => return Err(update.error.unwrap_or(ServiceError::Closed)),
-                                _ if std::time::Instant::now() >= deadline => return Err(ServiceError::Failed("Capture is still finalizing; retry after it completes.".into())),
+                                _ if std::time::Instant::now() >= deadline => finalized = false,
                                 _ => { cx.background_executor().timer(Duration::from_millis(50)).await; }
                             }
                         }
                     }
                 }
+                // The workspace marks a stopped recording only on the native loop's next tick.
+                this.update(cx, |this, cx| {
+                    if let Some(services) = &this.services {
+                        this.meeting_host.tick(services, cx);
+                    }
+                })
+                .map_err(|_| ServiceError::Closed)?;
                 let runtime = this.update(cx, |this, cx| {
-                    if !this.workspace.update(cx, |workspace, cx| workspace.can_close(cx)) {
+                    // The mounted editor's flush finished above; its dirty flag can lag that save.
+                    let mounted = this.editor.as_ref().map(|editor| editor.read(cx).init.session_id.clone());
+                    let can_close = this.workspace.update(cx, |workspace, cx| {
+                        if finalized {
+                            workspace.can_flush_to_close(mounted.as_ref(), cx)
+                        } else {
+                            workspace.can_flush_drafts_to_close(mounted.as_ref(), cx)
+                        }
+                    });
+                    if !can_close {
                         return Err(ServiceError::Failed("Save or restore the title and finish pending work before quitting.".into()));
                     }
                     Ok(this.runtime.clone())
                 }).map_err(|_| ServiceError::Closed)??;
                 let drain = cx.update(|cx| runtime_bridge::drain_before_quit(runtime, cx));
+                draining = true;
                 drain.await
             }.await;
             let _ = this.update(cx, |this, cx| match result {
@@ -2035,8 +2409,28 @@ impl ApplicationView {
                     toasts::dismiss("quit", cx);
                     quit_drained(cx);
                 }
-                Err(error) if this.shutdown_begun() => this.finish_drain(error, cx),
+                Err(error) if draining && !finalized => {
+                    tracing::warn!(%error, "quit before the recording finalized; the next launch recovers it");
+                    this.drain_timed_out = true;
+                    let runtime = this.runtime.clone();
+                    cx.spawn(async move |this, cx| {
+                        if let Err(error) = runtime.shutdown().await {
+                            tracing::warn!(%error, "shutdown drain ended with an error");
+                        }
+                        let _ = this.update(cx, |this, cx| {
+                            if !this.drained {
+                                this.force_quit_after_drain(cx);
+                            }
+                        });
+                    })
+                    .detach();
+                }
+                Err(error) if draining || this.shutdown_begun() => {
+                    this.show_windows_after_quit_stopped(cx);
+                    this.finish_drain(error, cx);
+                }
                 Err(error) => {
+                    this.show_windows_after_quit_stopped(cx);
                     this.closing = false;
                     this.drain_timed_out = false;
                     this.sync_input_blocked(cx);
@@ -2046,7 +2440,21 @@ impl ApplicationView {
                         this.resume_writers(cx);
                     } else if !this.writers_paused {
                         this.background_cancel = desktop_runtime::CancellationToken::new();
-                        if let Some(editor) = &this.editor { editor.update(cx, |editor, cx| editor.set_read_only(false, cx)); }
+                        if let Some(ai) = cx.try_global::<crate::meeting::ai_view::AiViewServices>()
+                        {
+                            ai.ai.resume_chat();
+                        }
+                        if let Some(jobs) = crate::workspace::SummaryJobs::try_global(cx) {
+                            jobs.update(cx, |jobs, cx| jobs.resume_all(cx));
+                        }
+                        if let Some(editor) = &this.editor {
+                            editor.update(cx, |editor, cx| {
+                                editor.unlock_read_only(
+                                    crate::editor::EditorReadOnlyReason::WritersPaused,
+                                    cx,
+                                );
+                            });
+                        }
                         note.update(cx, |note, cx| note.resume_summaries(cx));
                         for window in this.note_windows.values() { let _ = window.update(cx, |view, _, cx| view.resume(cx)); }
                         this.refresh_brief_after_account_or_client(false, cx);
@@ -2326,6 +2734,7 @@ impl Render for ApplicationView {
                 .when(self.has_window_chrome(), |view| {
                     view.child(self.title_bar(window, cx))
                 })
+                .children(self.top_row(window, cx))
                 .child(
                     div()
                         .id("application-content-scope")
@@ -2414,6 +2823,7 @@ impl Render for ApplicationView {
                 )
                 .when(!input_blocked, |view| {
                     view.child(self.trial_dialogs.clone())
+                        .child(self.device_approval.clone())
                 })
                 .into_any_element()
         };
@@ -2526,7 +2936,6 @@ fn interrupted_recovery_toast(
 /// Quits after the drain, starting a requested restart first on macOS, where quitting ends
 /// the process before `main` regains control.
 fn quit_drained(cx: &mut gpui::App) {
-    crate::telemetry::flush(Duration::from_secs(2));
     #[cfg(target_os = "macos")]
     if let Err(error) = crate::platform::windows::run_requested_restart() {
         crate::telemetry::capture_operational_error(
@@ -2538,6 +2947,7 @@ fn quit_drained(cx: &mut gpui::App) {
         );
         tracing::error!(%error, "the app could not relaunch");
     }
+    crate::telemetry::close_sentry(Duration::from_secs(2));
     cx.quit();
 }
 
@@ -2968,6 +3378,591 @@ mod attachment_pause_tests {
         assert!(recovered.is_ok());
 
         let _ = release_tx.send(());
+        let _ = futures::executor::block_on(runtime.shutdown());
+    }
+
+    #[gpui::test]
+    fn pause_writers_pauses_and_drains_active_summary_jobs_without_late_writes(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::sync::Mutex;
+
+        use futures::StreamExt;
+        use serde_json::{Value, json};
+
+        struct PausingSummaryProvider {
+            started: Mutex<Option<mpsc::Sender<CancellationToken>>>,
+        }
+
+        impl crate::meeting::ai::ProviderAdapter for PausingSummaryProvider {
+            fn stream(
+                &self,
+                request: crate::meeting::ai::Request,
+            ) -> BoxFuture<
+                'static,
+                desktop_runtime::Result<
+                    futures::stream::BoxStream<
+                        'static,
+                        desktop_runtime::Result<crate::meeting::ai::ProviderEvent>,
+                    >,
+                >,
+            > {
+                let cancel = request.cancellation.clone();
+                if let Some(tx) = self.started.lock().unwrap().take() {
+                    let _ = tx.send(cancel.clone());
+                }
+                Box::pin(async move {
+                    let stream = futures::stream::once(async move {
+                        cancel.cancelled().await;
+                        Ok(crate::meeting::ai::ProviderEvent::Text(
+                            "# Late summary that must never save".into(),
+                        ))
+                    })
+                    .boxed();
+                    Ok(stream)
+                })
+            }
+        }
+
+        let PauseTestApp {
+            _profile,
+            runtime,
+            session_id,
+            app_entity,
+            ..
+        } = start_pause_test_app(cx);
+
+        let sql = |query: &'static str, params: Vec<Value>| {
+            let runtime = runtime.clone();
+            futures::executor::block_on(
+                runtime
+                    .submit(move |services| async move {
+                        services
+                            .executor
+                            .execute(query.into(), params)
+                            .await
+                            .map_err(|e| ServiceError::Failed(e.to_string().into()))
+                    })
+                    .unwrap()
+                    .receive(),
+            )
+            .unwrap()
+        };
+        let transcript = json!(
+            "We agreed to ship the pricing page next week after legal review. "
+                .repeat(4)
+                .split_whitespace()
+                .enumerate()
+                .map(|(index, word)| {
+                    json!({
+                        "id": format!("w-{index}"),
+                        "text": word,
+                        "start_ms": index as i64 * 100,
+                        "end_ms": index as i64 * 100 + 80,
+                        "channel": 0,
+                    })
+                })
+                .collect::<Vec<_>>()
+        )
+        .to_string();
+        let empty_body = json!({"type": "doc", "content": []}).to_string();
+        sql(
+            "INSERT OR REPLACE INTO app_settings(id,value_json) VALUES ('current_llm_provider','\"openai\"'),('current_llm_model','\"gpt-5\"')",
+            vec![],
+        );
+        sql(
+            "INSERT INTO transcripts(id,session_id,words_json) VALUES ('t-pause', ?, ?)",
+            vec![json!(&session_id), json!(transcript)],
+        );
+        sql(
+            "INSERT INTO session_documents(id,session_id,kind,template_id,title,body_format,body) VALUES ('d-pause', ?, 'summary', '', 'Summary', 'prosemirror_json', ?)",
+            vec![json!(&session_id), json!(empty_body)],
+        );
+
+        let (started_tx, started_rx) = mpsc::channel::<CancellationToken>();
+        let provider: Arc<dyn crate::meeting::ai::ProviderAdapter> =
+            Arc::new(PausingSummaryProvider {
+                started: Mutex::new(Some(started_tx)),
+            });
+        let ai = Arc::new(
+            crate::meeting::ai::AiServices::new(
+                runtime.clone(),
+                Arc::new(move |_| {
+                    let provider = provider.clone();
+                    Box::pin(async move { Ok(provider) })
+                }),
+                Arc::new(|_, _, _| Box::pin(async { Ok(Value::Null) })),
+                Arc::new(|_| false),
+            )
+            .unwrap(),
+        );
+        cx.update(|cx| {
+            cx.set_global(crate::meeting::ai_view::AiViewServices {
+                ai,
+                context: crate::meeting::context::resolver(runtime.clone()),
+                approvals: crate::meeting::tools::Approvals::default(),
+            });
+            let jobs = crate::workspace::SummaryJobs::global(cx);
+            jobs.update(cx, |jobs, cx| {
+                assert!(jobs.start_manual_for_test(
+                    runtime.clone(),
+                    session_id.clone(),
+                    Some(desktop_runtime::DocumentId("d-pause".into())),
+                    cx,
+                ));
+            });
+        });
+
+        let token = {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                cx.executor().advance_clock(Duration::from_millis(5));
+                cx.run_until_parked();
+                if let Ok(token) = started_rx.try_recv() {
+                    break token;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "summary provider should start streaming"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        let pause = cx.update(|cx| app_entity.update(cx, |app, cx| app.pause_writers(cx)));
+        let (pause_done_tx, mut pause_done_rx) = oneshot::channel();
+        cx.spawn(async move |_| {
+            let _ = pause_done_tx.send(pause.await);
+        })
+        .detach();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let pause_result = loop {
+            cx.executor().advance_clock(Duration::from_millis(5));
+            cx.run_until_parked();
+            if let Some(result) = pause_done_rx.try_recv().unwrap() {
+                break result;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "pause_writers should cancel and drain the active summary job"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        pause_result.unwrap();
+
+        assert!(token.is_cancelled());
+        cx.update(|cx| {
+            let jobs = crate::workspace::SummaryJobs::global(cx);
+            assert!(jobs.read(cx).is_paused());
+            assert!(!jobs.read(cx).has_job(&session_id));
+            jobs.update(cx, |jobs, cx| {
+                assert!(
+                    !jobs.start_manual_for_test(
+                        runtime.clone(),
+                        session_id.clone(),
+                        Some(desktop_runtime::DocumentId("d-pause".into())),
+                        cx,
+                    ),
+                    "new summary jobs must be refused while writers are paused"
+                );
+            });
+        });
+        let rows = sql(
+            "SELECT body FROM session_documents WHERE id = 'd-pause'",
+            vec![],
+        );
+        assert_eq!(rows[0]["body"].as_str(), Some(empty_body.as_str()));
+
+        // Resuming writers unpauses SummaryJobs so future summary runs can start again.
+        cx.update(|cx| app_entity.update(cx, |app, cx| app.resume_writers(cx)));
+        cx.read(|cx| {
+            let jobs = crate::workspace::SummaryJobs::try_global(cx).unwrap();
+            assert!(!jobs.read(cx).is_paused());
+        });
+
+        let _ = futures::executor::block_on(runtime.shutdown());
+    }
+
+    #[gpui::test]
+    fn pause_writers_during_streaming_brief_rolls_back_partial_preview_and_keeps_brief_retryable(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let PauseTestApp {
+            _profile,
+            runtime,
+            session_id,
+            app_entity,
+            ..
+        } = start_pause_test_app(cx);
+
+        cx.update(|cx| {
+            crate::workspace::NoteView::install_pausing_brief_provider(&runtime, cx);
+            let workspace = app_entity.read(cx).workspace.clone();
+            workspace.update(cx, |workspace, cx| {
+                workspace.open_session(session_id.clone(), cx);
+            });
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let memo = loop {
+            cx.executor().advance_clock(Duration::from_millis(5));
+            cx.run_until_parked();
+            let ready = cx.read(|cx| {
+                let app = app_entity.read(cx);
+                app.editor
+                    .as_ref()
+                    .filter(|editor| {
+                        editor.read(cx).init.session_id == session_id
+                            && editor.read(cx).is_pristine()
+                    })
+                    .cloned()
+            });
+            if let Some(editor) = ready {
+                break editor;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for main window memo editor"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+
+        let note = cx.read(|cx| app_entity.read(cx).workspace.read(cx).note().clone());
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !cx.read(|cx| note.read(cx).brief_loaded_for_test()) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for the note's model and brief"
+            );
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        cx.update(|cx| note.update(cx, |note, cx| note.start_test_brief(cx)));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while cx.read(|cx| memo.read(cx).is_pristine()) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for partial brief preview to stream"
+            );
+            cx.executor().advance_clock(Duration::from_millis(5));
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let pause = cx.update(|cx| app_entity.update(cx, |app, cx| app.pause_writers(cx)));
+        let (pause_done_tx, mut pause_done_rx) = oneshot::channel();
+        cx.spawn(async move |_| {
+            let _ = pause_done_tx.send(pause.await);
+        })
+        .detach();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let pause_result = loop {
+            cx.executor().advance_clock(Duration::from_millis(5));
+            cx.run_until_parked();
+            if let Some(result) = pause_done_rx.try_recv().unwrap() {
+                break result;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for pause_writers during streaming brief"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        pause_result.unwrap();
+
+        cx.read(|cx| {
+            let editor = memo.read(cx);
+            assert!(editor.is_pristine());
+            assert!(!editor.is_dirty());
+            assert!(
+                editor.has_read_only_reason(crate::editor::EditorReadOnlyReason::WritersPaused)
+            );
+            assert!(
+                !editor.has_read_only_reason(crate::editor::EditorReadOnlyReason::BriefGenerating)
+            );
+        });
+        let persisted = futures::executor::block_on(
+            runtime
+                .open_session(session_id.clone(), CancellationToken::new())
+                .unwrap()
+                .receive(),
+        )
+        .unwrap();
+        assert!(!persisted.note.unwrap().body.contains("Confirm pricing"));
+
+        cx.update(|cx| app_entity.update(cx, |app, cx| app.resume_writers(cx)));
+        cx.read(|cx| {
+            assert!(memo.read(cx).is_pristine());
+            assert!(!memo.read(cx).is_read_only());
+            assert!(note.read(cx).brief_available_for_test(cx));
+        });
+
+        // Retrying after resume completes the brief and persists it to SQLite.
+        cx.update(|cx| note.update(cx, |note, cx| note.create_brief_for_test(cx)));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            cx.executor().advance_clock(Duration::from_millis(5));
+            cx.run_until_parked();
+            let done = cx.read(|cx| {
+                !note.read(cx).brief_generating_for_test()
+                    && memo
+                        .read(cx)
+                        .document_body()
+                        .unwrap_or_default()
+                        .contains("Confirm final pricing")
+            });
+            if done {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for retried brief to complete after resume"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let flush = cx.update(|cx| memo.update(cx, |editor, _| editor.flush()));
+        futures::executor::block_on(flush).unwrap().unwrap();
+        let saved = futures::executor::block_on(
+            runtime
+                .open_session(session_id, CancellationToken::new())
+                .unwrap()
+                .receive(),
+        )
+        .unwrap();
+        assert!(saved.note.unwrap().body.contains("Confirm final pricing"));
+
+        let _ = futures::executor::block_on(runtime.shutdown());
+    }
+
+    #[gpui::test]
+    fn pause_writers_cancels_and_gates_chat_writes_with_queued_summary(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::sync::Mutex;
+
+        use futures::StreamExt;
+        use serde_json::{Value, json};
+
+        struct GatedChatProvider {
+            started: Mutex<Option<mpsc::Sender<CancellationToken>>>,
+            release: Mutex<Option<oneshot::Receiver<()>>>,
+        }
+
+        impl crate::meeting::ai::ProviderAdapter for GatedChatProvider {
+            fn stream(
+                &self,
+                request: crate::meeting::ai::Request,
+            ) -> BoxFuture<
+                'static,
+                desktop_runtime::Result<
+                    futures::stream::BoxStream<
+                        'static,
+                        desktop_runtime::Result<crate::meeting::ai::ProviderEvent>,
+                    >,
+                >,
+            > {
+                let cancel = request.cancellation.clone();
+                if let Some(tx) = self.started.lock().unwrap().take() {
+                    let _ = tx.send(cancel);
+                }
+                let release = self.release.lock().unwrap().take();
+                Box::pin(async move {
+                    let stream = futures::stream::once(async move {
+                        if let Some(release) = release {
+                            let _ = release.await;
+                        }
+                        Ok(crate::meeting::ai::ProviderEvent::Text(
+                            "Late chat reply that must never persist while paused".into(),
+                        ))
+                    })
+                    .boxed();
+                    Ok(stream)
+                })
+            }
+        }
+
+        let PauseTestApp {
+            _profile,
+            runtime,
+            session_id,
+            app_entity,
+            ..
+        } = start_pause_test_app(cx);
+
+        let sql = |query: &'static str, params: Vec<Value>| {
+            let runtime = runtime.clone();
+            futures::executor::block_on(
+                runtime
+                    .submit(move |services| async move {
+                        services
+                            .executor
+                            .execute(query.into(), params)
+                            .await
+                            .map_err(|e| ServiceError::Failed(e.to_string().into()))
+                    })
+                    .unwrap()
+                    .receive(),
+            )
+            .unwrap()
+        };
+        let transcript = json!(
+            "We agreed to ship the pricing page next week after legal review. "
+                .repeat(4)
+                .split_whitespace()
+                .enumerate()
+                .map(|(index, word)| {
+                    json!({
+                        "id": format!("w-{index}"),
+                        "text": word,
+                        "start_ms": index as i64 * 100,
+                        "end_ms": index as i64 * 100 + 80,
+                        "channel": 0,
+                    })
+                })
+                .collect::<Vec<_>>()
+        )
+        .to_string();
+        let empty_body = json!({"type": "doc", "content": []}).to_string();
+        sql(
+            "INSERT OR REPLACE INTO app_settings(id,value_json) VALUES ('current_llm_provider','\"openai\"'),('current_llm_model','\"gpt-5\"')",
+            vec![],
+        );
+        sql(
+            "INSERT INTO transcripts(id,session_id,words_json) VALUES ('t-chat-pause', ?, ?)",
+            vec![json!(&session_id), json!(transcript)],
+        );
+        sql(
+            "INSERT INTO session_documents(id,session_id,kind,template_id,title,body_format,body) VALUES ('d-chat-pause', ?, 'summary', '', 'Summary', 'prosemirror_json', ?)",
+            vec![json!(&session_id), json!(empty_body)],
+        );
+
+        let (started_tx, started_rx) = mpsc::channel::<CancellationToken>();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let provider: Arc<dyn crate::meeting::ai::ProviderAdapter> = Arc::new(GatedChatProvider {
+            started: Mutex::new(Some(started_tx)),
+            release: Mutex::new(Some(release_rx)),
+        });
+        let ai = Arc::new(
+            crate::meeting::ai::AiServices::new(
+                runtime.clone(),
+                Arc::new(move |_| {
+                    let provider = provider.clone();
+                    Box::pin(async move { Ok(provider) })
+                }),
+                Arc::new(|_, _, _| Box::pin(async { Ok(Value::Null) })),
+                Arc::new(|_| false),
+            )
+            .unwrap(),
+        );
+        let chat = ai
+            .chat(session_id.clone(), session_id.0.clone())
+            .expect("chat session");
+        let chat_reply = chat
+            .queue_send(
+                crate::meeting::ai::Message {
+                    id: "u-pause-1".into(),
+                    role: crate::meeting::ai::Role::User,
+                    parts: vec![crate::meeting::ai::Part::Text {
+                        text: "Summarize pricing".into(),
+                    }],
+                },
+                Vec::new(),
+                None,
+                Arc::new(|_| {}),
+            )
+            .expect("queue chat");
+        let chat_cancel = started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("chat provider should start streaming");
+
+        // Queue a summary behind the active chat turn on the shared serial AI worker.
+        cx.update(|cx| {
+            cx.set_global(crate::meeting::ai_view::AiViewServices {
+                ai: ai.clone(),
+                context: crate::meeting::context::resolver(runtime.clone()),
+                approvals: crate::meeting::tools::Approvals::default(),
+            });
+            let jobs = crate::workspace::SummaryJobs::global(cx);
+            jobs.update(cx, |jobs, cx| {
+                assert!(jobs.start_manual_for_test(
+                    runtime.clone(),
+                    session_id.clone(),
+                    Some(desktop_runtime::DocumentId("d-chat-pause".into())),
+                    cx,
+                ));
+            });
+        });
+
+        // `pause_writers` cancels the streaming chat, drains promptly without waiting for the
+        // queued summary, and prevents any late assistant reply from saving to SQLite.
+        let pause = cx.update(|cx| app_entity.update(cx, |app, cx| app.pause_writers(cx)));
+        let (pause_done_tx, mut pause_done_rx) = oneshot::channel();
+        cx.spawn(async move |_| {
+            let _ = pause_done_tx.send(pause.await);
+        })
+        .detach();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let pause_result = loop {
+            cx.executor().advance_clock(Duration::from_millis(5));
+            cx.run_until_parked();
+            if let Some(result) = pause_done_rx.try_recv().unwrap() {
+                break result;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "pause_writers should cancel active chat and drain without stalling on queued summary"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        pause_result.unwrap();
+        assert!(chat_cancel.is_cancelled());
+
+        // New chat sends are rejected while paused, and releasing the stale stream never writes.
+        assert!(matches!(
+            chat.queue_send(
+                crate::meeting::ai::Message {
+                    id: "u-pause-2".into(),
+                    role: crate::meeting::ai::Role::User,
+                    parts: vec![crate::meeting::ai::Part::Text {
+                        text: "Blocked while paused".into(),
+                    }],
+                },
+                Vec::new(),
+                None,
+                Arc::new(|_| {}),
+            ),
+            Err(ServiceError::Busy)
+        ));
+        let _ = release_tx.send(());
+        let reply_result = futures::executor::block_on(chat_reply).unwrap();
+        assert!(matches!(reply_result, Err(ServiceError::Cancelled)));
+        let assistant_rows = sql(
+            "SELECT id FROM chat_messages WHERE chat_group_id = ? AND role = 'assistant'",
+            vec![json!(&session_id)],
+        );
+        assert!(
+            assistant_rows.is_empty(),
+            "paused chat stream must never persist an assistant message after pause_writers"
+        );
+
+        // Resuming writers re-enables chat persistence.
+        cx.update(|cx| app_entity.update(cx, |app, cx| app.resume_writers(cx)));
+        let resumed_reply = chat
+            .queue_send(
+                crate::meeting::ai::Message {
+                    id: "u-pause-3".into(),
+                    role: crate::meeting::ai::Role::User,
+                    parts: vec![crate::meeting::ai::Part::Text {
+                        text: "After resume".into(),
+                    }],
+                },
+                Vec::new(),
+                None,
+                Arc::new(|_| {}),
+            )
+            .expect("chat should accept sends after resume_writers");
+        assert!(futures::executor::block_on(resumed_reply).unwrap().is_ok());
+
         let _ = futures::executor::block_on(runtime.shutdown());
     }
 }

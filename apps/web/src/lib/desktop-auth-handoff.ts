@@ -3,6 +3,11 @@ import type { AuthSignInMethod } from "@/lib/auth-last-sign-in-method";
 
 import { useMountEffect } from "../hooks/useMountEffect.ts";
 import { storeDesktopAuthHandoff } from "./auth-route-privacy.ts";
+import {
+  DOWNLOAD_ATTRIBUTION_KEYS,
+  type DownloadAttribution,
+  forgetDownloadAttribution,
+} from "./download-attribution.ts";
 
 const autoOpenAttempts = new WeakMap<Document, Set<string>>();
 
@@ -13,12 +18,34 @@ export function resolveDesktopAuthCallbackMethod(
   return requestedMethod ?? rememberedMethod ?? undefined;
 }
 
+export function buildDesktopAuthCodeDeeplink(
+  scheme: DesktopScheme,
+  code: string,
+  method?: AuthSignInMethod,
+  desktopState?: string,
+  country?: string | null,
+  attribution?: DownloadAttribution | null,
+) {
+  const params = new URLSearchParams({ code });
+  if (method) params.set("method", method);
+  if (desktopState) params.set("state", desktopState);
+  if (country) params.set("country", country);
+  for (const [key, value] of Object.entries(attribution ?? {})) {
+    if (value) params.set(key, value);
+  }
+  return `${scheme}://auth/callback?${params.toString()}`;
+}
+
+// Legacy handoff for app builds that predate the code exchange (desktop 2.0.7 and mobile
+// 0.1.11 are the latest such releases). Remove it, and require code_challenge for
+// flow=desktop, on 2027-03-15 (FAS-161).
 export function buildDesktopAuthDeeplink(
   scheme: DesktopScheme,
   accessToken: string | undefined,
   refreshToken: string | undefined,
   method?: AuthSignInMethod,
   desktopState?: string,
+  country?: string | null,
 ) {
   if (!accessToken || !refreshToken) {
     return null;
@@ -32,6 +59,7 @@ export function buildDesktopAuthDeeplink(
     params.set("method", method);
   }
   if (desktopState) params.set("state", desktopState);
+  if (country) params.set("country", country);
   return `${scheme}://auth/callback?${params.toString()}`;
 }
 
@@ -41,6 +69,7 @@ export function buildDesktopAuthCallbackPath(
   scheme?: DesktopScheme,
   method?: AuthSignInMethod,
   desktopState?: string,
+  codeChallenge?: string,
 ) {
   storeDesktopAuthHandoff(accessToken, refreshToken, Date.now(), desktopState);
   const params = new URLSearchParams({
@@ -54,6 +83,7 @@ export function buildDesktopAuthCallbackPath(
     params.set("method", method);
   }
   if (desktopState) params.set("desktop_state", desktopState);
+  if (codeChallenge) params.set("code_challenge", codeChallenge);
   return `/callback/auth?${params.toString()}`;
 }
 
@@ -82,6 +112,10 @@ export function useDesktopAppAutoOpen(deeplink: string) {
 
     attempts.add(deeplink);
     attemptDesktopAppOpen(deeplink);
+    const params = new URL(deeplink).searchParams;
+    if (DOWNLOAD_ATTRIBUTION_KEYS.some((key) => params.has(key))) {
+      forgetDownloadAttribution();
+    }
   });
 }
 

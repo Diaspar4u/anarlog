@@ -19,8 +19,10 @@ import {
   checkAiDataSharingConsent,
   getPrivacyPreferences,
   subscribePrivacyPreferences,
+  usageDataHeaders,
 } from "@/settings/privacy-store";
 import { readProviderConfig, readProviderKey } from "@/settings/providers";
+import { ON_DEVICE_TRANSCRIPTION_PROVIDER } from "@/settings/providers-model";
 import { supportsLiveTranscription } from "@/settings/transcription-mode";
 
 import { clearTranscriptionContinuationStatement } from "./audio-catalog-model";
@@ -117,6 +119,8 @@ SET metadata_json = json_remove(
 ), updated_at = ?
 WHERE id = ? AND session_id = ? AND source_type = 'session_audio'
   AND source_id = 'primary' AND deleted_at IS NULL
+  -- A live stream covers only its own capture, not audio recorded without transcription.
+  AND COALESCE(json_extract(CASE WHEN json_valid(metadata_json) THEN metadata_json ELSE '{}' END, '$.untranscribed_audio'), 0) <> 1
 `;
 
 type NativeWebSocketConstructor = new (
@@ -210,6 +214,10 @@ export class SessionLiveTranscription {
       );
       this.provider = provider.provider;
       this.model = provider.model;
+      if (provider.provider === ON_DEVICE_TRANSCRIPTION_PROVIDER) {
+        this.fallBack();
+        return;
+      }
       const { consented, recipient } = await checkAiDataSharingConsent(
         "stt",
         provider,
@@ -361,6 +369,7 @@ export class SessionLiveTranscription {
         return;
       }
       this.updateBilling(token);
+      const usageData = await usageDataHeaders();
       if (this.stopping || this.connectAbort.signal.aborted) return;
 
       const Socket = WebSocket as unknown as NativeWebSocketConstructor;
@@ -368,7 +377,7 @@ export class SessionLiveTranscription {
         liveUrl(sampleRate, channels, preferences),
         null,
         {
-          headers: { Authorization: `Bearer ${token}` },
+          headers: { Authorization: `Bearer ${token}`, ...usageData },
         },
       );
       socket.binaryType = "arraybuffer";

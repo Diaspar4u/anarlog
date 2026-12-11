@@ -23,11 +23,11 @@ use crate::ui::{
 
 use super::{
     controls,
-    settings::{self, Snapshot},
+    settings::{self, Setting, Snapshot},
 };
 use crate::ui::a11y::Accessible;
 
-const GENERAL_SETTINGS_KEYS: &[&str] = &[
+pub(crate) const GENERAL_SETTINGS_KEYS: &[&str] = &[
     "autostart",
     "automatic_updates",
     "auto_join_scheduled_meetings",
@@ -87,6 +87,8 @@ pub struct PreferencesView {
     snapshot: Option<Arc<Snapshot>>,
     desired: BTreeMap<String, Value>,
     saving: BTreeSet<String>,
+    /// Saves confirmed after the watch took the rows it is decoding, which those rows predate.
+    confirmed: BTreeMap<String, Setting>,
     pub(super) menu: Option<&'static str>,
     pub(super) menu_search: Entity<TextInput>,
     pub(super) dictionary_input: Entity<TextInput>,
@@ -108,14 +110,19 @@ pub struct PreferencesView {
     pub(super) dictation_copied: Option<SharedString>,
     pub(super) ticket: super::ticket::Ticket,
     camera_state: Option<CameraWatermarkState>,
+    /// Bumped by each camera state load, so a refresh from a superseded load is dropped.
+    camera_load: u64,
     camera_adding: bool,
     camera_error: Option<String>,
+    /// Sections whose Advanced group is expanded.
+    advanced: BTreeSet<&'static str>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl EventEmitter<ServiceError> for PreferencesView {}
 impl EventEmitter<super::PlanRequired> for PreferencesView {}
 impl EventEmitter<super::OpenSettingsPage> for PreferencesView {}
+impl EventEmitter<super::RestartToUpdate> for PreferencesView {}
 
 impl PreferencesView {
     pub fn new(
@@ -177,6 +184,7 @@ impl PreferencesView {
             spoken_subscription,
             ticket_subscription,
             locale_subscription,
+            cx.observe_global::<crate::contracts::ReadyUpdate>(|_, cx| cx.notify()),
         ];
         if let Some(status) = crate::dictation::DictationStatus::global(cx) {
             subscriptions.push(cx.observe(&status, |_, _, cx| cx.notify()));
@@ -195,9 +203,11 @@ impl PreferencesView {
             runtime,
             storage_locations,
             section: "app",
+            advanced: BTreeSet::new(),
             snapshot: None,
             desired: BTreeMap::new(),
             saving: BTreeSet::new(),
+            confirmed: BTreeMap::new(),
             menu: None,
             menu_search,
             dictionary_input,
@@ -218,6 +228,7 @@ impl PreferencesView {
             dictation_copied: None,
             ticket,
             camera_state: None,
+            camera_load: 0,
             camera_adding: false,
             camera_error: None,
             _subscriptions: subscriptions,
@@ -257,6 +268,9 @@ impl PreferencesView {
                     break;
                 }
                 let rows = watch.snapshots.borrow_and_update().rows.clone();
+                if this.update(cx, |this, _| this.confirmed.clear()).is_err() {
+                    break;
+                }
                 let decoded = cx
                     .background_executor()
                     .spawn(async move { settings::decode(&rows).map(Arc::new) })
@@ -266,7 +280,10 @@ impl PreferencesView {
                 }
                 if this
                     .update(cx, |this, cx| match decoded {
-                        Ok(snapshot) => {
+                        Ok(mut snapshot) => {
+                            for (key, setting) in std::mem::take(&mut this.confirmed) {
+                                Arc::make_mut(&mut snapshot).insert(key, setting);
+                            }
                             this.status = None;
                             this.snapshot = Some(snapshot);
                             cx.notify();
@@ -330,7 +347,12 @@ impl PreferencesView {
     }
 
     pub fn writable(&self, key: &str) -> bool {
-        self.loaded() && settings::write_gate(key).is_none()
+        settings::write_gate(key).is_none()
+            && self.snapshot.as_ref().is_some_and(|snapshot| {
+                snapshot
+                    .get(key)
+                    .is_none_or(|setting| setting.source != "Managed")
+            })
     }
 
     pub fn set(&mut self, key: &str, value: Value, cx: &mut Context<Self>) {
@@ -419,6 +441,7 @@ impl PreferencesView {
                                 );
                             }
                         }
+                        this.confirmed.insert(key.clone(), setting.clone());
                         if let Some(snapshot) = &mut this.snapshot {
                             Arc::make_mut(snapshot).insert(key.clone(), setting);
                         }
@@ -453,6 +476,9 @@ impl PreferencesView {
                     }
                     Err(error) => {
                         this.desired.remove(&key);
+                        if key == "lock_app" {
+                            crate::application::lock::save_failed(&value, cx);
+                        }
                         if key == "ai_language" {
                             crate::i18n::set_locale(&this.text("ai_language"), cx);
                         }
@@ -463,6 +489,37 @@ impl PreferencesView {
             });
         })
         .detach();
+    }
+
+    /// Expands `section`'s Advanced group, as a settings search naming a row in it does.
+    pub fn open_advanced(&mut self, section: &'static str, cx: &mut Context<Self>) {
+        if self.advanced.insert(section) {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn advanced_open(&self) -> bool {
+        self.advanced.contains(self.section)
+    }
+
+    /// The toggle for the current section's collapsed Advanced group.
+    pub(super) fn advanced_toggle(&self, colors: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let section = self.section;
+        let label = crate::i18n::t_resolved("Advanced", cx);
+        controls::disclosure(
+            SharedString::from(format!("advanced-{section}")),
+            label.text,
+            self.advanced_open(),
+            colors,
+            cx.listener(move |this, _, _, cx| {
+                if !this.advanced.remove(section) {
+                    this.advanced.insert(section);
+                }
+                cx.notify();
+            }),
+        )
+        .a11y_language(label.locale)
+        .into_any_element()
     }
 
     pub fn select(&mut self, section: &'static str, cx: &mut Context<Self>) {
@@ -525,6 +582,8 @@ impl PreferencesView {
     }
 
     fn load_camera_state(&mut self, cx: &mut Context<Self>) {
+        self.camera_load += 1;
+        let load = self.camera_load;
         let Some(camera) = crate::meeting::camera::CameraService::installed(cx) else {
             self.camera_state = None;
             return;
@@ -540,8 +599,10 @@ impl PreferencesView {
         cx.spawn(async move |this, cx| {
             if let Ok(state) = reply.receive().await {
                 let _ = this.update(cx, |this, cx| {
-                    this.camera_state = Some(state);
-                    cx.notify();
+                    if this.camera_load == load {
+                        this.camera_state = Some(state);
+                        cx.notify();
+                    }
                 });
             }
         })
@@ -895,7 +956,9 @@ impl PreferencesView {
                     this.set("lock_app", Value::Bool(next), cx);
                     // Shipping locks as soon as the lock is turned on.
                     if next {
-                        crate::application::lock::lock_app(cx);
+                        crate::application::lock::turn_on(cx);
+                    } else {
+                        crate::application::lock::cancel_turn_on(cx);
                     }
                 }
                 cx.notify();
@@ -1197,7 +1260,6 @@ impl Render for PreferencesView {
         let colors = theme(window);
         let page = match self.section {
             "app" => self.general(window, cx),
-            "appearance" => self.appearance(window, cx),
             "notifications" => self.notifications(window, cx),
             "meetings" => div()
                 .flex()

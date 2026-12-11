@@ -712,6 +712,7 @@ async fn calendar_reconcile_distinguishes_total_failure_from_partial_sync() {
         status: "success".into(),
         return_to: Some("calendar".into()),
         disconnected_connection_id: None,
+        state: None,
     };
     let error = service
         .reconcile(&runtime, callback(), CancellationToken::new())
@@ -930,6 +931,7 @@ async fn calendar_reconcile_retires_replaced_connection_events_and_preserves_ver
         status: "success".into(),
         return_to: Some("calendar".into()),
         disconnected_connection_id: None,
+        state: None,
     };
 
     // Pass 1: same-mailbox replacement retires `outlook-old`, preserves enabled calendars on
@@ -1406,6 +1408,7 @@ async fn calendar_reconnect_recovers_persisted_selections_after_restart_and_clea
         status: "success".into(),
         return_to: Some("calendar".into()),
         disconnected_connection_id: None,
+        state: None,
     };
     service_after_restart
         .reconcile(&runtime, callback(), CancellationToken::new())
@@ -1492,6 +1495,7 @@ async fn calendar_reconnect_recovers_persisted_selections_after_restart_and_clea
                 status: "success".into(),
                 return_to: Some("calendar".into()),
                 disconnected_connection_id: Some("outlook-new".into()),
+                state: None,
             },
             CancellationToken::new(),
         )
@@ -1622,6 +1626,7 @@ async fn calendar_filed_meeting_note_stays_linked_and_unfilable_after_same_mailb
                 status: "success".into(),
                 return_to: Some("calendar".into()),
                 disconnected_connection_id: None,
+                state: None,
             },
             CancellationToken::new(),
         )
@@ -1785,6 +1790,7 @@ async fn calendar_web_portal_disconnect_does_not_restore_selections_after_restar
                 status: "success".into(),
                 return_to: Some("calendar".into()),
                 disconnected_connection_id: None,
+                state: None,
             },
             CancellationToken::new(),
         )
@@ -2186,6 +2192,110 @@ async fn calendar_refresh_rejects_stale_response_after_calendar_moves_to_replace
 
     server.join().unwrap();
     runtime.shutdown().await.unwrap();
+}
+
+/// Onboarding's on-device choice leaves a signed-out profile with models that record and
+/// summarize. It never replaces a choice made after it read the rows (signing in applies the
+/// account's models) or one managed settings lock, and it fails rather than claim success.
+#[tokio::test]
+async fn onboarding_on_device_choice_saves_apple_speech_and_intelligence_unless_managed() {
+    use crate::product::onboarding;
+    async fn choices(runtime: &RuntimeHandle) -> [String; 4] {
+        let preferences = crate::meeting::config::preferences(runtime).await.unwrap();
+        [
+            "current_stt_provider",
+            "current_stt_model",
+            "current_llm_provider",
+            "current_llm_model",
+        ]
+        .map(|key| preferences.text(key))
+    }
+    async fn insert(
+        runtime: &RuntimeHandle,
+        tables: &'static [&'static str],
+        id: &'static str,
+        value: &'static str,
+    ) {
+        runtime
+            .submit(move |services| async move {
+                for table in tables {
+                    services
+                        .executor
+                        .execute(
+                            format!(
+                                "INSERT OR REPLACE INTO {table} (id, value_json) VALUES (?, ?)"
+                            ),
+                            vec![json!(id), json!(value)],
+                        )
+                        .await
+                        .map_err(super::failure)?;
+                }
+                Ok(())
+            })
+            .unwrap()
+            .receive()
+            .await
+            .unwrap();
+    }
+    let root = tempfile::tempdir().unwrap();
+    let fresh = runtime(root.path()).await;
+    // An account signed in once the rows are read: its models apply, nothing is written.
+    assert!(!onboarding::use_on_device(&fresh, || true).await.unwrap());
+    assert_eq!(choices(&fresh).await, ["", "", "", ""]);
+    // Models written after the read, before the identity shows: they stand and it fails.
+    let hosted = onboarding::use_on_device(&fresh, || {
+        futures::executor::block_on(insert(
+            &fresh,
+            &["app_settings"],
+            "current_llm_provider",
+            "\"anarlog\"",
+        ));
+        false
+    })
+    .await;
+    assert!(hosted.is_err());
+    assert_eq!(choices(&fresh).await, ["", "", "anarlog", ""]);
+    assert!(onboarding::use_on_device(&fresh, || false).await.unwrap());
+    assert_eq!(
+        choices(&fresh).await,
+        [
+            "apple_speech",
+            "apple-speech",
+            "apple_foundation",
+            "System Language Model"
+        ]
+    );
+    fresh.shutdown().await.unwrap();
+
+    let root = tempfile::tempdir().unwrap();
+    let managed = runtime(root.path()).await;
+    insert(
+        &managed,
+        &["app_settings", "managed_app_settings"],
+        "current_llm_provider",
+        "\"ollama\"",
+    )
+    .await;
+    assert!(onboarding::use_on_device(&managed, || false).await.is_err());
+    assert_eq!(choices(&managed).await, ["", "", "ollama", ""]);
+    managed.shutdown().await.unwrap();
+
+    let root = tempfile::tempdir().unwrap();
+    let disabled = runtime(root.path()).await;
+    insert(
+        &disabled,
+        &["app_settings"],
+        "intelligence_disabled",
+        "true",
+    )
+    .await;
+    assert!(
+        onboarding::use_on_device(&disabled, || false)
+            .await
+            .is_err()
+    );
+    assert_eq!(choices(&disabled).await, ["", "", "", ""]);
+    disabled.shutdown().await.unwrap();
 }
 
 async fn runtime(root: &std::path::Path) -> RuntimeHandle {

@@ -28,39 +28,68 @@ use super::{
 };
 use crate::ui::a11y::Accessible;
 
+mod antigravity;
+
 impl gpui::Global for ProviderServices {}
 
 /// Shipping's `BillingProvider` runs `configurePaidSettings` each time the account turns paid,
 /// including when the plan loads at launch: a missing transcription provider becomes Anarlog's
 /// hosted model and a missing or unusable language model becomes Anarlog's "Auto". The
 /// choices are saved, so meetings, summaries, chat and the provider notices all use them.
-pub fn configure_when_paid(services: ProviderServices, cx: &mut gpui::App) -> Subscription {
+/// An EU account (FAS-78) is asked where its meetings are processed instead; `os_in_eu` is
+/// this computer's region signal, and a sign-in from an EU IP country counts too.
+pub fn configure_when_paid(
+    services: ProviderServices,
+    os_in_eu: bool,
+    cx: &mut gpui::App,
+) -> Subscription {
     // Unpaid until the plan loads, like shipping's pending claims.
     let mut paid = false;
     let mut check = move |cx: &mut gpui::App| {
         let now = super::account::is_paid(cx);
-        if now && !paid {
-            let services = services.clone();
-            // The API key lookup needs Tokio, so the whole check runs as a runtime job.
-            match services
-                .runtime
-                .clone()
-                .service(move |_| async move { configure_paid(&services).await })
-            {
-                Ok(reply) => cx
-                    .spawn(async move |_| {
-                        if let Err(error) = reply.receive().await {
-                            tracing::warn!(%error, "paid AI defaults were not saved");
-                        }
-                    })
-                    .detach(),
-                Err(error) => tracing::warn!(%error, "paid AI defaults were not saved"),
-            }
+        if now
+            && !paid
+            && let Some(user) = cx
+                .try_global::<super::account::Account>()
+                .and_then(|account| account.user.clone())
+        {
+            let in_eu = os_in_eu
+                || cx
+                    .try_global::<super::processing::SignedInFromEu>()
+                    .is_some_and(|signed_in| signed_in.0);
+            configure(services.clone(), user.id, in_eu, cx);
         }
         paid = now;
     };
     check(cx);
     cx.observe_global::<super::account::Account>(check)
+}
+
+/// Saves the paid defaults, or asks an EU account where its meetings are processed.
+pub fn configure(
+    services: ProviderServices,
+    account: std::sync::Arc<str>,
+    os_in_eu: bool,
+    cx: &mut gpui::App,
+) {
+    // The API key lookup needs Tokio, so the whole check runs as a runtime job.
+    let job = services.runtime.clone().service({
+        let account = account.clone();
+        move |_| async move { configure_paid(&services, &account, os_in_eu).await }
+    });
+    match job {
+        Ok(reply) => cx
+            .spawn(async move |cx| match reply.receive().await {
+                Ok(Paid::Ask { device }) => {
+                    let question = super::processing::Question { account, device };
+                    cx.update(|cx| cx.set_global(super::processing::Ask(Some(question))));
+                }
+                Ok(Paid::Done) => {}
+                Err(error) => tracing::warn!(%error, "paid AI defaults were not saved"),
+            })
+            .detach(),
+        Err(error) => tracing::warn!(%error, "paid AI defaults were not saved"),
+    }
 }
 
 /// The settings `configure_paid` may write.
@@ -71,10 +100,39 @@ const PAID_KEYS: [&str; 4] = [
     "current_llm_model",
 ];
 
-async fn configure_paid(services: &ProviderServices) -> Result<()> {
-    let statements = paid_defaults(services).await?;
+enum Paid {
+    Done,
+    /// `device` is false when a remote provider the user or managed settings chose stays
+    /// active, so this computer would not take over all processing.
+    Ask {
+        device: bool,
+    },
+}
+
+/// Only an account whose region is (or pins as) Anarlog Cloud (US) gets the defaults.
+async fn configure_paid(
+    services: &ProviderServices,
+    account: &str,
+    os_in_eu: bool,
+) -> Result<Paid> {
+    use super::processing::{DEVICE_AVAILABLE, ProcessingRegion, pin};
+    let (statements, local) = paid_defaults(services).await?;
     if statements.is_empty() {
-        return Ok(());
+        return Ok(Paid::Done);
+    }
+    let default = if os_in_eu {
+        ProcessingRegion::Pending
+    } else {
+        ProcessingRegion::Us
+    };
+    match pin(&services.runtime, account, default).await? {
+        Some(ProcessingRegion::Us) => {}
+        Some(ProcessingRegion::Pending) => {
+            return Ok(Paid::Ask {
+                device: DEVICE_AVAILABLE && local,
+            });
+        }
+        _ => return Ok(Paid::Done),
     }
     services
         .runtime
@@ -87,57 +145,82 @@ async fn configure_paid(services: &ProviderServices) -> Result<()> {
             Ok(())
         })?
         .receive()
-        .await
+        .await?;
+    Ok(Paid::Done)
 }
 
 /// The writes that give a paid account Anarlog's hosted models where it has no usable choice.
 /// Each applies only while its setting still holds the value read here, so a choice saved in
-/// between wins and the whole fallback rolls back.
-async fn paid_defaults(services: &ProviderServices) -> Result<Vec<TransactionStatement>> {
+/// between wins and the whole fallback rolls back. A kind with a setting locked by
+/// `managed_settings.json` keeps the managed choice.
+/// Also returns whether no remote provider the user or managed settings chose stays active:
+/// each kind either gets a default or already runs on this computer.
+async fn paid_defaults(services: &ProviderServices) -> Result<(Vec<TransactionStatement>, bool)> {
     // Read before deciding: a save landing after this read fails the comparison below.
-    let stored = services
+    let (stored, managed) = services
         .runtime
         .submit(|services| async move {
-            let rows = services
-                .executor
-                .execute(
-                    "SELECT id, value_json FROM app_settings WHERE id IN (?,?,?,?)".into(),
-                    PAID_KEYS.iter().map(|key| json!(key)).collect(),
-                )
+            let read = |sql: &str| {
+                services
+                    .executor
+                    .execute(sql.into(), PAID_KEYS.iter().map(|key| json!(key)).collect())
+            };
+            let rows = read("SELECT id, value_json FROM app_settings WHERE id IN (?,?,?,?)")
                 .await
                 .map_err(failure)?;
-            Ok(rows
-                .iter()
-                .filter_map(|row| {
-                    Some((
-                        row["id"].as_str()?.to_owned(),
-                        row["value_json"].as_str()?.to_owned(),
-                    ))
-                })
-                .collect::<BTreeMap<_, _>>())
+            let managed = read("SELECT id FROM managed_app_settings WHERE id IN (?,?,?,?)")
+                .await
+                .map_err(failure)?;
+            Ok((
+                rows.iter()
+                    .filter_map(|row| {
+                        Some((
+                            row["id"].as_str()?.to_owned(),
+                            row["value_json"].as_str()?.to_owned(),
+                        ))
+                    })
+                    .collect::<BTreeMap<_, _>>(),
+                managed
+                    .iter()
+                    .filter_map(|row| Some(row["id"].as_str()?.to_owned()))
+                    .collect::<std::collections::BTreeSet<_>>(),
+            ))
         })?
         .receive()
         .await?;
+    let unmanaged = |kind: &str| {
+        !["provider", "model"]
+            .iter()
+            .any(|field| managed.contains(&format!("current_{kind}_{field}")))
+    };
     let preferences = crate::meeting::config::preferences(&services.runtime).await?;
     let mut values = Vec::new();
-    if preferences.text("current_stt_provider").is_empty() {
+    let stt = unmanaged("stt") && preferences.text("current_stt_provider").is_empty();
+    if stt {
         values.extend([
             ("current_stt_provider", "anarlog"),
             ("current_stt_model", "cloud"),
         ]);
     }
-    if uses_hosted_llm(services, &preferences).await {
+    let llm = unmanaged("llm") && uses_hosted_llm(services, &preferences).await;
+    if llm {
         values.extend([
             ("current_llm_provider", "anarlog"),
             ("current_llm_model", "Auto"),
         ]);
     }
-    Ok(values
-        .into_iter()
-        .map(|(key, value)| {
-            compare_and_set(key, &json!(value), stored.get(key).map(String::as_str))
-        })
-        .collect())
+    Ok((
+        values
+            .into_iter()
+            .map(|(key, value)| {
+                compare_and_set(key, &json!(value), stored.get(key).map(String::as_str))
+            })
+            .collect(),
+        (stt || crate::meeting::config::is_local(
+            &preferences.text("current_stt_provider"),
+            &preferences.text("current_stt_model"),
+        )) && (llm || preferences.text("current_llm_provider") == "apple_foundation"),
+    ))
 }
 
 /// Writes `key` only while it still holds `original` (`None`: absent), else affects no row,
@@ -321,8 +404,11 @@ impl Snapshot {
         {
             return Err(failure("Enter a provider ID and model name."));
         }
-        if matches!(provider, "local" | "local_file") {
+        if provider == "local" {
             return Err(failure("Start local models using Manage local models."));
+        }
+        if provider == "local_file" && model == "local-file" {
+            return Err(failure("Choose a .bin model"));
         }
         let key = format!("ai_provider:{}:{provider}", kind.key());
         let config = self.provider_config(kind, provider, &key, base, has_api_key, false)?;
@@ -409,6 +495,19 @@ impl Snapshot {
         Ok(config)
     }
 
+    /// Shipping's BYO-model choice: the provider, its single model and the checked file, saved
+    /// together.
+    fn local_file_statements(&self, path: &str) -> Vec<TransactionStatement> {
+        [
+            ("current_stt_provider", json!("local_file")),
+            ("current_stt_model", json!("local-file")),
+            ("local_stt_model_path", json!(path)),
+        ]
+        .into_iter()
+        .map(|(key, value)| self.upsert(key.into(), value))
+        .collect()
+    }
+
     fn upsert(&self, key: String, value: Value) -> TransactionStatement {
         compare_and_set(&key, &value, self.values.get(&key).map(String::as_str))
     }
@@ -484,7 +583,7 @@ fn folded(kind: ProviderKind, id: &str) -> bool {
 }
 
 fn is_local_stt_provider(kind: ProviderKind, provider: &str) -> bool {
-    kind == ProviderKind::Stt && matches!(provider, "soniqo" | "apple_speech")
+    kind == ProviderKind::Stt && matches!(provider, "soniqo" | "apple_speech" | "local_file")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -633,6 +732,7 @@ pub struct ProviderView {
     subscription_state_epochs: std::collections::HashMap<&'static str, u64>,
     subscription_connect: Option<ActiveSubscriptionConnect>,
     connect_generation: u64,
+    antigravity: antigravity::Card,
     oauth_endpoints: OAuthEndpoints,
     chatgpt_callback_port: u16,
     /// Unsaved edits to the model choice and to the expanded card, which save separately.
@@ -642,6 +742,8 @@ pub struct ProviderView {
     discovery_seq: u64,
     secret_revisions: std::collections::HashMap<(ProviderKind, String), u64>,
     generation: u64,
+    model_lists_open: CancellationToken,
+    window_hidden: bool,
     operation: Option<Operation>,
     pending_reload: Option<ReloadRestore>,
     status: String,
@@ -650,6 +752,8 @@ pub struct ProviderView {
 
 impl Drop for ProviderView {
     fn drop(&mut self) {
+        self.model_lists_open.cancel();
+        self.antigravity.stop();
         if let Some(active) = self.subscription_connect.take()
             && !matches!(active.phase, ConnectPhase::Saving | ConnectPhase::Repairing)
         {
@@ -659,6 +763,23 @@ impl Drop for ProviderView {
 }
 
 impl ProviderView {
+    /// The Transcription and Intelligence pages are no longer shown: a pending model list check
+    /// is dropped and one in flight is abandoned, though an abandoned request still counts as the
+    /// day's check.
+    pub fn hide(&mut self) {
+        self.model_lists_open.cancel();
+    }
+
+    /// While the main window is hidden or inactive, which also covers app hiding and
+    /// minimizing, no check starts, even if a background change re-selects this page. Activating
+    /// the window again lifts this.
+    pub fn set_window_hidden(&mut self, hidden: bool) {
+        self.window_hidden = hidden;
+        if hidden {
+            self.hide();
+        }
+    }
+
     /// Shows `kind`'s page, starting from the saved choice unless edits are unsaved.
     pub fn select_kind(&mut self, kind: ProviderKind, cx: &mut Context<Self>) {
         if self.has_unsaved(cx) {
@@ -676,11 +797,37 @@ impl ProviderView {
         self.manual_model = false;
         self.effort_menu = false;
         self.refresh_on_device(cx);
+        self.refresh_model_catalog(cx);
+        if kind == ProviderKind::Llm {
+            self.refresh_antigravity(cx);
+        }
         let active = self.provider();
         if !active.is_empty() {
             self.ensure_models(active, false, cx);
         }
         self.restore(cx);
+    }
+
+    /// Checks for newer model lists while a list is on screen, at most once a day.
+    fn refresh_model_catalog(&mut self, cx: &mut Context<Self>) {
+        if self.window_hidden {
+            return;
+        }
+        if self.model_lists_open.is_cancelled() {
+            self.model_lists_open = CancellationToken::new();
+        }
+        let open = self.model_lists_open.clone();
+        let Ok(reply) = self.services.runtime.service(move |_| async move {
+            Ok(super::catalog_remote::refresh_if_due(&open).await)
+        }) else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            if matches!(reply.receive().await, Ok(true)) {
+                let _ = this.update(cx, |_, cx| cx.notify());
+            }
+        })
+        .detach();
     }
 
     pub fn new(services: ProviderServices, cx: &mut Context<Self>) -> Self {
@@ -761,6 +908,7 @@ impl ProviderView {
             subscription_state_epochs: std::collections::HashMap::new(),
             subscription_connect: None,
             connect_generation: 0,
+            antigravity: Default::default(),
             oauth_endpoints: OAuthEndpoints::default(),
             chatgpt_callback_port: CHATGPT_CALLBACK_PORT,
             dirty_choice: false,
@@ -769,6 +917,8 @@ impl ProviderView {
             discovery_seq: 0,
             secret_revisions: std::collections::HashMap::new(),
             generation: 0,
+            model_lists_open: CancellationToken::new(),
+            window_hidden: false,
             operation: None,
             pending_reload: None,
             status: String::new(),
@@ -909,10 +1059,10 @@ impl ProviderView {
             .collect();
         let secret_reader = self.services.secret.clone();
         let runtime = self.services.runtime.clone();
-        let reply = self.services.runtime.service(move |_| async move {
+        let reload = move |shutdown: CancellationToken| async move {
             let snapshot = runtime
-                .read(CancellationToken::new(), |services| async move {
-                    let rows = services.executor.execute("SELECT id,value_json FROM app_settings WHERE (id LIKE 'ai_provider:%' OR id IN ('legacy_settings_document','current_stt_provider','current_stt_model','current_llm_provider','current_llm_model','current_llm_reasoning_effort')) AND length(CAST(value_json AS BLOB)) <= 524288 LIMIT 256".into(), vec![]).await.map_err(failure)?;
+                .read(shutdown, |services| async move {
+                    let rows = services.executor.execute("SELECT id,value_json FROM app_settings WHERE (id LIKE 'ai_provider:%' OR id IN ('legacy_settings_document','current_stt_provider','current_stt_model','local_stt_model_path','current_llm_provider','current_llm_model','current_llm_reasoning_effort')) AND length(CAST(value_json AS BLOB)) <= 524288 LIMIT 256".into(), vec![]).await.map_err(failure)?;
                     let mut values = BTreeMap::new();
                     let mut parsed = BTreeMap::new();
                     let mut legacy = Value::Null;
@@ -984,6 +1134,13 @@ impl ProviderView {
                 sub_states.insert(provider_id, state);
             }
             Ok((snapshot, sub_states))
+        };
+        let reply = self.services.runtime.service(move |services| async move {
+            tokio::select! {
+                biased;
+                _ = services.shutdown_requested.cancelled() => Err(ServiceError::Cancelled),
+                reload = reload(services.shutdown_requested.clone()) => reload,
+            }
         });
         let on_device = (self.services.on_device)();
         cx.spawn(async move |this, cx| {
@@ -1050,6 +1207,7 @@ impl ProviderView {
                             }
                         }
                     }
+                    Err(ServiceError::Cancelled) => {}
                     Err(error) => this.status = error.to_string(),
                 }
                 this.drain_pending_work(cx);
@@ -1128,6 +1286,9 @@ impl ProviderView {
     }
 
     fn subscription_state(&self, provider: &str) -> SubscriptionStatus {
+        if provider == crate::meeting::antigravity::PROVIDER {
+            return self.antigravity.status();
+        }
         self.subscription_states
             .get(provider)
             .cloned()
@@ -1147,6 +1308,9 @@ impl ProviderView {
         kind: ProviderKind,
         provider: &ProviderInfo,
     ) -> Option<String> {
+        if provider.id == crate::meeting::antigravity::PROVIDER && self.antigravity.managed_off {
+            return Some(crate::meeting::antigravity::MANAGED_OFF.into());
+        }
         if provider.subscription {
             return match self.subscription_state(provider.id) {
                 SubscriptionStatus::Connected => None,
@@ -1170,7 +1334,9 @@ impl ProviderView {
                 Some(_) => Some("Requires macOS 26 or later.".into()),
                 None => Some("Checking on-device availability…".into()),
             },
-            (ProviderKind::Stt, "local_file") => Some("Not available in this build.".into()),
+            (ProviderKind::Stt, "local_file") => {
+                super::local::whisper::unavailable().map(str::to_owned)
+            }
             (ProviderKind::Llm, "apple_foundation") => match &self.on_device {
                 Some(status) => status.apple_foundation_unavailable.clone(),
                 None => Some("Checking Apple Intelligence availability…".into()),
@@ -1201,6 +1367,15 @@ impl ProviderView {
             return;
         }
         let model = self.next_model(provider, cx);
+        // Without a downloaded model, Whisper uses the user's own file, as 1.4's BYO-model did.
+        if self.kind == ProviderKind::Stt && provider == "local_file" && model == "local-file" {
+            match self.model_file_path() {
+                path if path.is_empty() => self.choose_model_file(cx),
+                path => self.use_model_file(path.into(), cx),
+            }
+            cx.notify();
+            return;
+        }
         if is_local_stt_provider(self.kind, provider) && model.is_empty() {
             self.status =
                 "Download a model in Manage local models before selecting this provider.".into();
@@ -1241,6 +1416,104 @@ impl ProviderView {
                 .insert((self.kind, provider.to_owned()), false);
             self.status = "Enter a model and press Return to use this provider.".into();
         }
+        cx.notify();
+    }
+
+    fn model_file_path(&self) -> String {
+        self.snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.choice("local_stt_model_path"))
+            .unwrap_or_default()
+    }
+
+    /// Shipping's BYO-model picker: a whisper.cpp model file chosen in the file dialog.
+    fn choose_model_file(&mut self, cx: &mut Context<Self>) {
+        let title = crate::i18n::t("Choose a transcription model", cx);
+        let filter = crate::i18n::t("whisper.cpp models", cx);
+        let current = std::path::PathBuf::from(self.model_file_path());
+        cx.spawn(async move |this, cx| {
+            let file = crate::platform::os::dialog(|| {
+                let dialog = crate::platform::os::file_dialog()
+                    .set_title(title)
+                    .add_filter(filter, &["bin", "gguf"]);
+                match current.parent().filter(|folder| folder.is_dir()) {
+                    Some(folder) => dialog.set_directory(folder),
+                    None => dialog,
+                }
+                .pick_file()
+            })
+            .await;
+            if let Some(file) = file {
+                let _ = this.update(cx, |this, cx| {
+                    this.use_model_file(file.path().to_owned(), cx)
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Checks the file and starts whisper.cpp on it before saving it as the BYO-model choice,
+    /// so a file that can't load is never saved.
+    fn use_model_file(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) {
+        if self.operation.is_some() || self.busy(cx) {
+            self.status =
+                "Wait for the current change to finish, then choose the model again.".into();
+            cx.notify();
+            return;
+        }
+        let Some(snapshot) = self.snapshot.clone() else {
+            return;
+        };
+        let local = self.services.local.clone();
+        let runtime = self.services.runtime.clone();
+        let reply = self.services.runtime.service(move |_| async move {
+            let file = super::local::whisper::inspect(&path)?;
+            local(crate::meeting::config::LocalRequest {
+                model: "local-file".into(),
+                file: Some(file.path.clone()),
+                batch: true,
+            })
+            .await?;
+            let statements = snapshot.local_file_statements(&file.path.to_string_lossy());
+            runtime
+                .submit(move |services| async move {
+                    services
+                        .executor
+                        .execute_transaction(statements)
+                        .await
+                        .map_err(failure)?;
+                    Ok(())
+                })?
+                .receive()
+                .await
+        });
+        self.operation = Some(Operation::Saving);
+        cx.spawn(async move |this, cx| {
+            let result = match reply {
+                Ok(reply) => reply.receive().await,
+                Err(error) => Err(error),
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.operation = None;
+                match result {
+                    Ok(()) => {
+                        this.draft = None;
+                        this.dirty_choice = false;
+                        this.status = "Model file saved. Meetings are transcribed on this device after recording.".into();
+                        this.reload(ReloadRestore::PreserveDirtyCard, cx);
+                    }
+                    Err(error) => {
+                        this.status = format!(
+                            "{}: {error}",
+                            crate::i18n::t("Could not use the selected model", cx)
+                        );
+                        this.drain_pending_work(cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -1322,6 +1595,13 @@ impl ProviderView {
                 (self.kind == ProviderKind::Stt && !is_local_stt_provider(self.kind, provider))
                     .then(|| provider_catalog::default_stt_model(provider))
                     .flatten()
+                    .filter(|model| {
+                        !super::catalog_remote::effective().is_retired(
+                            super::catalog_remote::Kind::Stt,
+                            provider,
+                            model,
+                        )
+                    })
                     .map(str::to_owned)
             })
             .unwrap_or_default()
@@ -1510,6 +1790,7 @@ impl ProviderView {
                         {
                             Some(SharedString::from(crate::i18n::t("Upgrade to use", cx)))
                         } else if is_local_stt_provider(self.kind, provider)
+                            && entry.id != "local-file"
                             && !self.is_local_model_installed(&entry.id)
                         {
                             Some(SharedString::from("Download in Manage local models"))
@@ -1519,6 +1800,9 @@ impl ProviderView {
                         (entry.id, entry.label, disabled_reason)
                     })
                     .collect()
+            }
+            ProviderKind::Llm if provider == crate::meeting::antigravity::PROVIDER => {
+                self.antigravity.models()
             }
             ProviderKind::Llm if provider == "apple_foundation" => vec![(
                 provider_catalog::APPLE_FOUNDATION_MODEL.to_owned(),
@@ -2760,6 +3044,9 @@ impl ProviderView {
         colors: &Theme,
         cx: &mut Context<Self>,
     ) -> Div {
+        if info.id == crate::meeting::antigravity::PROVIDER {
+            return self.render_antigravity_section(info, colors, cx);
+        }
         let id = info.id;
         let name = info.name;
         let state = self.subscription_state(id);
@@ -3426,6 +3713,7 @@ impl ProviderView {
                             let unavailable = self.provider_unavailable_reason(self.kind, info);
                             let needs_download = unavailable.is_none()
                                 && is_local_stt_provider(self.kind, info.id)
+                                && info.id != "local_file"
                                 && !provider_catalog::stt_models(info.id)
                                     .iter()
                                     .any(|model| self.is_local_model_installed(model));
@@ -3913,9 +4201,17 @@ impl ProviderView {
             .iter()
             .find(|(id, ..)| id == &current)
             .map(|(id, label, _)| (id.clone(), label.clone()));
-        let display = selected
-            .as_ref()
-            .map(|(_, label)| label.clone())
+        let own_file =
+            (self.kind == ProviderKind::Stt && provider == "local_file" && current == "local-file")
+                .then(|| {
+                    std::path::Path::new(&self.model_file_path())
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                })
+                .flatten();
+        let display = own_file
+            .or_else(|| selected.as_ref().map(|(_, label)| label.clone()))
+            .or_else(|| super::provider_models::catalog_label(self.kind, provider, &current))
             .or_else(|| {
                 (!current.trim().is_empty()).then(|| match self.kind {
                     ProviderKind::Stt => provider_catalog::stt_model_label(&current).to_owned(),
@@ -3963,6 +4259,14 @@ impl ProviderView {
                             view.on_click(cx.listener(move |this, _, _, cx| {
                                 let provider = this.provider();
                                 this.model_menu = false;
+                                if this.kind == ProviderKind::Stt
+                                    && provider == "local_file"
+                                    && click_model == "local-file"
+                                {
+                                    this.choose_model_file(cx);
+                                    cx.notify();
+                                    return;
+                                }
                                 this.manual_model = false;
                                 this.saved_from_catalog.insert((this.kind, provider), true);
                                 this.model.update(cx, |input, cx| {
@@ -4292,7 +4596,7 @@ impl Render for ProviderView {
                     )
                     .when(
                         self.kind == ProviderKind::Stt
-                            && matches!(provider.as_str(), "soniqo" | "apple_speech"),
+                            && matches!(provider.as_str(), "soniqo" | "apple_speech" | "local_file"),
                         |view| {
                             view.child(controls::description(
                                 "Download or remove on-device transcription models in Manage local models.",
@@ -4424,7 +4728,6 @@ mod tests {
         let services = ProviderServices {
             runtime: runtime.clone(),
             api_url: String::new(),
-            device_fingerprint: String::new(),
             cloud: Arc::new(|| Box::pin(async { Err(ServiceError::Closed) })),
             local: Arc::new(|_| Box::pin(async { Err(ServiceError::Closed) })),
             on_device: Arc::new(move || {
@@ -4455,6 +4758,7 @@ mod tests {
                 })
             }),
             subscription_coordinator: Default::default(),
+            antigravity: None,
         };
         let view = cx.new(|cx| ProviderView::new(services.clone(), cx));
         let fixture = Fixture {
@@ -4554,6 +4858,91 @@ mod tests {
     }
 
     #[gpui::test]
+    fn whisper_saves_a_downloaded_model_or_a_file_whisper_cpp_loaded(cx: &mut TestAppContext) {
+        let mut fixture = fixture(cx);
+        let started = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = started.clone();
+        fixture.services.local = Arc::new(move |request| {
+            let file = request.file.clone().unwrap();
+            seen.lock().unwrap().push(file.clone());
+            Box::pin(async move {
+                if file.ends_with("broken.bin") {
+                    Err(failure(
+                        "Could not load the whisper.cpp model: invalid model data",
+                    ))
+                } else {
+                    Ok("http://127.0.0.1:1/v1".into())
+                }
+            })
+        });
+        let services = fixture.services.clone();
+        fixture.view = cx.new(|cx| ProviderView::new(services, cx));
+        fixture.settle(cx);
+
+        if crate::product::local::whisper::unavailable().is_none() {
+            fixture.set_on_device(
+                crate::meeting::config::OnDeviceStatus {
+                    soniqo_available: true,
+                    apple_speech_available: true,
+                    installed_stt_models: ["whisper-small".to_owned()].into_iter().collect(),
+                    apple_foundation_unavailable: None,
+                },
+                cx,
+            );
+            fixture.pick("local_file", cx);
+            assert_eq!(
+                fixture.setting("current_stt_provider").as_deref(),
+                Some("local_file")
+            );
+            assert_eq!(
+                fixture.setting("current_stt_model").as_deref(),
+                Some("whisper-small")
+            );
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let broken = directory.path().join("broken.bin");
+        let model = directory.path().join("ggml-small.bin");
+        std::fs::write(&broken, b"ggml").unwrap();
+        std::fs::write(&model, b"ggml").unwrap();
+        fixture
+            .view
+            .update(cx, |view, cx| view.use_model_file(broken.clone(), cx));
+        fixture.settle(cx);
+        assert_eq!(fixture.setting("local_stt_model_path"), None);
+        fixture.view.read_with(cx, |view, _| {
+            assert!(
+                view.status.contains("invalid model data"),
+                "{}",
+                view.status
+            );
+        });
+
+        fixture
+            .view
+            .update(cx, |view, cx| view.use_model_file(model.clone(), cx));
+        fixture.settle(cx);
+        let model = std::fs::canonicalize(&model).unwrap();
+        assert_eq!(
+            fixture.setting("current_stt_provider").as_deref(),
+            Some("local_file")
+        );
+        assert_eq!(
+            fixture.setting("current_stt_model").as_deref(),
+            Some("local-file")
+        );
+        assert_eq!(
+            fixture.setting("local_stt_model_path"),
+            Some(model.to_string_lossy().into_owned())
+        );
+        assert_eq!(started.lock().unwrap().last(), Some(&model));
+        fixture.view.read_with(cx, |view, cx| {
+            assert_eq!(view.model.read(cx).buffer.text, "local-file");
+        });
+        fixture.shutdown();
+    }
+
+    #[gpui::test]
     fn saving_the_model_keeps_an_api_key_typed_but_not_saved(cx: &mut TestAppContext) {
         let fixture = fixture(cx);
         let view = fixture.view.clone();
@@ -4631,7 +5020,7 @@ mod tests {
         assert_eq!(fixture.setting("current_stt_provider").unwrap(), "deepgram");
         assert_eq!(
             fixture.setting("current_stt_model").unwrap(),
-            "flux-general-multi"
+            "nova-3-general"
         );
         assert!(fixture.view.read_with(cx, |view, cx| !view.has_unsaved(cx)));
         // A language model provider whose models are typed waits for one, without
@@ -4830,7 +5219,7 @@ mod tests {
         )
         .unwrap();
         let services = fixture.services.clone();
-        let _watch = cx.update(|cx| configure_when_paid(services, cx));
+        let _watch = cx.update(|cx| configure_when_paid(services, false, cx));
         cx.run_until_parked();
         assert_eq!(fixture.setting("current_stt_provider"), None);
         set_paid(cx);
@@ -4848,12 +5237,184 @@ mod tests {
         fixture.shutdown();
     }
 
+    /// FAS-78: an EU account turning paid was switched to Anarlog Cloud (US) without being
+    /// asked. It now waits for its processing choice, and only Anarlog Cloud (US) saves the
+    /// hosted models.
+    /// The processing question the paid check asks, once its runtime job lands.
+    fn asked(cx: &mut TestAppContext) -> Option<super::super::processing::Question> {
+        let read = |cx: &mut TestAppContext| {
+            cx.read(|cx| {
+                cx.try_global::<super::super::processing::Ask>()
+                    .and_then(|ask| ask.0.clone())
+            })
+        };
+        for _ in 0..400 {
+            cx.run_until_parked();
+            if read(cx).is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        read(cx)
+    }
+
+    /// Locks `key` to `value_json` the way managed_settings.json does.
+    fn lock(fixture: &Fixture, key: &'static str, value_json: &'static str) {
+        futures::executor::block_on(
+            fixture
+                .runtime
+                .submit(move |services| async move {
+                    for table in ["app_settings", "managed_app_settings"] {
+                        services
+                            .executor
+                            .execute(
+                                format!("INSERT INTO {table} (id, value_json) VALUES (?1, ?2)"),
+                                vec![json!(key), json!(value_json)],
+                            )
+                            .await
+                            .map_err(failure)?;
+                    }
+                    Ok(())
+                })
+                .unwrap()
+                .receive(),
+        )
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn an_eu_account_is_asked_before_paid_defaults_switch_it_to_anarlog_cloud(
+        cx: &mut TestAppContext,
+    ) {
+        use super::super::processing::{DEVICE_AVAILABLE, ProcessingRegion, Question, choose};
+        let fixture = fixture(cx);
+        let services = fixture.services.clone();
+        let _watch = cx.update(|cx| configure_when_paid(services, true, cx));
+        set_paid(cx);
+        assert_eq!(
+            asked(cx),
+            Some(Question {
+                account: "user".into(),
+                device: DEVICE_AVAILABLE,
+            })
+        );
+        assert_eq!(fixture.setting("current_stt_provider"), None);
+        assert_eq!(fixture.setting("current_llm_provider"), None);
+
+        let answer = |region| {
+            futures::executor::block_on(choose(&fixture.runtime, "user", region)).unwrap();
+            let services = fixture.services.clone();
+            futures::executor::block_on(
+                fixture
+                    .runtime
+                    .service(move |_| async move { configure_paid(&services, "user", true).await })
+                    .unwrap()
+                    .receive(),
+            )
+            .unwrap()
+        };
+        assert!(matches!(answer(ProcessingRegion::Device), Paid::Done));
+        assert_eq!(fixture.setting("current_stt_provider"), None);
+        assert_eq!(fixture.setting("current_llm_provider"), None);
+        assert!(matches!(answer(ProcessingRegion::Us), Paid::Done));
+        assert_eq!(fixture.setting("current_stt_provider").unwrap(), "anarlog");
+        assert_eq!(fixture.setting("current_llm_provider").unwrap(), "anarlog");
+        fixture.shutdown();
+    }
+
+    /// The plan can load before the sign-in pins the account's EU region. The sign-in country
+    /// still keeps the paid defaults from switching it to Anarlog Cloud (US).
+    #[gpui::test]
+    fn an_eu_sign_in_is_asked_even_when_the_plan_loads_before_its_region_is_pinned(
+        cx: &mut TestAppContext,
+    ) {
+        let fixture = fixture(cx);
+        let services = fixture.services.clone();
+        cx.update(|cx| cx.set_global(super::super::processing::SignedInFromEu(true)));
+        let _watch = cx.update(|cx| configure_when_paid(services, false, cx));
+        set_paid(cx);
+        assert_eq!(
+            asked(cx).map(|question| question.account).as_deref(),
+            Some("user")
+        );
+        assert_eq!(fixture.setting("current_stt_provider"), None);
+        assert_eq!(fixture.setting("current_llm_provider"), None);
+        fixture.shutdown();
+    }
+
+    /// Whether no remote provider stays active, which lets the EU choice offer "This device".
+    fn local(fixture: &Fixture) -> bool {
+        let services = fixture.services.clone();
+        futures::executor::block_on(
+            fixture
+                .runtime
+                .service(move |_| async move { paid_defaults(&services).await })
+                .unwrap()
+                .receive(),
+        )
+        .unwrap()
+        .1
+    }
+
+    /// With transcription locked to a cloud provider, "This device" would not keep meetings on
+    /// this computer, so the EU choice offers the user's own provider instead.
+    #[gpui::test]
+    fn a_locked_provider_keeps_this_device_out_of_the_eu_choice(cx: &mut TestAppContext) {
+        let fixture = fixture(cx);
+        assert!(local(&fixture));
+        lock(&fixture, "current_stt_provider", "\"deepgram\"");
+        assert!(!local(&fixture));
+        fixture.shutdown();
+    }
+
+    /// A cloud transcription provider the user already chose stays active after "This device",
+    /// so the EU choice offers the user's own provider instead.
+    #[gpui::test]
+    fn a_chosen_provider_keeps_this_device_out_of_the_eu_choice(cx: &mut TestAppContext) {
+        let fixture = fixture(cx);
+        fixture.pick("deepgram", cx);
+        assert!(!local(&fixture));
+        fixture.shutdown();
+    }
+
+    /// An on-device transcription provider the user already chose keeps meetings on this
+    /// computer, so "This device" stays on offer.
+    #[gpui::test]
+    fn an_on_device_provider_keeps_this_device_in_the_eu_choice(cx: &mut TestAppContext) {
+        let fixture = fixture(cx);
+        fixture.pick("soniqo", cx);
+        assert!(local(&fixture));
+        fixture.shutdown();
+    }
+
+    /// A language model locked by managed_settings.json failed the whole paid-defaults
+    /// transaction, so a missing transcription provider was never saved either. The managed
+    /// kind now keeps its value and the other one still gets Anarlog's hosted model.
+    #[gpui::test]
+    fn paid_defaults_leave_managed_provider_settings_alone(cx: &mut TestAppContext) {
+        let fixture = fixture(cx);
+        lock(&fixture, "current_llm_provider", "\"\"");
+        let services = fixture.services.clone();
+        futures::executor::block_on(
+            fixture
+                .runtime
+                .service(move |_| async move { configure_paid(&services, "user", false).await })
+                .unwrap()
+                .receive(),
+        )
+        .unwrap();
+        assert_eq!(fixture.setting("current_stt_provider").unwrap(), "anarlog");
+        assert_eq!(fixture.setting("current_llm_provider").unwrap(), "");
+        assert_eq!(fixture.setting("current_llm_model"), None);
+        fixture.shutdown();
+    }
+
     #[gpui::test]
     fn a_choice_saved_while_paid_defaults_are_decided_is_kept(cx: &mut TestAppContext) {
         let fixture = fixture(cx);
         let services = fixture.services.clone();
         // Decided with nothing saved, so both kinds would get Anarlog.
-        let statements = futures::executor::block_on(
+        let (statements, _) = futures::executor::block_on(
             fixture
                 .runtime
                 .service(move |_| async move { paid_defaults(&services).await })
@@ -4885,8 +5446,13 @@ mod tests {
 
     #[gpui::test]
     fn picking_anarlog_saves_its_hosted_model(cx: &mut TestAppContext) {
-        set_paid(cx);
         let fixture = fixture(cx);
+        // Picked while the hosted model is locked, it was saved with no model, which no start
+        // could use even after the plan began.
+        fixture.pick("anarlog", cx);
+        assert_eq!(fixture.setting("current_stt_model").unwrap(), "cloud");
+        fixture.pick("deepgram", cx);
+        set_paid(cx);
         fixture.pick("anarlog", cx);
         assert_eq!(fixture.setting("current_stt_model").unwrap(), "cloud");
         fixture
@@ -5306,6 +5872,23 @@ mod tests {
             }
             view.ensure_models("openai".into(), false, cx);
             assert!(!has_stale(view, cx));
+        });
+        fixture.shutdown();
+    }
+
+    #[gpui::test]
+    fn showing_the_page_in_a_hidden_main_window_starts_no_model_list_check(
+        cx: &mut TestAppContext,
+    ) {
+        let fixture = fixture(cx);
+        fixture.view.update(cx, |view, cx| {
+            view.set_window_hidden(true);
+            view.select_kind(ProviderKind::Stt, cx);
+            assert!(view.model_lists_open.is_cancelled());
+
+            view.set_window_hidden(false);
+            view.select_kind(ProviderKind::Stt, cx);
+            assert!(!view.model_lists_open.is_cancelled());
         });
         fixture.shutdown();
     }
@@ -6686,7 +7269,6 @@ mod tests {
         let services = ProviderServices {
             runtime: runtime.clone(),
             api_url: String::new(),
-            device_fingerprint: String::new(),
             cloud: Arc::new(|| Box::pin(async { Err(ServiceError::Closed) })),
             local: Arc::new(|_| Box::pin(async { Err(ServiceError::Closed) })),
             on_device: Arc::new(|| {
@@ -6734,6 +7316,7 @@ mod tests {
                 })
             },
             subscription_coordinator: Default::default(),
+            antigravity: None,
         };
         let view = cx.new(|cx| ProviderView::new(services.clone(), cx));
         let settle = |view: &Entity<ProviderView>, cx: &mut TestAppContext| {
@@ -6952,7 +7535,6 @@ mod tests {
         let services = ProviderServices {
             runtime: runtime.clone(),
             api_url: String::new(),
-            device_fingerprint: String::new(),
             cloud: Arc::new(|| Box::pin(async { Err(ServiceError::Closed) })),
             local: Arc::new(|_| Box::pin(async { Err(ServiceError::Closed) })),
             on_device: Arc::new(|| {
@@ -7002,6 +7584,7 @@ mod tests {
                 })
             },
             subscription_coordinator: Default::default(),
+            antigravity: None,
         };
 
         // Start with ChatGPT in NeedsReauth state.
@@ -7189,7 +7772,6 @@ mod tests {
         let services = ProviderServices {
             runtime: runtime.clone(),
             api_url: String::new(),
-            device_fingerprint: String::new(),
             cloud: Arc::new(|| Box::pin(async { Err(ServiceError::Closed) })),
             local: Arc::new(|_| Box::pin(async { Err(ServiceError::Closed) })),
             on_device: Arc::new(|| Box::pin(async { Default::default() })),
@@ -7223,6 +7805,7 @@ mod tests {
                 })
             },
             subscription_coordinator: Default::default(),
+            antigravity: None,
         };
 
         let cred = subscription::serialize(&subscription::Credential {
@@ -7763,7 +8346,6 @@ mod tests {
         let services = ProviderServices {
             runtime: runtime.clone(),
             api_url: String::new(),
-            device_fingerprint: String::new(),
             cloud: Arc::new(|| Box::pin(async { Err(ServiceError::Closed) })),
             local: Arc::new(|_| Box::pin(async { Err(ServiceError::Closed) })),
             on_device: Arc::new(|| Box::pin(async { Default::default() })),
@@ -7797,6 +8379,7 @@ mod tests {
                 })
             },
             subscription_coordinator: Default::default(),
+            antigravity: None,
         };
 
         let legacy_cred = subscription::serialize(&subscription::Credential {

@@ -5,6 +5,8 @@
 
 #![cfg(not(target_os = "windows"))]
 
+#[cfg(debug_assertions)]
+mod journey;
 mod platform;
 mod scenarios;
 mod tree;
@@ -38,7 +40,29 @@ impl Harness {
         })
         .unwrap();
         prepare(&runtime);
-        Self::open_main(profile, runtime, ready)
+        Self::open_main(profile, runtime, ready, |_| {})
+    }
+
+    /// The main window over the screens library with native startup held once the runtime is
+    /// ready, until the returned sender releases it with a result.
+    #[cfg(debug_assertions)]
+    pub fn held_startup() -> (
+        Self,
+        futures::channel::oneshot::Sender<desktop_runtime::Result<()>>,
+    ) {
+        desktop_gpui::platform::os::go_headless();
+        let profile = tempfile::tempdir().unwrap();
+        let (runtime, ready) = desktop_gpui::runtime_bridge::start(Profile {
+            database: profile.path().join("library.sqlite"),
+        })
+        .unwrap();
+        prepare(&runtime);
+        let (release, held) = futures::channel::oneshot::channel();
+        let held = std::sync::Mutex::new(Some(held));
+        let app = Self::open_main(profile, runtime, ready, |cx| {
+            cx.set_global(desktop_gpui::application::HeldStartup(held))
+        });
+        (app, release)
     }
 
     /// The maintained app opens a configured media vault without consolidating it into app data.
@@ -67,10 +91,26 @@ impl Harness {
         }
         assert!(matches!(*state.borrow(), RuntimeState::Ready));
         prepare(&runtime);
-        Self::open_main(profile, runtime, ready)
+        Self::open_main(profile, runtime, ready, |_| {})
     }
 
-    fn open_main(profile: tempfile::TempDir, runtime: RuntimeHandle, ready: Reply<()>) -> Self {
+    /// The main window over a library that fails to open.
+    pub fn unopenable() -> Self {
+        desktop_gpui::platform::os::go_headless();
+        let profile = tempfile::tempdir().unwrap();
+        let (runtime, ready) = desktop_gpui::runtime_bridge::start(Profile {
+            database: profile.path().to_path_buf(),
+        })
+        .unwrap();
+        Self::open_main(profile, runtime, ready, |_| {})
+    }
+
+    fn open_main(
+        profile: tempfile::TempDir,
+        runtime: RuntimeHandle,
+        ready: Reply<()>,
+        setup: impl FnOnce(&mut gpui::App),
+    ) -> Self {
         let platform = A11yPlatform::new();
         platform.dispatcher.allow_parking();
         let app = Application::with_platform(platform.clone())
@@ -81,13 +121,19 @@ impl Harness {
                 meeting::upload::FilesGlobal, product, ui::theme::UiFonts, workspace::task,
             };
             UiFonts::init(cx);
-            // Imports, Reminders, GitHub and file pickers answer from here, never this machine.
+            // Imports, Reminders, GitHub, file pickers and meeting audio answer from here, never
+            // this machine.
             cx.set_global(product::local::imports::InstalledAppsOverride(Arc::new(
                 NoApps,
             )));
             cx.set_global(product::ticket::RemindersOverride(Arc::new(Reminders)));
             cx.set_global(task::GithubOverride(Arc::new(NoGithub)));
             cx.set_global(FilesGlobal(Rc::new(NoFiles)));
+            #[cfg(debug_assertions)]
+            cx.set_global(desktop_gpui::meeting::capture::TestCapture {
+                audio: Arc::new(anlg_audio_mock::MockAudio::new(1)),
+            });
+            setup(cx);
         });
         let window = app.update(|cx| {
             let runtime = runtime.clone();
@@ -132,7 +178,8 @@ impl Harness {
         harness
     }
 
-    /// Lets runtime replies and timers land, then draws so the tree is current.
+    /// Lets runtime replies and timers land, ticks the app as the shipping main loop does (live
+    /// recording state among it), then draws so the tree is current.
     pub fn settle(&self) {
         // Rendering can create views that start asynchronous queries (e.g. Transcript).
         // Start those before draining their replies, rather than on the final draw.
@@ -143,6 +190,11 @@ impl Harness {
                 .advance_clock(Duration::from_millis(50));
             self.platform.dispatcher.run_until_parked();
             std::thread::sleep(Duration::from_millis(10));
+            self.app.update(|cx| {
+                self.window
+                    .update(cx, |view, _, cx| view.native_tick(cx))
+                    .unwrap()
+            });
             self.draw();
         }
     }
@@ -203,6 +255,19 @@ impl Harness {
                 .unwrap()
         });
         self.settle();
+    }
+
+    /// Settles until `found` sees what it waits for in the tree, failing with the last tree
+    /// after a bounded number of tries.
+    #[cfg(debug_assertions)]
+    pub fn until<T>(&self, what: &str, found: impl Fn(&Tree) -> Option<T>) -> T {
+        for _ in 0..50 {
+            if let Some(value) = found(&self.tree()) {
+                return value;
+            }
+            self.settle();
+        }
+        panic!("never saw {what}:\n{}", self.tree().outline());
     }
 
     /// What VoiceOver does on VO-Space: the node's own Click action, not a pointer event.

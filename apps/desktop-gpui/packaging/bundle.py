@@ -66,6 +66,11 @@ EXTERNAL_BIN = {
     ],
 }
 
+PE_SUBSYSTEM_WINDOWS_GUI = 2
+
+# Files the Tauri-built 1.4.x installer put in the install directory that GPUI no longer ships.
+TAURI_NSIS_LEFTOVER_FILES = ["CabinSketch-Regular.ttf", "CabinSketch-OFL.txt"]
+
 VERIFIED_BUNDLES = {
     "macos": ["app", "dmg"],
     "linux": ["deb", "appimage"],
@@ -381,6 +386,16 @@ def patch_bundle_type_marker(binary_path: Path, bundle_kind: str) -> bool:
     binary_path.write_bytes(data.replace(unknown_marker, target_marker, 1))
     binary_path.chmod(mode)
     return True
+
+
+def pe_subsystem(binary_path: Path) -> int:
+    """The `Subsystem` field of a PE image's optional header."""
+    with Path(binary_path).open("rb") as file:
+        header = file.read(4096)
+    pe = int.from_bytes(header[0x3C:0x40], "little")
+    if header[pe : pe + 4] != b"PE\0\0":
+        sys.exit(f"{binary_path} is not a PE image")
+    return int.from_bytes(header[pe + 92 : pe + 94], "little")
 
 
 def sign_updater_artifact(artifact_path: Path, env=None) -> Path:
@@ -1225,6 +1240,16 @@ def render_nsis_script(
         f"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{identifier}"
     )
     install_reg_key = f"Software\\{publisher}\\{product}"
+    # The Tauri-built 1.4.x app keyed its uninstall entry by product name, so upgrading it in place
+    # left a second entry behind. GPUI keeps the identifier key that every 2.x install already has.
+    tauri_uninstall_key = (
+        f"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{product}"
+    )
+    tauri_leftovers = [
+        f'    Delete "$INSTDIR\\{nsis_escape(name)}"'
+        for name in TAURI_NSIS_LEFTOVER_FILES
+        if not (stage_dir / name).exists()
+    ]
 
     icon_lines = []
     if icon_path is not None:
@@ -1286,11 +1311,21 @@ def render_nsis_script(
             "  IfErrors +2 0",
             "    StrCpy $AppArgs $R1",
             "  ClearErrors",
+            # A running app keeps its executable locked, and a silent install skips the locked
+            # file while still reporting success.
+            '  StrCmp $UpdateMode "1" close_app',
+            f'  nsExec::Exec \'"$SYSDIR\\cmd.exe" /c tasklist /FI "IMAGENAME eq {nsis_escape(exe)}.exe" /NH | "$SYSDIR\\find.exe" /I "{nsis_escape(exe)}.exe"\'',
+            "  Pop $0",
+            '  StrCmp $0 "0" 0 app_closed',
+            f'  MessageBox MB_OKCANCEL|MB_ICONEXCLAMATION "{nsis_escape(product)} is running. Select OK to close it and continue." /SD IDOK IDOK close_app',
+            "  Abort",
+            "  close_app:",
+            f"    nsExec::ExecToLog 'taskkill /F /IM \"{nsis_escape(exe)}.exe\"'",
+            "    Sleep 500",
+            "  app_closed:",
             "FunctionEnd",
             "",
             'Section "Install"',
-            '  StrCmp $UpdateMode "1" 0 +2',
-            f"    nsExec::ExecToLog 'taskkill /F /IM \"{nsis_escape(exe)}.exe\"'",
             '  SetOutPath "$INSTDIR"',
             f'  File /r "{nsis_escape(str(stage_dir))}\\*.*"',
             '  WriteUninstaller "$INSTDIR\\uninstall.exe"',
@@ -1301,6 +1336,13 @@ def render_nsis_script(
             f'  WriteRegStr HKCU "{nsis_escape(uninstall_key)}" "InstallLocation" "$INSTDIR"',
             f'  WriteRegStr HKCU "{nsis_escape(uninstall_key)}" "DisplayIcon" "$INSTDIR\\{nsis_escape(exe)}.exe,0"',
             f'  WriteRegStr HKCU "{nsis_escape(uninstall_key)}" "UninstallString" \'"$INSTDIR\\uninstall.exe"\'',
+            f'  ReadRegStr $R0 HKCU "{nsis_escape(tauri_uninstall_key)}" "InstallLocation"',
+            "  StrCmp $R0 '\"$INSTDIR\"' tauri_install_found",
+            '  StrCmp $R0 "$INSTDIR" tauri_install_found tauri_install_done',
+            "  tauri_install_found:",
+            f'    DeleteRegKey HKCU "{nsis_escape(tauri_uninstall_key)}"',
+            *tauri_leftovers,
+            "  tauri_install_done:",
             f'  CreateShortCut "$SMPROGRAMS\\{nsis_escape(product)}.lnk" "$INSTDIR\\{nsis_escape(exe)}.exe"',
             *scheme_install,
             '  StrCmp $RelaunchApp "1" 0 +2',
@@ -1348,6 +1390,10 @@ def bundle_windows(
 ):
     if "nsis" not in bundles:
         return
+    if pe_subsystem(args.binary) != PE_SUBSYSTEM_WINDOWS_GUI:
+        sys.exit(
+            f"{args.binary} is a console program, so Windows would open a console window beside the app"
+        )
     run_env = os.environ if env is None else env
     packaging_path = Path(packaging_dir)
     product = config["productName"]

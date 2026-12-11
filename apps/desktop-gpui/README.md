@@ -116,10 +116,14 @@ Pinned tabs are restored and saved with CAS: a sandbox profile through
 `desktop.PinnedTabs`. Malformed persisted pin data disables pin writes.
 Title/editor/product drafts gate navigation and quit. Closing the main window
 hides it and the app keeps running in the tray; Quit (⌘Q / Ctrl+Q, the app
-menu, or the tray) quits immediately through the drain: it flushes all note
-windows, stops/finalizes capture and awaits runtime drain. Failed saves retain
-drafts and keep windows open. OS-forced termination remains outside this
-guarantee; GPUI's generic shutdown callback has a 100 ms timeout.
+menu, or the tray) quits immediately through the drain, without progress UI: it
+flushes all note windows, stops/finalizes capture and awaits runtime drain.
+Quitting during a recording asks first (on Linux, only when zenity can show the
+question); once confirmed, the windows hide while capture finalizes for up to
+30 s, and the next launch recovers anything still unfinalized. Failed saves
+retain drafts and keep (or bring back) windows.
+OS-forced termination remains outside this guarantee; GPUI's generic shutdown
+callback has a 100 ms timeout.
 
 GPUI is pinned to an upstream `zed-industries/zed` revision without a fork or patch;
 crates.io `gpui` 0.2.2 predates upstream's accessibility integration. On Linux, GPUI needs
@@ -187,11 +191,25 @@ signing key stays the compiled one.
 
 The feed is checked at startup and every 30 minutes. With "Automatically install updates" on
 (shipping's `automatic_updates` setting), a check outside a meeting also downloads in the
-background, and the update found at startup installs as soon as it has downloaded, unless a
-meeting, onboarding or a settings page is open. Otherwise the toast and tray offer Download and
-Restart. A downloaded update installs only while the feed still offers that version, which every
-install re-checks; one the feed withdrew or replaced (a rollback) is dropped.
-Installing pauses writers and quits through the drain into the new version:
+background, quietly: no toast, and the app never restarts itself while it's in use. The update
+installs when the app quits (Quit from the app menu, the tray or the keyboard; closing the window
+only hides it), unless a meeting is live, and nothing relaunches. The download is also kept in
+the channel's cache folder (`pending-update`, the profile in a sandbox), so one the app didn't
+install as it quit (a live meeting, an exit without Quit) installs at the next launch before the
+library opens or any window shows, and the new version starts instead. That launch waits at most
+5 seconds for the feed and otherwise opens as usual; a launch that carries links and a managed
+`automatic_updates: false` skip it. macOS hands over the links that start the app only once it
+runs, so there the install waits for them, after the library has started but before any window
+opens, and a launch that brought one opens it instead. A deb package never installs on its
+own, at quit or at launch, because its install asks for an administrator password; it downloads
+quietly and installs through Restart only. The tray, the macOS app menu and Settings › General
+offer Restart to Apply Update for a downloaded update at any time. With automatic updates off,
+the toast and tray offer Download and Restart, and nothing installs at quit. A downloaded update
+installs only while the feed still offers that version, which every install re-checks (waiting at
+most 10 seconds while the app runs, 5 at launch); one the feed withdrew or replaced (a rollback)
+is dropped. After an update, the first launch shows an "Updated to Anarlog X" notice whose What's
+new opens the release notes; Settings › Release notes and ⌘K also open them. Installing pauses
+writers and quits through the drain; Restart relaunches into the new version:
 
 - macOS: the `.app.tar.gz` bundle must satisfy the running app's designated requirement
   (identifier and team), then replaces the bundle in place, keeping the previous one beside it
@@ -207,7 +225,8 @@ Installing pauses writers and quits through the drain into the new version:
   (the meeting check ran just before) and a later pass retries. Without apt-get it falls back
   to `dpkg -i`. Then `/usr/bin/<executable>` relaunches.
 - Windows: the NSIS installer runs after the drain with shipping's `/P /R /UPDATE /ARGS` and
-  relaunches the app itself.
+  relaunches the app itself; an install at quit runs it with `/P /UPDATE`, which leaves the app
+  closed.
 
 Which clients the stable feed offers a GPUI build is decided by `apps/web/vercel-build-config.ts`
 (`GPUI_BRIDGE_VERSION`).
@@ -307,9 +326,11 @@ The native app uses calibrated, consistent corner radii from `ui::theme::radius`
 `SM` 4 px, `MD` 6 px, `LG` 8 px, `XL` 12 px, `FULL` pill/circle) while leaving full-window
 roots, split-pane dividers, edge-to-edge banners, and hairlines sharp. Single-line interactive
 controls (buttons, icon buttons, single-line inputs/search, selects, segmented controls,
-chips/badges, collapsed chat bar) and single-line nav/menu rows use `radius::FULL`
-(pills/circles), while containers (cards, popovers, dialogs, textareas, multi-line rows) keep
-calibrated rounded-rectangle radii (`SM`–`XL`). `clippy.toml` disallows GPUI's uncalibrated
+chips/badges) and single-line nav/menu rows use `radius::FULL` (pills/circles), while
+containers (cards, popovers, dialogs, textareas, multi-line rows) keep calibrated
+rounded-rectangle radii (`SM`–`XL`). The chat input has one shape collapsed, open and docked: a
+pill whose corners stay at half its one-line height as the draft grows, and the floating panel's
+corners add its inset so the two stay concentric. `clippy.toml` disallows GPUI's uncalibrated
 Tailwind rounding shortcuts (`rounded_sm`, `rounded_md`, etc.) so rounded surfaces go through
 `ui::theme::radius`. Motion remains near-instant: functional transitions, such as a toast
 entering or leaving and the chat panel's reveal, take 70 ms with linear easing; decorative

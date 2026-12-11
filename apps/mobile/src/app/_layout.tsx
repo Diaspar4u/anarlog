@@ -12,15 +12,16 @@ import {
   subscribeMobileCapture,
 } from "@/audio/capture-lifecycle";
 import { recoverInterruptedRecordings } from "@/audio/recover-recordings";
-import { requiresPro } from "@/auth/companion";
 import { AuthProvider, useAuth } from "@/auth/context";
-import { ProRequiredScreen, SignInScreen } from "@/auth/screens";
+import { SignInScreen } from "@/auth/screens";
 import { useTrial } from "@/auth/use-trial";
 import { AiConsentHost } from "@/components/ai-consent-sheet";
 import { BrandLoadingView } from "@/components/brand-loading-view";
 import { ToastHost } from "@/components/toast-host";
 import { Button } from "@/components/ui/button";
 import { Spacing, Typography } from "@/constants/theme";
+import { isOnDeviceTranscriptionAvailable } from "@/data/on-device-transcription";
+import { OnDeviceTranscriptionLifecycle } from "@/data/on-device-transcription-lifecycle";
 import { initializeAnalytics, screenAnalytics } from "@/lib/analytics";
 import {
   addNavigationBreadcrumb,
@@ -131,21 +132,6 @@ function Gate() {
 
   const session = auth.session;
 
-  if (
-    requiresPro &&
-    !captureActive &&
-    auth.status === "signed_in" &&
-    !auth.billing.isPro
-  ) {
-    return (
-      <ProRequiredScreen
-        email={session?.user.email ?? ""}
-        onRefreshBilling={auth.refreshBilling}
-        onSignOut={auth.signOut}
-      />
-    );
-  }
-
   return (
     <>
       {session && auth.billing.isPro && (
@@ -155,6 +141,9 @@ function Gate() {
           accountUserId={session.user.id}
           syncEnabled={cloudSyncEnabled}
         />
+      )}
+      {session && isOnDeviceTranscriptionAvailable() && (
+        <OnDeviceTranscriptionLifecycle key={session.user.id} />
       )}
       <Screens accountUserId={session?.user.id ?? null} />
     </>
