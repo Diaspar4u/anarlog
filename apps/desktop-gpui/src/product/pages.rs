@@ -102,14 +102,16 @@ impl PreferencesView {
                     .flex()
                     .flex_col()
                     .gap_4()
-                    .child(self.switch_row(
-                        "autostart",
-                        i18n::t_resolved("Start Anarlog at login", cx),
-                        None,
-                        true,
-                        &colors,
-                        cx,
-                    ))
+                    .children((!cfg!(target_os = "macos")).then(|| {
+                        self.switch_row(
+                            "autostart",
+                            i18n::t_resolved("Start Anarlog at login", cx),
+                            None,
+                            true,
+                            &colors,
+                            cx,
+                        )
+                    }))
                     .child(self.switch_row(
                         "automatic_updates",
                         i18n::t_resolved("Automatically install updates", cx),

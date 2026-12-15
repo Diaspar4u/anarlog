@@ -589,29 +589,27 @@ fn apply_stored_preferences_waits_for_starting_runtime(cx: &mut gpui::TestAppCon
     );
 
     drop(held);
+    let ready_effect = if cfg!(target_os = "macos") {
+        crate::platform::system_settings::dock_icon("default", "dark", false)
+    } else {
+        Effect::LaunchAtLogin(true)
+    };
     for _ in 0..400 {
         cx.run_until_parked();
-        if recorded
-            .0
-            .lock()
-            .unwrap()
-            .contains(&Effect::LaunchAtLogin(true))
-        {
+        if recorded.0.lock().unwrap().contains(&ready_effect) {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     let effects = recorded.0.lock().unwrap().clone();
     assert!(
-        effects.contains(&Effect::LaunchAtLogin(true)),
-        "stored autostart side effect was not applied: {effects:?}"
+        effects.contains(&ready_effect),
+        "expected stored setting was not applied: {effects:?}"
     );
     #[cfg(target_os = "macos")]
     assert!(
-        effects.contains(&crate::platform::system_settings::dock_icon(
-            "default", "dark", false
-        )),
-        "stored dark theme did not configure dark dock icon: {effects:?}"
+        !effects.contains(&Effect::LaunchAtLogin(true)),
+        "macOS recreated a retired login item: {effects:?}"
     );
     block_on(runtime.shutdown()).unwrap();
 }

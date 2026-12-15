@@ -73,7 +73,7 @@ pub const KEYS: [&str; 3] = ["autostart", "show_app_in_dock", "show_tray_icon"];
 pub fn effect(key: &str, value: &Value) -> Option<Effect> {
     let on = value.as_bool()?;
     match key {
-        "autostart" => Some(Effect::LaunchAtLogin(on)),
+        "autostart" if !cfg!(target_os = "macos") => Some(Effect::LaunchAtLogin(on)),
         "show_app_in_dock" if cfg!(target_os = "macos") => Some(Effect::ShowInDock(on)),
         "show_tray_icon" => Some(Effect::ShowTrayIcon(on)),
         _ => None,
@@ -109,9 +109,12 @@ impl NativeSettings {
     }
 
     pub fn for_profile(channel: Option<Channel>, profile: &Path) -> Result<Self> {
-        Ok(Self {
-            login_item: LoginItem::for_profile(channel, profile)?,
-        })
+        let login_item = LoginItem::for_profile(channel, profile)?;
+        #[cfg(target_os = "macos")]
+        if channel == Some(Channel::Stable) {
+            login_item.retire_macos_agents();
+        }
+        Ok(Self { login_item })
     }
 }
 
@@ -303,6 +306,57 @@ impl LoginItem {
 
     pub fn path(&self) -> PathBuf {
         self.path_for(&self.name)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn retire_macos_agents(&self) {
+        for (label, args) in [
+            ("Anarlog", ["--background"].as_slice()),
+            ("Anarlog Native Preview (stable)", [].as_slice()),
+        ] {
+            let path = self.path_for(label);
+            if !std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file()) {
+                continue;
+            }
+            let Ok(output) = std::process::Command::new("/usr/bin/plutil")
+                .args(["-convert", "json", "-o", "-", "--"])
+                .arg(&path)
+                .output()
+            else {
+                continue;
+            };
+            if !output.status.success() {
+                continue;
+            }
+            let Ok(plist) = serde_json::from_slice::<Value>(&output.stdout) else {
+                continue;
+            };
+            let matches = plist.get("Label").and_then(Value::as_str) == Some(label)
+                && plist.get("RunAtLoad").and_then(Value::as_bool) == Some(true)
+                && plist
+                    .get("KeepAlive")
+                    .is_none_or(|value| value.as_bool() == Some(false))
+                && plist
+                    .get("ProgramArguments")
+                    .and_then(Value::as_array)
+                    .and_then(|values| values.split_first())
+                    .is_some_and(|(program, rest)| {
+                        program
+                            .as_str()
+                            .is_some_and(|program| paths_match(Path::new(program), &self.program))
+                            && rest
+                                .iter()
+                                .map(Value::as_str)
+                                .eq(args.iter().copied().map(Some))
+                    });
+            if matches
+                && let Err(error) = std::fs::remove_file(&path)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(label, %error, "failed to retire legacy Anarlog login entry");
+            }
+            // Do not boot out a job that may own this process. Both jobs only run at load.
+        }
     }
 
     fn legacy_command_matches(&self, legacy_program: &Path, legacy_args: &[String]) -> bool {
@@ -797,11 +851,40 @@ mod tests {
 
     use super::*;
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn login_migration_removes_only_agents_for_the_installed_app() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut item = LoginItem {
+            name: "Anarlog".into(),
+            program: "/Applications/Anarlog.app/Contents/MacOS/anarlog".into(),
+            args: vec!["--background".into()],
+            directory: directory.path().into(),
+            channel: Some(Channel::Stable),
+            profile: None,
+        };
+        let legacy = item.path();
+        std::fs::write(&legacy, item.contents()).unwrap();
+        item.name = "Anarlog Native Preview (stable)".into();
+        item.args.clear();
+        let preview = item.path();
+        std::fs::write(&preview, item.contents()).unwrap();
+        item.retire_macos_agents();
+        assert!(!legacy.exists() && !preview.exists());
+
+        let unrelated = item
+            .contents()
+            .replace("/Applications/Anarlog.app", "/Other/Anarlog.app");
+        std::fs::write(&preview, &unrelated).unwrap();
+        item.retire_macos_agents();
+        assert_eq!(std::fs::read_to_string(preview).unwrap(), unrelated);
+    }
+
     #[test]
     fn only_boolean_toggles_have_side_effects() {
         assert_eq!(
             effect("autostart", &json!(true)),
-            Some(Effect::LaunchAtLogin(true))
+            (!cfg!(target_os = "macos")).then_some(Effect::LaunchAtLogin(true))
         );
         assert_eq!(
             effect("show_tray_icon", &json!(false)),
