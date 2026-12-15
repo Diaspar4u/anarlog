@@ -1,11 +1,11 @@
 {
-  "version": "2.0.13-ads.1",
-  "notes": "- Recordings keep the audio already captured if it cuts out early, and intervals of silence no longer fail transcription.\n- Record can keep audio for later transcription when a transcription provider needs setup and audio retention allows it.\n- A completed transcript exports to the configured vault, even when you transcribe the recording later. Anarlog's summary is not needed.\n- Home separates upcoming meetings from past notes, and large note lists load sooner.\n- Updates from the maintained feed can install when quitting or reopening, without interrupting a recording.",
-  "pub_date": "2026-12-11T15:55:47Z",
+  "version": "2.0.13-ads.2",
+  "notes": "- Anarlog now keeps a single running instance per library on macOS, even when several launch requests arrive at login.\n- Old Anarlog launch entries are removed on upgrade. To open Anarlog automatically, add it in macOS System Settings → General → Login Items & Extensions.",
+  "pub_date": "2026-12-15T15:35:49Z",
   "platforms": {
     "darwin-aarch64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHJzaWduIHNlY3JldCBrZXkKUlVTRHdPV0NlSnkrekVRZUpZOVYrT2lsRko2aGFMb3BLL0pXSERiTVBuZ2ZBTy9TbDIxc3Y4KzhBZGZVNG5nQW96NElrRHVkSmRTSjIxenpsVnJlYWpzamw2S213ODVYOHdNPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3MDA0NDk3CWZpbGU6QW5hcmxvZy5hcHAudGFyLmd6CmI5OFB4R1hOMnpwQ21OSklZVHVibkVEbmtxOXpPWkc2VklGaFo3MERsa2hQdGpQNEZVcDlwQkVDSlROWE15anVoUEJsVm5ZN1IrRVNEOVVET1B3c0R3PT0K",
-      "url": "https://github.com/Diaspar4u/anarlog/releases/download/anarlog-v2.0.13-ads.1/Anarlog-2.0.13-ads.1-macos-aarch64.app.tar.gz"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHJzaWduIHNlY3JldCBrZXkKUlVTRHdPV0NlSnkrekpZRmZsTHFQMGtibzB1OUdhNzdWZ01XbjdsUmIwWTd0WGJyUXpLYnNyd01Ra3c3TVBjelU2dXVuMExjT1FUK3NlTlZxM1cyRDJMY0pFeVNKdGF4UXdNPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3MzQ4NzE2CWZpbGU6QW5hcmxvZy5hcHAudGFyLmd6CnlGa0pKendVVkxxWkdYcnM4TzF2UDZla3FwcXM4WDVTeHk4b3hrdjRzVUYxVDJ1VG9aYjk5d2lhVElJSVkvR2hDaWZMbU1UOXpPend0UzhwZHdaOERBPT0K",
+      "url": "https://github.com/Diaspar4u/anarlog/releases/download/anarlog-v2.0.13-ads.2/Anarlog-2.0.13-ads.2-macos-aarch64.app.tar.gz"
     }
   }
 }
