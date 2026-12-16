@@ -1,11 +1,11 @@
 {
-  "version": "2.0.13-ads.2",
-  "notes": "- Anarlog now keeps a single running instance per library on macOS, even when several launch requests arrive at login.\n- Old Anarlog launch entries are removed on upgrade. To open Anarlog automatically, add it in macOS System Settings → General → Login Items & Extensions.",
-  "pub_date": "2026-12-15T15:35:49Z",
+  "version": "2.0.13-ads.3",
+  "notes": "- Anarlog only offers to record calendar events with a video-call link. Private call links still count, and you can record manually at any time.\n- Local meeting, dictation, dictionary, template, and playback features are available without an Anarlog account. Transcription can still use your configured provider directly.",
+  "pub_date": "2026-12-16T22:45:12Z",
   "platforms": {
     "darwin-aarch64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHJzaWduIHNlY3JldCBrZXkKUlVTRHdPV0NlSnkrekpZRmZsTHFQMGtibzB1OUdhNzdWZ01XbjdsUmIwWTd0WGJyUXpLYnNyd01Ra3c3TVBjelU2dXVuMExjT1FUK3NlTlZxM1cyRDJMY0pFeVNKdGF4UXdNPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3MzQ4NzE2CWZpbGU6QW5hcmxvZy5hcHAudGFyLmd6CnlGa0pKendVVkxxWkdYcnM4TzF2UDZla3FwcXM4WDVTeHk4b3hrdjRzVUYxVDJ1VG9aYjk5d2lhVElJSVkvR2hDaWZMbU1UOXpPend0UzhwZHdaOERBPT0K",
-      "url": "https://github.com/Diaspar4u/anarlog/releases/download/anarlog-v2.0.13-ads.2/Anarlog-2.0.13-ads.2-macos-aarch64.app.tar.gz"
+      "url": "https://github.com/Diaspar4u/anarlog/releases/download/anarlog-v2.0.13-ads.3/Anarlog-2.0.13-ads.3-macos-aarch64.app.tar.gz",
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHJzaWduIHNlY3JldCBrZXkKUlVTRHdPV0NlSnkrekNkTUtneENyZEJGcTcwSUVaeDhpNEZDV1MwNlZoT1NPVWNpY252MWFMNUYzK2o2ejNRS21CZ1FoMWsxZmtUWGt6WTBqRXd1MFIvTVVzRWxiRUhoYXd3PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3NDYxMDgwCWZpbGU6QW5hcmxvZy5hcHAudGFyLmd6CmtBT0V1Y3puVTVFa0VvL3p5SnNBWVNXTkE1UktpUktOWXJrSkJ4UEdCditSMUFaRkM1STdyQzZhZ2Vncm9XZkR5QllCc1ZpOFl4V1VEVXQrYXo1ekN3PT0K"
     }
   }
 }
