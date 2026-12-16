@@ -7,7 +7,7 @@ use std::sync::Arc;
 use desktop_runtime::SessionId;
 
 use super::navigation::Route;
-use crate::product::navigation::{PAGES, Page, former_labels, opens_workspace};
+use crate::product::navigation::{PAGES, Page, available, former_labels, opens_workspace};
 
 /// Recently opened notes kept (and persisted), newest first; the dialog shows the first five.
 pub const MAX_RECENT: usize = 10;
@@ -113,6 +113,7 @@ pub fn rows_for_locale(
         .iter()
         .copied()
         .chain([SETTINGS])
+        .filter(|page| available(*page))
         .filter(|page| {
             if empty {
                 page.id == SETTINGS.id || opens_workspace(*page)

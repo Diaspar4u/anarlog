@@ -205,6 +205,11 @@ pub enum StepType {
 }
 
 impl StepType {
+    fn available_in_build(self) -> bool {
+        !crate::platform::package::maintained_local()
+            || matches!(self, Self::PreMeetingBrief | Self::Markdown)
+    }
+
     pub const ALL: [Self; 7] = [
         Self::PreMeetingBrief,
         Self::Slack,
@@ -587,6 +592,10 @@ impl Workflow {
     pub fn ready(&self) -> bool {
         !self.steps.is_empty()
             && self.steps.iter().all(Step::ready)
+            && self
+                .steps
+                .iter()
+                .all(|step| step.kind().available_in_build())
             && (self.trigger == Trigger::NoteEnhanced || !self.requires_summary())
             && (self.trigger == Trigger::BeforeMeeting
                 || !self

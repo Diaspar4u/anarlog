@@ -850,7 +850,7 @@ impl PreferencesView {
             ("typewriter-key", "Typewriter Key"),
             ("walnut", "Walnut"),
         ];
-        let pro = super::account::is_pro(cx);
+        let pro = super::account::local_features(cx);
         let stored = self.text("app_icon");
         let default = crate::platform::system_settings::DEFAULT_ICON;
         fn resolve(value: &'static str) -> &'static str {
@@ -1040,14 +1040,16 @@ impl PreferencesView {
                         &colors,
                         cx,
                     ))
-                    .child(self.switch_row(
-                        "notification_cloudsync_complete",
-                        i18n::t_resolved("Cloud sync complete", cx),
-                        None,
-                        enabled,
-                        &colors,
-                        cx,
-                    ))
+                    .when(!crate::platform::package::maintained_local(), |view| {
+                        view.child(self.switch_row(
+                            "notification_cloudsync_complete",
+                            i18n::t_resolved("Cloud sync complete", cx),
+                            None,
+                            enabled,
+                            &colors,
+                            cx,
+                        ))
+                    })
                     .child(self.switch_row(
                         "notification_event",
                         i18n::t_resolved("Event notifications", cx),
@@ -1561,7 +1563,7 @@ impl PreferencesView {
     /// `audio-settings.tsx`.
     pub(super) fn meetings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let colors = theme(window);
-        let pro = super::account::is_pro(cx);
+        let pro = super::account::local_features(cx);
         let macos = cfg!(target_os = "macos");
         let windows = cfg!(target_os = "windows");
         let share = self.text("default_meeting_share_access");
@@ -1573,36 +1575,38 @@ impl PreferencesView {
                     .flex()
                     .flex_col()
                     .gap_4()
-                    .child(setting_row(
-                        i18n::t_resolved("Default sharing", cx),
-                        None,
-                        true,
-                        self.dropdown_select(
-                            "default_meeting_share_access",
-                            vec![
-                                SelectOption::localized("me", only_me),
-                                SelectOption::localized(
-                                    "participants",
-                                    i18n::t_resolved("People in the meeting", cx),
-                                ),
-                                SelectOption::localized(
-                                    "workspace",
-                                    i18n::t_resolved("Everyone in the workspace", cx),
-                                ),
-                            ],
-                            &share,
-                            only_me,
-                            self.writable("default_meeting_share_access"),
-                            false,
-                            controls::CONTROL_WIDTH,
-                            |this, value, cx| {
-                                this.set("default_meeting_share_access", json!(value), cx)
-                            },
-                            window,
-                            cx,
-                        ),
-                        &colors,
-                    ))
+                    .when(!crate::platform::package::maintained_local(), |view| {
+                        view.child(setting_row(
+                            i18n::t_resolved("Default sharing", cx),
+                            None,
+                            true,
+                            self.dropdown_select(
+                                "default_meeting_share_access",
+                                vec![
+                                    SelectOption::localized("me", only_me),
+                                    SelectOption::localized(
+                                        "participants",
+                                        i18n::t_resolved("People in the meeting", cx),
+                                    ),
+                                    SelectOption::localized(
+                                        "workspace",
+                                        i18n::t_resolved("Everyone in the workspace", cx),
+                                    ),
+                                ],
+                                &share,
+                                only_me,
+                                self.writable("default_meeting_share_access"),
+                                false,
+                                controls::CONTROL_WIDTH,
+                                |this, value, cx| {
+                                    this.set("default_meeting_share_access", json!(value), cx)
+                                },
+                                window,
+                                cx,
+                            ),
+                            &colors,
+                        ))
+                    })
                     .child(plan_gate(
                         pro,
                         div()
@@ -1984,22 +1988,24 @@ impl PreferencesView {
                             &colors,
                         )
                     })
-                    .child(self.switch_row(
-                        "telemetry_consent",
-                        i18n::t_resolved("Share usage data", cx),
-                        None,
-                        true,
-                        &colors,
-                        cx,
-                    ))
-                    .child(self.switch_row(
-                        "crash_reporting_consent",
-                        i18n::t_resolved("Share error reports", cx),
-                        None,
-                        true,
-                        &colors,
-                        cx,
-                    )),
+                    .when(!crate::platform::package::maintained_local(), |view| {
+                        view.child(self.switch_row(
+                            "telemetry_consent",
+                            i18n::t_resolved("Share usage data", cx),
+                            None,
+                            true,
+                            &colors,
+                            cx,
+                        ))
+                        .child(self.switch_row(
+                            "crash_reporting_consent",
+                            i18n::t_resolved("Share error reports", cx),
+                            None,
+                            true,
+                            &colors,
+                            cx,
+                        ))
+                    }),
             )
             .into_any_element()
     }
@@ -2007,7 +2013,7 @@ impl PreferencesView {
     /// `settings/dictation.tsx` and `dictation-shortcut.tsx`.
     pub(super) fn dictation(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let colors = theme(window);
-        let pro = super::account::is_pro(cx);
+        let pro = super::account::local_features(cx);
         let assigned_shortcut = crate::dictation::DictationStatus::global(cx)
             .and_then(|status| status.read(cx).assigned_shortcut.clone());
         let keys = match assigned_shortcut.as_deref() {
@@ -2398,10 +2404,10 @@ impl PreferencesView {
         let colors = theme(window);
         let terms = stored_terms(&self.text("personalization_dictionary_terms"));
         let enabled =
-            super::account::is_pro(cx) && self.writable("personalization_dictionary_terms");
+            super::account::local_features(cx) && self.writable("personalization_dictionary_terms");
         page(i18n::t_resolved("Dictionary", cx), 32.)
             .child(plan_gate(
-                super::account::is_pro(cx),
+                super::account::local_features(cx),
                 div()
                     .flex()
                     .flex_col()
@@ -2645,7 +2651,7 @@ impl PreferencesView {
 
     pub(super) fn save_recording_shortcut(&mut self, shortcut: String, cx: &mut Context<Self>) {
         self.set_shortcut_capture(None, cx);
-        if super::account::is_pro(cx)
+        if super::account::local_features(cx)
             && self.flag("dictation_enabled")
             && crate::recording_shortcut::hotkeys_conflict(
                 &shortcut,

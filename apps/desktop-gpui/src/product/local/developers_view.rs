@@ -1562,7 +1562,9 @@ impl Render for DevelopersView {
             .flex()
             .flex_col()
             .gap_8()
-            .child(self.cloud_section(&colors, cx))
+            .when(!crate::platform::package::maintained_local(), |view| {
+                view.child(self.cloud_section(&colors, cx))
+            })
             .child(self.cli_section(&colors, window, cx))
             .child(self.webhooks_section(&colors, cx))
     }

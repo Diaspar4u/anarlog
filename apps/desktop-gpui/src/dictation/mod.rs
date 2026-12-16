@@ -561,7 +561,7 @@ impl Dictation {
                 ..
             }
         ) && self.access.epoch() == Some(access_epoch)
-            && crate::product::account::is_pro(cx)
+            && crate::product::account::local_features(cx)
             && self.flag("dictation_enabled")
             && self.is_current_run(owner, access_epoch)
             && !self.controller.cancelled()
@@ -572,7 +572,7 @@ impl Dictation {
         if self.preferences.is_none() {
             return;
         }
-        let pro = crate::product::account::is_pro(cx);
+        let pro = crate::product::account::local_features(cx);
         let enabled = self.flag("dictation_enabled");
         let meeting = LiveState::global(cx).is_some_and(|live| live.read(cx).current().is_some());
         let capturing = self.status.read(cx).capturing_shortcut;

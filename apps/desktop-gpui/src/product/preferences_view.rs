@@ -141,7 +141,7 @@ impl PreferencesView {
         });
         let dictionary_subscription =
             cx.subscribe(&dictionary_input, |this, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Submitted) && super::account::is_pro(cx) {
+                if matches!(event, InputEvent::Submitted) && super::account::local_features(cx) {
                     this.add_dictionary_terms(cx);
                 }
             });

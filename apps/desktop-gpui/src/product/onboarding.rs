@@ -194,6 +194,10 @@ pub enum Step {
 
 /// `config.tsx`: only macOS asks for permissions up front.
 pub fn steps(macos: bool) -> &'static [Step] {
+    if crate::platform::package::maintained_local() {
+        const LOCAL: &[Step] = &[Step::Permissions, Step::Calendar, Step::Final];
+        return if macos { LOCAL } else { &LOCAL[2..] };
+    }
     const MACOS: &[Step] = &[
         Step::Permissions,
         Step::Login,

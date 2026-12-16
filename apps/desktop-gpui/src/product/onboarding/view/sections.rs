@@ -887,28 +887,30 @@ impl OnboardingView {
                             ),
                         )
                     })
-                    .child(provider(
-                        "google",
-                        "Google",
-                        "Connect Google Calendar",
-                        self.state.google_connected,
-                        img("workspace/GoogleCalendar.svg")
-                            .w(px(15.))
-                            .h(px(16.))
-                            .into_any_element(),
-                        cx,
-                    ))
-                    .child(provider(
-                        "outlook",
-                        "Outlook",
-                        "Connect Outlook",
-                        self.state.outlook_connected,
-                        img("workspace/OutlookIcon.svg")
-                            .w(px(16.))
-                            .h(px(15.))
-                            .into_any_element(),
-                        cx,
-                    )),
+                    .when(!crate::platform::package::maintained_local(), |row| {
+                        row.child(provider(
+                            "google",
+                            "Google",
+                            "Connect Google Calendar",
+                            self.state.google_connected,
+                            img("workspace/GoogleCalendar.svg")
+                                .w(px(15.))
+                                .h(px(16.))
+                                .into_any_element(),
+                            cx,
+                        ))
+                        .child(provider(
+                            "outlook",
+                            "Outlook",
+                            "Connect Outlook",
+                            self.state.outlook_connected,
+                            img("workspace/OutlookIcon.svg")
+                                .w(px(16.))
+                                .h(px(15.))
+                                .into_any_element(),
+                            cx,
+                        ))
+                    }),
             )
             .when(!self.state.calendars.is_empty(), |column| {
                 column.child(self.calendar_selection(colors, cx))

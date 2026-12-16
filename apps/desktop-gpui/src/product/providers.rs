@@ -3702,6 +3702,9 @@ impl ProviderView {
                     catalog(self.kind)
                         .iter()
                         .filter(|info| {
+                            !crate::platform::package::maintained_local() || info.id != "anarlog"
+                        })
+                        .filter(|info| {
                             !folded(self.kind, info.id)
                                 || self.subscription_visible_in_menu(info.id, &current)
                         })
@@ -4467,6 +4470,7 @@ impl Render for ProviderView {
         let query = self.search.read(cx).buffer.text.trim().to_lowercase();
         let cards = catalog(self.kind)
             .iter()
+            .filter(|info| !crate::platform::package::maintained_local() || info.id != "anarlog")
             .filter(|info| !info.built_in)
             .filter(|info| !folded(self.kind, info.id) || !query.is_empty())
             .filter(|info| {

@@ -170,7 +170,9 @@ async fn execute(
             | MeetingTool::FindRelatedMeetings { .. }
             | MeetingTool::WebSearch { .. }
     );
-    if pro_only && !context.pro {
+    let local_unlocked = crate::platform::package::maintained_local()
+        && !matches!(tool, MeetingTool::WebSearch { .. });
+    if pro_only && !context.pro && !local_unlocked {
         return Err(failure(PRO_REQUIRED));
     }
     match tool {

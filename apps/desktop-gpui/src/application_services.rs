@@ -214,7 +214,13 @@ impl NativeServices {
     ) -> Result<Self> {
         let api = std::env::var("VITE_API_URL").unwrap_or_else(|_| "https://api.anarlog.so".into());
         anlg_host::set_first_party_api(&api);
-        let cloud_config = config(&runtime, &storage, &api).await;
+        let cloud_config = if crate::platform::package::maintained_local() {
+            Err(failure(
+                "Anarlog-hosted services are not included in this build",
+            ))
+        } else {
+            config(&runtime, &storage, &api).await
+        };
         let shipping_store = storage.shipping_store();
         let profile = storage.root;
         // A channel run uses the shipping channel's secure store and names, so the secrets the

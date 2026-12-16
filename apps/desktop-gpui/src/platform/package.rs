@@ -12,6 +12,12 @@ use anlg_desktop_identity::Channel;
 /// else Cargo's. Cargo's stays fixed so `--locked` builds keep working.
 pub const VERSION: &str = version(option_env!("APP_VERSION"), env!("CARGO_PKG_VERSION"));
 
+pub fn maintained_local() -> bool {
+    VERSION.split_once("-ads.").is_some_and(|(_, revision)| {
+        !revision.is_empty() && revision.bytes().all(|byte| byte.is_ascii_digit())
+    })
+}
+
 const fn version(release: Option<&'static str>, cargo: &'static str) -> &'static str {
     match release {
         Some(release) if !release.is_empty() => release,

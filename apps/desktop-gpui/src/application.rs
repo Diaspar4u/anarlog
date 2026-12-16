@@ -2829,10 +2829,13 @@ impl Render for ApplicationView {
                     self.title_menu(window, cx).filter(|_| !input_blocked),
                     |view, menu| view.child(menu),
                 )
-                .when(!input_blocked, |view| {
-                    view.child(self.trial_dialogs.clone())
-                        .child(self.device_approval.clone())
-                })
+                .when(
+                    !input_blocked && !crate::platform::package::maintained_local(),
+                    |view| {
+                        view.child(self.trial_dialogs.clone())
+                            .child(self.device_approval.clone())
+                    },
+                )
                 .into_any_element()
         };
         let root = div()

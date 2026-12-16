@@ -252,6 +252,10 @@ pub fn is_pro(cx: &App) -> bool {
         .is_some_and(|account| account.is_pro(now()))
 }
 
+pub fn local_features(cx: &App) -> bool {
+    crate::platform::package::maintained_local() || is_pro(cx)
+}
+
 pub fn is_paid(cx: &App) -> bool {
     cx.try_global::<Account>()
         .is_some_and(|account| account.is_paid(now()))
@@ -261,6 +265,8 @@ pub fn is_paid(cx: &App) -> bool {
 /// the account belongs to a workspace.
 pub fn locked(page: &str, requires_pro: bool, account: &Account) -> bool {
     requires_pro
+        && !(crate::platform::package::maintained_local()
+            && matches!(page, "dictation" | "dictionary" | "automations"))
         && !account.is_pro(now())
         && !(page == "team"
             && account
@@ -272,6 +278,9 @@ pub fn locked(page: &str, requires_pro: bool, account: &Account) -> bool {
 /// `useNotifyPlanRequired("pro")`: a warning toast whose Upgrade opens checkout.
 pub fn notify_plan_required(cx: &mut App) {
     use crate::application::toasts;
+    if crate::platform::package::maintained_local() {
+        return;
+    }
     let message = crate::i18n::t_resolved("This requires Anarlog Pro", cx);
     let upgrade = crate::i18n::t_resolved("Upgrade", cx);
     toasts::show(

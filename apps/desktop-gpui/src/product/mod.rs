@@ -238,6 +238,17 @@ impl ProductPane {
     }
 
     pub fn open_route(&mut self, route: ProductRoute, window: &mut Window, cx: &mut Context<Self>) {
+        if crate::platform::package::maintained_local()
+            && matches!(
+                &route,
+                ProductRoute::Account
+                    | ProductRoute::Billing
+                    | ProductRoute::CloudSync
+                    | ProductRoute::Share(_)
+            )
+        {
+            return;
+        }
         self.route = route.clone();
         self.scope.session_id = match &route {
             ProductRoute::Share(id) | ProductRoute::Export(id) => Some(id.clone()),
@@ -495,6 +506,9 @@ impl ProductPane {
     /// `useNotifyPlanRequired`: a six-second warning toast whose Upgrade opens checkout.
     /// Presses within 400 ms of the last one are ignored, like `PlanGate`.
     pub(crate) fn notify_plan_required(&mut self, cx: &mut Context<Self>) {
+        if crate::platform::package::maintained_local() {
+            return;
+        }
         const TOTAL: u64 = 6_000;
         const TICK: u64 = 100;
         let now = std::time::Instant::now();

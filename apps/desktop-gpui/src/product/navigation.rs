@@ -327,10 +327,19 @@ const ADVANCED: &[(&str, &[&str])] = &[(
 /// These open from Account and billing or Integrations rather than the settings sidebar; Cmd-K
 /// still lists them.
 pub fn in_sidebar(page: Page) -> bool {
-    !matches!(
-        page.id,
-        "referrals" | "insights" | "imports" | "crm" | "automations"
-    )
+    available(page)
+        && !matches!(
+            page.id,
+            "referrals" | "insights" | "imports" | "crm" | "automations"
+        )
+}
+
+pub fn available(page: Page) -> bool {
+    !crate::platform::package::maintained_local()
+        || !matches!(
+            page.id,
+            "account" | "referrals" | "insights" | "team" | "sync" | "crm"
+        )
 }
 
 /// Labels of pages since merged into `page`, so Cmd-K still finds their new home.
@@ -365,7 +374,7 @@ pub fn page(id: &str) -> Page {
     };
     PAGES
         .iter()
-        .find(|page| page.id == id)
+        .find(|page| page.id == id && available(**page))
         .copied()
         .unwrap_or(PAGES[0])
 }
@@ -373,11 +382,23 @@ pub fn page(id: &str) -> Page {
 /// Every whitespace-separated query term must appear in the English or localized
 /// group, label, or search terms for `locale`.
 pub fn matches(page: Page, query: &str, locale: &str) -> bool {
-    matches_terms(
-        [page.group, page.label].iter().chain(page.terms),
-        query,
-        locale,
-    )
+    if !available(page) {
+        return false;
+    }
+    let terms = page.terms.iter().filter(|term| {
+        !crate::platform::package::maintained_local()
+            || !matches!(
+                **term,
+                "Default sharing"
+                    | "Cloud sync complete"
+                    | "CRM"
+                    | "Cloud API & Connectors"
+                    | "Cloud API keys"
+                    | "Share usage data"
+                    | "Send sanitized crash and error reports to help improve Anarlog."
+            )
+    });
+    matches_terms([page.group, page.label].iter().chain(terms), query, locale)
 }
 
 /// Whether `query` finds `page` and one of its words names a row the page keeps under
@@ -433,6 +454,20 @@ mod tests {
     }
 
     #[test]
+    fn maintained_settings_expose_local_controls_but_no_vendor_account() {
+        let local = crate::platform::package::maintained_local();
+        assert_eq!(page("account").id, if local { "app" } else { "account" });
+        assert_eq!(found("billing").is_empty(), local);
+        assert_eq!(found("default sharing").is_empty(), local);
+        assert_eq!(found("start when meeting begins"), ["meetings"]);
+        assert_eq!(found("dictionary"), ["dictionary"]);
+        assert_eq!(
+            crate::product::account::locked("dictionary", true, &Default::default()),
+            !local
+        );
+    }
+
+    #[test]
     fn aliases_resolve_like_shipping_navigation() {
         for (alias, canonical) in [
             ("data", "imports"),
@@ -461,7 +496,10 @@ mod tests {
             ["notifications", "dictation", "meetings", "permissions"]
         );
         assert!(found("no such setting").is_empty());
-        assert_eq!(found("").len(), PAGES.len());
+        assert_eq!(
+            found("").len(),
+            PAGES.iter().filter(|page| available(**page)).count()
+        );
     }
 
     #[test]

@@ -38,6 +38,7 @@ pub fn app_start_ms() -> u64 {
 }
 
 pub fn set_telemetry_enabled(enabled: bool) {
+    let enabled = enabled && !crate::platform::package::maintained_local();
     TELEMETRY_ENABLED.store(enabled, Ordering::SeqCst);
     anlg_host::set_usage_data_shared(enabled);
     sentry::refresh_session();
@@ -48,6 +49,7 @@ pub fn set_telemetry_enabled(enabled: bool) {
 }
 
 pub fn set_crash_reporting_enabled(enabled: bool) {
+    let enabled = enabled && !crate::platform::package::maintained_local();
     CRASH_REPORTING_ENABLED.store(enabled, Ordering::SeqCst);
     sentry::refresh_session();
 }

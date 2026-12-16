@@ -292,7 +292,8 @@ impl AutomationsView {
 
     fn billing_ready(cx: &gpui::App) -> bool {
         let account = account::current(cx);
-        account.signed_in() && account.claims.is_some()
+        crate::platform::package::maintained_local()
+            || (account.signed_in() && account.claims.is_some())
     }
 
     /// Runs a write; errors become an error toast.
@@ -433,7 +434,7 @@ impl AutomationsView {
     }
 
     fn set_enabled(&mut self, workflow: Workflow, enabled: bool, cx: &mut Context<Self>) {
-        if enabled && !account::is_pro(cx) {
+        if enabled && !account::local_features(cx) {
             self.notify_pro(cx);
             return;
         }
@@ -837,6 +838,13 @@ impl AutomationsView {
             .collect::<Vec<_>>();
         STARTERS
             .iter()
+            .filter(|starter| {
+                !crate::platform::package::maintained_local()
+                    || matches!(
+                        starter.id,
+                        StarterId::PreMeetingBrief | StarterId::MarkdownExport
+                    )
+            })
             .filter(|starter| {
                 matches(starter.title)
                     || matches(crate::i18n::t(starter.title, cx))
@@ -1357,7 +1365,7 @@ impl AutomationsView {
             ),
         };
         let ready_billing = Self::billing_ready(cx);
-        let pro = account::is_pro(cx);
+        let pro = account::local_features(cx);
         let enabled = workflow.enabled;
         let toggle = workflow.clone();
         let enable_disabled = !ready_billing || self.pending || (pro && !workflow.ready());
@@ -1365,15 +1373,17 @@ impl AutomationsView {
             .flex()
             .items_center()
             .gap_2()
-            .child(
-                list::share_button("automation-share", colors, cx).on_click({
-                    let (id, title): (Arc<str>, Arc<str>) = (
-                        workflow.id.clone(),
-                        workflow.localized_display_title(cx).into(),
-                    );
-                    cx.listener(move |this, _, _, cx| this.share(id.clone(), title.clone(), cx))
-                }),
-            )
+            .when(!crate::platform::package::maintained_local(), |view| {
+                view.child(
+                    list::share_button("automation-share", colors, cx).on_click({
+                        let (id, title): (Arc<str>, Arc<str>) = (
+                            workflow.id.clone(),
+                            workflow.localized_display_title(cx).into(),
+                        );
+                        cx.listener(move |this, _, _, cx| this.share(id.clone(), title.clone(), cx))
+                    }),
+                )
+            })
             .child(if enabled {
                 button(
                     "automation-disable",
@@ -1682,6 +1692,7 @@ impl AutomationsView {
                     .when(open, |view| {
                         let options = StepType::ALL
                             .into_iter()
+                            .filter(|kind| kind.available_in_build())
                             .map(|kind| {
                                 let id = id.clone();
                                 SelectOption {
@@ -1745,6 +1756,7 @@ impl AutomationsView {
             .when(open, |view| {
                 let options = StepType::ALL
                     .into_iter()
+                    .filter(|kind| kind.available_in_build())
                     .map(|kind| {
                         let (workflow_id, step_id) = (workflow_id.clone(), step_id.clone());
                         SelectOption {
@@ -2999,7 +3011,7 @@ impl AutomationsView {
         let enabled = self.settings.starter_enabled(id);
         let ready = self.settings.starter_ready(id);
         let billing = Self::billing_ready(cx);
-        let pro = account::is_pro(cx);
+        let pro = account::local_features(cx);
         let pending = self.pending;
         let enable_blocked = !billing || pending || (pro && !ready);
         let header = div()
@@ -3090,7 +3102,7 @@ impl AutomationsView {
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if !Self::billing_ready(cx) || this.pending {
-                            } else if !account::is_pro(cx) {
+                            } else if !account::local_features(cx) {
                                 this.notify_pro(cx);
                             } else {
                                 this.starter(id, StarterCommand::SaveDraft, cx);
@@ -3122,7 +3134,7 @@ impl AutomationsView {
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if enable_blocked {
-                            } else if !account::is_pro(cx) {
+                            } else if !account::local_features(cx) {
                                 this.notify_pro(cx);
                             } else {
                                 this.starter(id, StarterCommand::SetEnabled(true), cx);
