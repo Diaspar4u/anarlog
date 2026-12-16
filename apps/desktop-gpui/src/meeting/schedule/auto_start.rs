@@ -33,7 +33,8 @@ pub const MEETINGS_SQL: &str = "SELECT e.id, e.started_at, e.ended_at, e.meeting
                 OR (a.id = 'ignored_recurring_series' AND e.recurrence_series_id <> ''
                     AND json_extract(ignored.value,'$.id') = e.recurrence_series_id))) AS ignored
     FROM events e
-    WHERE e.deleted_at IS NULL AND e.is_all_day = 0 AND e.started_at <> '' AND e.meeting_link <> ''";
+    WHERE e.deleted_at IS NULL AND e.is_all_day = 0 AND e.started_at <> ''
+        AND trim(e.meeting_link, char(9, 10, 13, 32)) <> ''";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Meeting {

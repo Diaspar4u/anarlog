@@ -263,6 +263,9 @@ impl Reminders {
         self.notified.retain(|_, at| now - *at <= REMINDER_TTL);
         let mut due = Vec::new();
         for event in events {
+            if event.meeting_link.trim().is_empty() {
+                continue;
+            }
             let until = event.start - now;
             let key = format!("event-{}-{}", event.id, event.start.timestamp_millis());
             if until <= chrono::TimeDelta::zero() {
@@ -274,7 +277,6 @@ impl Reminders {
             }
             self.notified.insert(key.clone(), now);
             let minutes = (until.num_milliseconds() + 59_999) / 60_000;
-            let link = !event.meeting_link.trim().is_empty();
             let mut notification = Notification::builder()
                 .key(key)
                 .title(if event.title.is_empty() {
@@ -296,14 +298,10 @@ impl Reminders {
                     event_id: event.id.clone(),
                 })
                 .start_time(event.start.timestamp())
-                .action_label(if link {
-                    crate::i18n::t_static(locale, "Join & record")
-                } else {
-                    crate::i18n::t_static(locale, "Start recording")
-                })
+                .action_label(crate::i18n::t_static(locale, "Join & record"))
                 .action(NotificationAction::JoinAndRecord)
                 .build();
-            notification.action_menu = link.then(|| NotificationActionMenu {
+            notification.action_menu = Some(NotificationActionMenu {
                 label: crate::i18n::t_static(locale, "Open meeting").into(),
                 action: NotificationAction::OpenMeeting,
             });
@@ -443,7 +441,7 @@ mod tests {
     }
 
     #[test]
-    fn event_reminders_fire_once_inside_five_minutes_and_rearm_for_a_moved_start() {
+    fn event_reminders_skip_linkless_blocks_and_fire_once_per_call_start() {
         let now = Utc::now();
         let event = ReminderEvent {
             id: "event-1".into(),
@@ -456,8 +454,14 @@ mod tests {
             start: now + chrono::TimeDelta::minutes(6),
             ..event.clone()
         };
+        let linkless = ReminderEvent {
+            id: "gym".into(),
+            title: "Gym".into(),
+            meeting_link: " \t".into(),
+            ..event.clone()
+        };
         let mut reminders = Reminders::default();
-        let due = reminders.due(&[event.clone(), far], now);
+        let due = reminders.due(&[event.clone(), far, linkless], now);
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].message, "Starting in 2 minutes");
         assert_eq!(due[0].action, Some(NotificationAction::JoinAndRecord));

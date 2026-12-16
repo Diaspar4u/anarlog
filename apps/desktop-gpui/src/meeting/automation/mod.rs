@@ -828,6 +828,7 @@ fn reminder_events(runtime: &RuntimeHandle) -> Result<desktop_runtime::Reply<Vec
                     "SELECT e.id, substr(e.title,1,4096) AS title, e.started_at, substr(e.meeting_link,1,4096) AS meeting_link
                      FROM events e
                      WHERE e.deleted_at IS NULL AND e.started_at <> '' AND e.is_all_day = 0
+                        AND trim(e.meeting_link, char(9, 10, 13, 32)) <> ''
                         AND julianday(e.started_at) BETWEEN julianday('now','-1 day') AND julianday('now','+1 day')
                         AND {NOT_IGNORED}
                      ORDER BY e.started_at, e.id LIMIT 512"
