@@ -1,11 +1,11 @@
 {
-  "version": "2.0.13-ads.3",
-  "notes": "- Anarlog only offers to record calendar events with a video-call link. Private call links still count, and you can record manually at any time.\n- Local meeting, dictation, dictionary, template, and playback features are available without an Anarlog account. Transcription can still use your configured provider directly.",
-  "pub_date": "2026-12-16T22:45:12Z",
+  "version": "2.0.19-ads.1",
+  "notes": "- Start a new recording while the previous one is saving.\n- Anarlog stops only the intended recording when a call or capture ends, and surfaces recording and recovery failures that were previously silent.\n- Find voice and dictation settings more easily in the reorganized Settings.\n- The fork retains the macOS single-instance lock, your configured media vault, automatic transcript export, and account-free local features.",
+  "pub_date": "2026-12-17T21:35:09Z",
   "platforms": {
     "darwin-aarch64": {
-      "url": "https://github.com/Diaspar4u/anarlog/releases/download/anarlog-v2.0.13-ads.3/Anarlog-2.0.13-ads.3-macos-aarch64.app.tar.gz",
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHJzaWduIHNlY3JldCBrZXkKUlVTRHdPV0NlSnkrekNkTUtneENyZEJGcTcwSUVaeDhpNEZDV1MwNlZoT1NPVWNpY252MWFMNUYzK2o2ejNRS21CZ1FoMWsxZmtUWGt6WTBqRXd1MFIvTVVzRWxiRUhoYXd3PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3NDYxMDgwCWZpbGU6QW5hcmxvZy5hcHAudGFyLmd6CmtBT0V1Y3puVTVFa0VvL3p5SnNBWVNXTkE1UktpUktOWXJrSkJ4UEdCditSMUFaRkM1STdyQzZhZ2Vncm9XZkR5QllCc1ZpOFl4V1VEVXQrYXo1ekN3PT0K"
+      "url": "https://github.com/Diaspar4u/anarlog/releases/download/anarlog-v2.0.19-ads.1/Anarlog-2.0.19-ads.1-macos-aarch64.app.tar.gz",
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHJzaWduIHNlY3JldCBrZXkKUlVTRHdPV0NlSnkrekF0S1RRcHp6KzJYSkdWSEJtWXVLWHJVUDU2R01RTDZDOXVZT0liTGlsS0lnczRqVE9hMG5JT1loQW80aWlPdlpMT0tZazB4cGoyU2pRNndFSTM1U0FRPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3NTQzMjk0CWZpbGU6QW5hcmxvZy5hcHAudGFyLmd6Ck5odXRjQmZ0NnR1Z0dvUlYyazM2RXZ2UXJYYjlZRDBPNVIrMHVmL1UwV0t0ZGZmYWFQV0VhUTRSSW1ZM2daQnRaRVBaeGtYRnVsWHVvU2FBYkR1akFBPT0K"
     }
   }
 }
