@@ -411,7 +411,7 @@
       "general",
       "telemetry_consent"
     ],
-    "default": true
+    "default": false
   },
   "crash_reporting_consent": {
     "type": "boolean",
@@ -419,7 +419,7 @@
       "general",
       "crash_reporting_consent"
     ],
-    "default": true
+    "default": false
   },
   "lock_app": {
     "type": "boolean",

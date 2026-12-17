@@ -71,6 +71,9 @@ impl WorkspaceView {
     }
 
     pub(super) fn watch_star_prompt(&mut self, cx: &mut Context<Self>) {
+        if crate::platform::package::maintained_local() {
+            return;
+        }
         let runtime = self.runtime.clone();
         cx.spawn(async move |this, cx| {
             let answered =

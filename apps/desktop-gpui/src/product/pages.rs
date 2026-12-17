@@ -1967,42 +1967,7 @@ impl PreferencesView {
         let retention = self.text("audio_retention");
         let retention_keys = ["audio_retention", "save_recordings"];
         page(32.)
-            .children(self.lock_banner(
-                &[
-                    "telemetry_consent",
-                    "crash_reporting_consent",
-                    "audio_retention",
-                    "save_recordings",
-                ],
-                &colors,
-                cx,
-            ))
-            .child(
-                div()
-                    .child(section_title(i18n::t_resolved("Shared with Anarlog", cx)).mb_4())
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_4()
-                            .child(self.switch_row(
-                                "telemetry_consent",
-                                i18n::t_resolved("Share usage data", cx),
-                                None,
-                                true,
-                                &colors,
-                                cx,
-                            ))
-                            .child(self.switch_row(
-                                "crash_reporting_consent",
-                                i18n::t_resolved("Share error reports", cx),
-                                None,
-                                true,
-                                &colors,
-                                cx,
-                            )),
-                    ),
-            )
+            .children(self.lock_banner(&retention_keys, &colors, cx))
             .child(
                 div()
                     .child(section_title(i18n::t_resolved("On this device", cx)).mb_4())

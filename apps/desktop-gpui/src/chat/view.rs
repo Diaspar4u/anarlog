@@ -360,6 +360,8 @@ pub fn overlay(
 ) -> Option<AnyElement> {
     let colors = theme(window);
     let mode = chat.read(cx).mode;
+    let with_field =
+        mode == ChatMode::FloatingClosed && !crate::platform::package::maintained_local();
     let lift = if matches!(route, Route::Home) {
         px(HOME_LIFT)
     } else {
@@ -367,8 +369,7 @@ pub fn overlay(
     };
     match mode {
         ChatMode::FloatingClosed | ChatMode::RightPanelOpen
-            if state::shows_cta(route)
-                && (mode == ChatMode::FloatingClosed || button.is_some()) =>
+            if state::shows_cta(route) && (with_field || button.is_some()) =>
         {
             let open = chat.clone();
             let dark = dark(window);
@@ -390,7 +391,6 @@ pub fn overlay(
                 )
             };
             let (raised, sunk) = relief(edge, gpui::white().opacity(highlight), dark);
-            let with_field = mode == ChatMode::FloatingClosed;
             let with_button = button.is_some();
             let button = button.map(|button| {
                 if with_field {

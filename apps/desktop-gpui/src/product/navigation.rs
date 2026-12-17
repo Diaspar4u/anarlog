@@ -243,10 +243,6 @@ pub const PAGES: &[Page] = &[
         "product/ShieldCheckIcon.svg",
         &[
             "Privacy",
-            "Shared with Anarlog",
-            "Share usage data",
-            "Share error reports",
-            "Send sanitized crash and error reports to help improve Anarlog.",
             "On this device",
             "Keep recordings",
             "Audio file retention",

@@ -103,6 +103,28 @@ pub(crate) fn consent_test_guard() -> std::sync::MutexGuard<'static, ()> {
     guard
 }
 
+#[cfg(test)]
+#[test]
+fn maintained_build_keeps_vendor_reporting_off_with_saved_opt_ins() {
+    assert_eq!(
+        consent_from_settings(&settings::decode(&[]).unwrap()),
+        (false, false)
+    );
+    if crate::platform::package::maintained_local() {
+        let _guard = consent_test_guard();
+        let saved = settings::decode(&[
+            json!({"id":"telemetry_consent", "value_json":"true", "source_rank":0}),
+            json!({"id":"crash_reporting_consent", "value_json":"true", "source_rank":0}),
+        ])
+        .unwrap();
+        assert_eq!(saved["telemetry_consent"].value, true);
+        assert_eq!(saved["crash_reporting_consent"].value, true);
+        apply_consent(&saved);
+        assert!(!telemetry_enabled());
+        assert!(!crash_reporting_enabled());
+    }
+}
+
 pub fn telemetry_enabled() -> bool {
     TELEMETRY_ENABLED.load(Ordering::SeqCst)
 }
@@ -112,10 +134,13 @@ pub fn crash_reporting_enabled() -> bool {
 }
 
 pub fn consent_from_settings(snapshot: &Snapshot) -> (bool, bool) {
+    if crate::platform::package::maintained_local() {
+        return (false, false);
+    }
     let telemetry = snapshot
         .get("telemetry_consent")
         .and_then(|setting| setting.value.as_bool())
-        .unwrap_or(true);
+        .unwrap_or(false);
     let crash = snapshot
         .get("crash_reporting_consent")
         .filter(|setting| setting.source != "Default")
@@ -125,6 +150,9 @@ pub fn consent_from_settings(snapshot: &Snapshot) -> (bool, bool) {
 }
 
 pub fn load_startup_consent(database: &Path) -> (bool, bool) {
+    if crate::platform::package::maintained_local() {
+        return (false, false);
+    }
     let managed = match database
         .parent()
         .map(|dir| anlg_db_app::read_managed_settings(&dir.join("managed_settings.json")))
@@ -246,6 +274,9 @@ fn read_database_consent_rows(database: &Path) -> Option<Vec<Value>> {
 }
 
 pub fn init_sentry(channel: Option<Channel>) -> Option<::sentry::ClientInitGuard> {
+    if crate::platform::package::maintained_local() {
+        return None;
+    }
     desktop_runtime::report_cloudsync_initialization_failures(|failure| {
         capture_operational_error_with_code(
             "cloud_sync_initialize",
@@ -259,6 +290,9 @@ pub fn init_sentry(channel: Option<Channel>) -> Option<::sentry::ClientInitGuard
 }
 
 pub fn init_analytics(channel: Option<Channel>, shipping_store: Option<Arc<StoreJson>>) {
+    if crate::platform::package::maintained_local() {
+        return;
+    }
     analytics::init(channel, shipping_store);
     report_distinct_id();
 }
