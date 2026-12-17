@@ -31,7 +31,7 @@ export function PrivacySection() {
   return (
     <section className="py-16 md:py-20">
       <div>
-        <h2 className="text-2xl leading-tight font-semibold tracking-tight text-[#756b5d] md:text-3xl">
+        <h2 className="text-color text-2xl leading-tight tracking-wide md:text-4xl">
           Private from call to file
         </h2>
         <p className="mx-auto mt-6 max-w-2xl text-lg leading-8 text-[#4f4940]">
@@ -40,7 +40,7 @@ export function PrivacySection() {
         </p>
       </div>
 
-      <div className="relative left-1/2 mt-6 w-screen max-w-[1120px] -translate-x-1/2">
+      <div className="relative left-1/2 mt-6 w-[100cqw] max-w-[1120px] -translate-x-1/2">
         <div className="grid gap-4 md:flex md:items-start md:justify-between md:gap-0">
           {privacyCommitments.map((commitment) => {
             return (
@@ -77,7 +77,7 @@ function PrivacyVisual({
     return (
       <div className="flex h-24 items-center justify-center select-none md:h-28 md:w-full">
         <div
-          className="relative h-20 w-44 md:h-24 md:w-48"
+          className="relative h-20 w-44 transform-3d md:h-24 md:w-48"
           role="img"
           aria-label="AI option cards cycling between cloud, key, and chip"
         >
@@ -110,7 +110,7 @@ function LocalFilesVisual() {
       <img
         src="/icons/file.webp"
         alt=""
-        className="w-10 rotate-[3deg] object-contain transition-transform duration-75 hover:rotate-[7deg]"
+        className="duration-base w-10 rotate-[3deg] object-contain transition-transform hover:rotate-[7deg]"
         draggable={false}
       />
       <img
@@ -118,7 +118,7 @@ function LocalFilesVisual() {
         alt=""
         width={160}
         height={221}
-        className="w-10 rotate-[-5deg] object-contain transition-transform duration-75 hover:rotate-[-9deg]"
+        className="duration-base w-10 rotate-[-5deg] object-contain transition-transform hover:rotate-[-9deg]"
         draggable={false}
       />
       <img
@@ -126,7 +126,7 @@ function LocalFilesVisual() {
         alt=""
         width={1004}
         height={841}
-        className="w-14 object-contain transition-transform duration-75 hover:rotate-[3deg]"
+        className="duration-base w-14 object-contain transition-transform hover:rotate-[3deg]"
         draggable={false}
       />
       <img
@@ -134,13 +134,13 @@ function LocalFilesVisual() {
         alt=""
         width={160}
         height={221}
-        className="w-10 rotate-[6deg] object-contain transition-transform duration-75 hover:rotate-[10deg]"
+        className="duration-base w-10 rotate-[6deg] object-contain transition-transform hover:rotate-[10deg]"
         draggable={false}
       />
       <img
         src="/icons/file.webp"
         alt=""
-        className="w-10 rotate-[-4deg] object-contain transition-transform duration-75 hover:rotate-[-8deg]"
+        className="duration-base w-10 rotate-[-4deg] object-contain transition-transform hover:rotate-[-8deg]"
         draggable={false}
       />
     </div>

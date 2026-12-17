@@ -212,7 +212,6 @@ impl CloudServices {
 }
 
 impl Core {
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn resolve_share_conflict<'a>(
         &'a self,
         services: &Services,
@@ -255,9 +254,6 @@ impl Core {
             .ok_or_else(|| failure("Invalid attachment list"))?;
         match decision {
             ConflictDecision::KeepRemote => {
-                // Capture the desktop baseline once BEFORE acknowledging remotely or modifying
-                // cache, journal, or sync state so a flush/read failure leaves the conflict intact
-                // and both markers agree on the exact same local snapshot.
                 let captured_local = match self
                     .conflict_source_for_summary(
                         services,
@@ -365,9 +361,6 @@ impl Core {
                 .await?;
             }
             ConflictDecision::PublishLocal => {
-                // Keep the reviewed snapshot and retryable mutation intact until the snapshot PUT
-                // succeeds; a failed PUT leaves the conflict review retryable, and a newer 409
-                // replaces the reviewed snapshot with the newer conflict.
                 self.publish_conflict_resolution_locked(
                     services,
                     lease,

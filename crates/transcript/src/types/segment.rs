@@ -1,6 +1,4 @@
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize, specta::Type,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[repr(i32)]
 pub enum ChannelProfile {
     DirectMic = 0,
@@ -19,7 +17,7 @@ impl From<i32> for ChannelProfile {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize, specta::Type)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct SegmentKey {
     pub channel: ChannelProfile,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -34,7 +32,7 @@ impl SegmentKey {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, specta::Type)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SegmentWord {
     pub text: String,
     pub start_ms: i64,
@@ -45,28 +43,19 @@ pub struct SegmentWord {
     pub id: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, specta::Type)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Segment {
     pub key: SegmentKey,
     pub words: Vec<SegmentWord>,
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, specta::Type)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SegmentBuilderOptions {
     pub max_gap_ms: Option<i64>,
     pub complete_channels: Option<Vec<ChannelProfile>>,
     pub min_segment_words: Option<usize>,
     pub min_segment_ms: Option<i64>,
-    /// `(start_ms, end_ms)` ranges, in the same clock as word timestamps, where the
-    /// microphone was isolated and provider diarization was off. Index-less mic
-    /// words inside a range may inherit the channel's only named speaker; words
-    /// outside it cannot, so voices from shared-mic intervals stay unnamed.
     pub isolated_mic_ranges: Option<Vec<(i64, i64)>>,
-    /// Human an index-less mic word inside `isolated_mic_ranges` falls back to
-    /// when the channel has no single named speaker. Set only by callers that
-    /// know the isolated mic can only carry the local voice (the live engine
-    /// under an isolation verdict); the settled render resolves the same
-    /// words through speaker-context intervals instead.
     pub isolated_mic_human: Option<String>,
 }
 

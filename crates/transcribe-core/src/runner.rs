@@ -3,12 +3,11 @@ use std::time::Duration;
 use anlg_audio_chunking::{Chunker, SpeechChunker, SpeechChunkingConfig};
 
 use crate::{
-    Coverage, Engine, TARGET_SAMPLE_RATE, Timing, Window, WindowCoverage, coverage::classify,
+    Coverage, Engine, TARGET_SAMPLE_RATE, Timing, Window, WindowCoverage, classify_window,
 };
 
 const SPEECH_REDEMPTION_TIME: Duration = Duration::from_millis(150);
 
-/// Transcribed text with times in seconds from the start of the channel.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Segment {
     pub start: f64,
@@ -33,9 +32,6 @@ impl ChannelTranscript {
     }
 }
 
-/// Transcribes one 16 kHz mono channel: splits it into the engine's windows, detects speech in
-/// each, and records every window's coverage, so a window that heard speech but returned no or
-/// too little text is reported rather than dropped.
 pub fn run(
     engine: &mut dyn Engine,
     samples: &[f32],
@@ -70,7 +66,7 @@ pub fn run(
             .map(|text| text.timings.as_slice())
             .unwrap_or_default();
         let last_timing_end = timings.iter().map(|timing| timing.end).reduce(f64::max);
-        let status = classify(
+        let status = classify_window(
             result.is_ok(),
             text,
             speech_seconds,

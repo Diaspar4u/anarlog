@@ -1,6 +1,7 @@
 use std::{collections::HashSet, sync::Arc};
 
 use crate::ui::a11y::Accessible;
+use crate::ui::components::{Button, ButtonVariant};
 use chrono::{Datelike, Utc};
 use chrono_tz::Tz;
 use desktop_runtime::{LibraryPage, SessionId};
@@ -9,42 +10,44 @@ use gpui::{
     Window, div, linear_color_stop, linear_gradient, list, prelude::*, px, svg,
 };
 
+use super::resource_list::{MenuItem, native_context_menu};
 pub(super) use super::timeline::folder_label;
-use super::timeline::{self, EventWindow, Grouping, Row, Source, Timeline, View, local_time};
+use super::timeline::{self, EventWindow, Row, Source, Timeline, local_time};
 use crate::meeting::{
     live::{LiveState, SessionMode},
     widgets::{dancing_sticks, spinner as spinner_icon},
 };
 use crate::ui::theme::{Theme, monospace_font, radius, theme};
 
-const HEADING_HEIGHT: f32 = 28.;
+const LABEL_HEIGHT: f32 = 16.;
+const SECTION_GAP: f32 = 24.;
+const FADE_HEIGHT: f32 = 28.;
+const SCROLL_TOP_DURATION: std::time::Duration = std::time::Duration::from_millis(250);
 const NOTE_ROW_HEIGHT: f32 = 54.;
-/// More new rows than this replace the list with height estimates instead of splicing them in.
 const BULK_ROWS: usize = 64;
 
 pub struct LibraryView {
     page: Arc<LibraryPage>,
     events: EventWindow,
-    view: View,
     timeline: Timeline,
     keys: Vec<RowKey>,
     selection: Selection,
     active: Option<SessionId>,
     recording: HashSet<SessionId>,
-    /// The calendar event whose note is being created or found.
     opening: Option<Arc<str>>,
     scroll: ListState,
     focus: FocusHandle,
+    title_row: Option<Pixels>,
+    top_focus: FocusHandle,
+    calendar_focus: FocusHandle,
+    scrolling_to_top: Option<(std::time::Instant, Pixels)>,
     menu: Option<NoteMenu>,
     menu_index: usize,
     use_24_hour_time: bool,
     timezone: Option<Tz>,
     show_folder: bool,
     show_tags: bool,
-    /// A row `scroll_row_to` anchored at the top, centred once its neighbours are measured.
     centring: Option<(usize, f32, bool)>,
-    /// The open note's row has not loaded yet; reveal it when it does, like shipping's
-    /// selected-row ref.
     reveal_active: bool,
     _locale_subscription: gpui::Subscription,
 }
@@ -54,9 +57,7 @@ struct NoteMenu {
     position: gpui::Point<gpui::Pixels>,
     ids: Arc<[SessionId]>,
     bulk: bool,
-    /// An event row's tracking id and series, for its delete menu.
     event: Option<(Arc<str>, Arc<str>)>,
-    /// The note's Lock / Unlock Note label, when device authentication is available.
     lock: Option<&'static str>,
 }
 
@@ -98,22 +99,17 @@ pub enum OpenNote {
     Current(SessionId),
     Window(SessionId),
     Reveal(SessionId),
-    /// Deletes at once with an Undo toast.
     Delete(Arc<[SessionId]>),
-    /// A multi-selection's delete, which asks first.
     DeleteSelected(Arc<[SessionId]>),
-    /// Files notes into `folder` ("" takes them out); `create` makes the folder first.
     Move {
         ids: Arc<[SessionId]>,
         folder: Arc<str>,
         create: bool,
     },
-    /// A calendar event without a note yet; the workspace creates or finds its note.
     Event(Arc<str>),
-    /// Hide a calendar event or its recurring series.
     Ignore(anlg_db_app::IgnoredCalendarItemKind, Arc<str>),
-    /// The live item's stop control.
-    StopListening,
+    Calendar,
+    StopListening(SessionId),
 }
 impl EventEmitter<OpenNote> for LibraryView {}
 
@@ -155,14 +151,12 @@ impl Selection {
     }
 }
 
-/// Stable row identity, so a new note or a passing minute does not reset the scroll.
 #[derive(Clone, PartialEq)]
 enum RowKey {
     Heading(Arc<str>),
     Session(SessionId),
     Event(Arc<str>),
     Section(Arc<str>),
-    /// The Upcoming card, by its days and items, so a changed card is measured again.
     Upcoming(Vec<RowKey>),
 }
 
@@ -195,11 +189,19 @@ fn row_keys(timeline: &Timeline, page: &LibraryPage, events: &EventWindow) -> Ve
 
 impl LibraryView {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let scroll = ListState::new(0, ListAlignment::Top, px(256.));
+        let max_viewport_height = cx
+            .displays()
+            .iter()
+            .map(|display| display.bounds().size.height / crate::zoom::STEPS[0])
+            .max()
+            .unwrap_or(px(256.));
+        let scroll = ListState::new(0, ListAlignment::Top, max_viewport_height);
         let entity = cx.entity().downgrade();
-        // The sticky heading and the fade depend on the scroll position.
         scroll.set_scroll_handler(move |_, _, cx| {
-            let _ = entity.update(cx, |_, cx| cx.notify());
+            let _ = entity.update(cx, |this, cx| {
+                this.scrolling_to_top = None;
+                cx.notify()
+            });
         });
         let locale_subscription =
             cx.observe_global::<crate::i18n::LocaleState>(|this, cx| this.rebuild(true, cx));
@@ -210,7 +212,6 @@ impl LibraryView {
                 has_more: false,
             }),
             events: EventWindow::default(),
-            view: View::default(),
             timeline: Timeline::default(),
             keys: Vec::new(),
             selection: Selection::default(),
@@ -219,6 +220,10 @@ impl LibraryView {
             opening: None,
             scroll,
             focus: cx.focus_handle(),
+            title_row: None,
+            top_focus: cx.focus_handle().tab_stop(true),
+            calendar_focus: cx.focus_handle().tab_stop(true),
+            scrolling_to_top: None,
             menu: None,
             menu_index: 0,
             use_24_hour_time: false,
@@ -253,15 +258,11 @@ impl LibraryView {
         }
     }
 
-    pub fn view(&self) -> View {
-        self.view
-    }
-
-    pub fn set_view(&mut self, view: View, cx: &mut Context<Self>) {
-        if self.view != view {
-            self.view = view;
-            self.timeline = Timeline::default();
-            self.rebuild(false, cx);
+    pub fn set_title_row(&mut self, title_row: Option<Pixels>, cx: &mut Context<Self>) {
+        if self.title_row != title_row {
+            self.title_row = title_row;
+            self.scroll.remeasure_items(0..self.keys.len().min(1));
+            cx.notify();
         }
     }
 
@@ -283,23 +284,19 @@ impl LibraryView {
         }
     }
 
-    /// The viewer's local date.
     pub fn today(&self) -> chrono::NaiveDate {
         local_time(Utc::now(), self.timezone).date_naive()
     }
 
-    /// Re-derives time-dependent rows and returns when to call again.
     pub fn tick(&mut self, cx: &mut Context<Self>) -> std::time::Duration {
         self.rebuild(false, cx);
         self.timeline.next_refresh()
     }
 
-    /// Whether Home has no Upcoming section and no past notes, so it shows its shortcuts.
     pub fn is_empty(&self) -> bool {
         self.timeline.rows.is_empty()
     }
 
-    /// The meeting the collapsed sidebar badge points at, unless it is the open note.
     pub fn has_upcoming_meeting(&self) -> bool {
         self.timeline
             .meeting
@@ -316,7 +313,6 @@ impl LibraryView {
         let timeline = timeline::build_for_locale(
             &self.page.items,
             &events,
-            self.view,
             Utc::now(),
             self.timezone,
             crate::i18n::current_locale(cx),
@@ -333,9 +329,6 @@ impl LibraryView {
             .count();
         let (replaced, inserted) = (prefix..old.len() - suffix, keys.len() - prefix - suffix);
         if self.timeline.rows.is_empty() || inserted > BULK_ROWS {
-            // GPUI counts a row it hasn't drawn as zero height and stops each scroll at the
-            // drawn rows, so one multi-notch wheel event moved about a screen. Rows that arrive
-            // in bulk get an estimated height instead, and the top row stays where it was.
             let top = self.scroll.logical_scroll_top();
             self.scroll
                 .reset_with_uniform_height(keys.len(), px(NOTE_ROW_HEIGHT));
@@ -355,7 +348,6 @@ impl LibraryView {
                 });
             }
         } else {
-            // Splice only the rows that changed, so refreshes keep the scroll position.
             if !replaced.is_empty() || inserted > 0 {
                 self.scroll.splice(replaced, inserted);
             }
@@ -392,13 +384,12 @@ impl LibraryView {
         }
     }
 
-    /// Shipping's `scrollTimelineItemIntoView`: only a row outside, or within 12px of an edge
-    /// of, the viewport moves, and it lands centred a little above the middle.
     fn reveal_row(&mut self, row: usize) {
         let viewport = self.scroll.viewport_bounds();
         let margin = px(12.);
         let visible = self.scroll.bounds_for_item(row).is_some_and(|item| {
-            item.top() >= viewport.top() + margin && item.bottom() <= viewport.bottom() - margin
+            item.top() >= viewport.top() + self.header_height()
+                && item.bottom() <= viewport.bottom() - margin
         });
         if !visible {
             self.scroll_row_to(row, 0.45);
@@ -434,6 +425,19 @@ impl LibraryView {
         }
     }
 
+    fn open_menu(&mut self, menu: NoteMenu, window: &Window, cx: &mut Context<Self>) {
+        let items: Vec<MenuItem> = menu.labels(cx).into_iter().map(MenuItem::new).collect();
+        let (position, chosen) = (menu.position, menu.clone());
+        if !native_context_menu(position, &items, window, cx, move |this, index, _, cx| {
+            this.menu = Some(chosen);
+            this.menu_action(index, cx);
+        }) {
+            self.menu = Some(menu);
+            self.menu_index = 0;
+        }
+        cx.notify();
+    }
+
     fn menu_action(&mut self, index: usize, cx: &mut Context<Self>) {
         let Some(menu) = self.menu.take() else {
             return;
@@ -467,7 +471,6 @@ impl LibraryView {
             .collect()
     }
 
-    /// Session ids in Home's order, for keyboard and range selection.
     fn visible_sessions(&self) -> Vec<SessionId> {
         self.timeline
             .order()
@@ -478,10 +481,6 @@ impl LibraryView {
             .collect()
     }
 
-    /// Scrolls a row so its middle sits at `ratio` of the viewport height.
-    /// Puts `row`'s centre at `ratio` of the viewport height. Rows the list has not laid out
-    /// yet have no height, so the row is anchored first and centred on the next frame, after
-    /// the anchored layout measured it and the rows above it.
     fn scroll_row_to(&mut self, row: usize, ratio: f32) {
         self.scroll.scroll_to(ListOffset {
             item_ix: row,
@@ -496,8 +495,6 @@ impl LibraryView {
                 self.centring = Some((row, ratio, true));
                 window.request_animation_frame();
             }
-            // Measured from where the row landed: near the end the list clamps the anchor, so
-            // the row is not necessarily at the top.
             Some((row, ratio, true)) => {
                 if let Some(bounds) = self.scroll.bounds_for_item(row) {
                     let viewport = self.scroll.viewport_bounds();
@@ -512,7 +509,6 @@ impl LibraryView {
         }
     }
 
-    /// How far the timeline can still scroll down.
     fn remaining_scroll(&self) -> Pixels {
         let offset = -self.scroll.scroll_px_offset_for_scrollbar().y;
         self.scroll.max_offset_for_scrollbar().y - offset
@@ -525,33 +521,26 @@ impl LibraryView {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let colors = theme(window);
-        let date_grouping = self.view.grouping == Grouping::Date;
         match self.timeline.rows.get(row).cloned() {
             None => div().into_any_element(),
-            Some(Row::Section { label, locale }) => div()
+            Some(Row::Section { label, locale }) => self
+                .label_row(label.clone(), row, colors)
                 .id(("timeline-section", row))
-                .a11y_heading(gpui::SharedString::from(label.clone()), 2)
+                .a11y_heading(gpui::SharedString::from(label), 2)
                 .a11y_language(locale)
-                .pl_3()
-                .pt(px(if row == 0 { 4. } else { 24. }))
-                .pb_2()
-                .text_xs()
-                .line_height(px(16.))
-                .font_weight(crate::ui::theme::MEDIUM)
-                .text_color(colors.muted_foreground)
-                .child(gpui::SharedString::from(label))
                 .block_mouse_except_scroll()
                 .into_any_element(),
             Some(Row::Upcoming) => {
                 self.upcoming_card(colors, crate::ui::theme::is_dark(window), cx)
             }
-            Some(Row::Heading { label, locale }) => heading(label.clone(), colors)
+            Some(Row::Heading { label, locale }) => self
+                .label_row(label.clone(), row, colors)
                 .id(("timeline-heading", row))
-                .a11y_heading(gpui::SharedString::from(label), 3)
+                .a11y_heading(gpui::SharedString::from(label), 2)
                 .when_some(locale, |heading, locale| heading.a11y_language(locale))
                 .block_mouse_except_scroll()
                 .into_any_element(),
-            Some(Row::Item { item }) => self.render_item(item, date_grouping, colors, cx),
+            Some(Row::Item { item }) => self.render_item(item, colors, cx),
         }
     }
 
@@ -565,7 +554,6 @@ impl LibraryView {
             .to_string()
     }
 
-    /// The Upcoming card: one row per day, the date beside that day's meetings and notes.
     fn upcoming_card(
         &mut self,
         colors: Theme,
@@ -582,8 +570,6 @@ impl LibraryView {
             .rounded(radius::XL)
             .border_1()
             .border_color(colors.border)
-            // A step lighter than Home's `card` canvas. In light mode that canvas is already
-            // white, so the card stays white and its hairline sets it apart.
             .bg(if dark { colors.muted } else { colors.card });
         if days.is_empty() {
             let none = crate::i18n::t_resolved("No upcoming events", cx);
@@ -602,11 +588,14 @@ impl LibraryView {
                 )
                 .into_any_element();
         }
+        let today =
+            local_time(self.timeline.now.unwrap_or_else(Utc::now), self.timezone).date_naive();
         card.children(days.into_iter().enumerate().map(|(index, day)| {
             let date = day.date;
+            let (name, caption) = upcoming_date(date, today);
             div()
                 .id(("upcoming-day", index))
-                .a11y_group(gpui::Role::Group, date.format("%A, %B %-d").to_string())
+                .a11y_group(gpui::Role::Group, name)
                 .flex()
                 .gap_2()
                 .p_2()
@@ -621,15 +610,27 @@ impl LibraryView {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .pl_2()
+                        .pl(px(3.))
                         .child(
-                            // Wide enough for two digits, so month and weekday line up.
                             div()
-                                .min_w(px(28.))
+                                .size(px(36.))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
                                 .text_2xl()
                                 .line_height(px(28.))
                                 .font_weight(crate::ui::theme::MEDIUM)
-                                .text_color(colors.foreground)
+                                .map(|number| {
+                                    if date == today {
+                                        number
+                                            .justify_center()
+                                            .rounded(radius::FULL)
+                                            .bg(colors.today)
+                                            .text_color(colors.today_foreground)
+                                    } else {
+                                        number.text_color(colors.foreground)
+                                    }
+                                })
                                 .child(date.day().to_string()),
                         )
                         .child(
@@ -639,8 +640,7 @@ impl LibraryView {
                                 .text_xs()
                                 .line_height(px(14.))
                                 .text_color(colors.muted_foreground)
-                                .child(date.format("%b").to_string())
-                                .child(date.format("%a").to_string()),
+                                .children(caption),
                         ),
                 )
                 .child(
@@ -654,7 +654,6 @@ impl LibraryView {
         .into_any_element()
     }
 
-    /// A meeting or note in the Upcoming card, opened like a timeline row.
     fn upcoming_entry(
         &mut self,
         item: usize,
@@ -795,7 +794,7 @@ impl LibraryView {
                     colors.muted_foreground,
                 ))
             })
-            .when(live, |view| {
+            .when_some(session.clone().filter(|_| live), |view, session| {
                 let stop_listening = crate::i18n::t_resolved("Stop listening", cx);
                 view.child(
                     div()
@@ -811,9 +810,9 @@ impl LibraryView {
                         .justify_center()
                         .hover(|style| style.bg(colors.destructive.opacity(0.15)))
                         .cursor_pointer()
-                        .on_click(cx.listener(|_, _, _, cx| {
+                        .on_click(cx.listener(move |_, _, _, cx| {
                             cx.stop_propagation();
-                            cx.emit(OpenNote::StopListening);
+                            cx.emit(OpenNote::StopListening(session.clone()));
                         }))
                         .child(
                             div()
@@ -845,8 +844,6 @@ impl LibraryView {
             .into_any_element()
     }
 
-    /// A timeline item's mouse handling: open on click, the note or event menu on right-click,
-    /// and dragging a note into chat or another note.
     fn interactive(
         &self,
         view: gpui::Stateful<gpui::Div>,
@@ -871,7 +868,7 @@ impl LibraryView {
                     this.focus.focus(window, cx);
                     let ids = this.selected_ids();
                     let bulk = !ids.is_empty();
-                    this.menu = Some(NoteMenu {
+                    let menu = NoteMenu {
                         position: event.position,
                         ids: if bulk {
                             ids
@@ -883,14 +880,12 @@ impl LibraryView {
                         lock: super::note_lock::menu_row(&session, cx)
                             .filter(|_| !bulk)
                             .map(|(_, label, _)| label),
-                    });
-                    this.menu_index = 0;
+                    };
+                    this.open_menu(menu, window, cx);
                     cx.stop_propagation();
-                    cx.notify();
                 }),
             )
         })
-        // Shipping's timeline items drag into chat (as context) and into notes (as a mention).
         .when_some(session, |view, session| {
             view.on_drag(
                 crate::editor::drop::SessionDrag::localized(session, &title, cx),
@@ -902,16 +897,15 @@ impl LibraryView {
                 gpui::MouseButton::Right,
                 cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
                     this.focus.focus(window, cx);
-                    this.menu = Some(NoteMenu {
+                    let menu = NoteMenu {
                         position: event.position,
                         ids: Arc::from([]),
                         bulk: false,
                         event: Some(event_ids.clone()),
                         lock: None,
-                    });
-                    this.menu_index = 0;
+                    };
+                    this.open_menu(menu, window, cx);
                     cx.stop_propagation();
-                    cx.notify();
                 }),
             )
         })
@@ -960,7 +954,6 @@ impl LibraryView {
     fn render_item(
         &mut self,
         item: usize,
-        date_grouping: bool,
         colors: Theme,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
@@ -988,7 +981,7 @@ impl LibraryView {
                 (
                     gpui::SharedString::from(session.id.0.clone()),
                     session.title.clone(),
-                    if self.show_folder && date_grouping {
+                    if self.show_folder {
                         folder_label(&session.folder_path)
                     } else {
                         String::new()
@@ -1016,7 +1009,6 @@ impl LibraryView {
             .as_ref()
             .map(|id| LiveState::mode(cx, id))
             .unwrap_or_default();
-        // Shipping turns only an actively listening note red; finalizing shows a spinner.
         let live = match LiveState::global(cx) {
             Some(_) => mode == SessionMode::Active,
             None => session
@@ -1033,13 +1025,11 @@ impl LibraryView {
             .as_ref()
             .is_some_and(|id| self.selection.ids.contains(id) || self.active.as_ref() == Some(id));
         let spinner = event_opening || !selected && !live && mode == SessionMode::Finalizing;
-        // Shipping's row puts the lock before the spinner, inside the item's padding.
         let lock_glyph = session
             .as_ref()
             .and_then(|id| super::note_lock::glyph(id, colors.muted_foreground, cx));
         let lock_right = if live { 40. } else { 12. } + if spinner { 22. } else { 0. };
         let extra_rows = usize::from(!folder.is_empty()) + usize::from(!tags.is_empty());
-        // Shipping's row is a `<button>` named by its visible text.
         let untitled = crate::i18n::t("Untitled", cx);
         let locked_note = crate::i18n::t("Locked note", cx);
         let label = [
@@ -1058,9 +1048,6 @@ impl LibraryView {
         .collect::<Vec<_>>()
         .join(", ");
         let cursor = session.is_some() && self.selection.cursor == session;
-        // Shipping's stylesheet never generates the item's `bg-destructive/8`, `bg-destructive/20`
-        // and `text-destructive-foreground/65` classes, so upcoming items have no tint or gauge
-        // track and live metadata stays full white. Match what ships.
         let secondary = if live {
             colors.destructive_foreground
         } else {
@@ -1183,7 +1170,7 @@ impl LibraryView {
                         )),
                 )
             })
-            .when(live, |view| {
+            .when_some(session.clone().filter(|_| live), |view, session| {
                 let white = gpui::white();
                 let stop_listening = crate::i18n::t_resolved("Stop listening", cx);
                 view.child(
@@ -1207,9 +1194,9 @@ impl LibraryView {
                                 .text_color(white.opacity(0.8))
                                 .hover(|style| style.bg(white.opacity(0.15)).text_color(white))
                                 .cursor_pointer()
-                                .on_click(cx.listener(|_, _, _, cx| {
+                                .on_click(cx.listener(move |_, _, _, cx| {
                                     cx.stop_propagation();
-                                    cx.emit(OpenNote::StopListening);
+                                    cx.emit(OpenNote::StopListening(session.clone()));
                                 }))
                                 .child(
                                     div()
@@ -1240,74 +1227,261 @@ impl LibraryView {
             .into_any_element()
     }
 
-    /// Shipping's `sticky` bucket heading: one pins at a time, and the next bucket pushes it up
-    /// and out of the timeline, which clips it like the scroll container clips CSS sticky.
-    fn sticky_heading(&self, colors: Theme) -> Option<gpui::Div> {
+    pub(super) fn header_height(&self) -> Pixels {
+        self.title_row.unwrap_or(px(40.))
+    }
+
+    fn label_row(&self, label: Arc<str>, row: usize, colors: Theme) -> gpui::Div {
+        if row == 0 {
+            div().h(self.header_height())
+        } else {
+            section_label(label, colors).pt(px(SECTION_GAP)).pb_2()
+        }
+    }
+
+    fn sticky_heading(&self, height: Pixels, colors: Theme) -> (gpui::Div, f32) {
         let top = self.scroll.logical_scroll_top();
-        if top.item_ix == 0 && top.offset_in_item <= px(0.) {
-            return None;
+        let mut slot = div().flex_1().min_w_0().h_full().overflow_hidden();
+        let Some((index, mut label)) = self.timeline.label_for(top.item_ix.saturating_sub(1))
+        else {
+            return (slot, 0.);
+        };
+        let mut fade = if top.item_ix == 0 {
+            (top.offset_in_item / px(FADE_HEIGHT)).clamp(0., 1.)
+        } else {
+            1.
+        };
+        let pin = (height - px(LABEL_HEIGHT)) / 2.;
+        let line = |index| {
+            self.scroll
+                .bounds_for_item(index)
+                .map(|bounds| bounds.top() - self.scroll.viewport_bounds().top() + px(SECTION_GAP))
+        };
+        let mut y = pin;
+        let mut next = self.timeline.label_after(index);
+        while let Some((index, text)) = next {
+            let Some(incoming) = line(index) else { break };
+            if incoming > pin {
+                y = y.min(incoming - height);
+                fade = fade.min(((incoming - height) / px(FADE_HEIGHT)).clamp(0., 1.));
+                if incoming < height {
+                    slot = slot.child(
+                        section_label(text.clone(), colors)
+                            .absolute()
+                            .top(incoming)
+                            .w_full(),
+                    );
+                }
+                break;
+            }
+            label = text;
+            next = self.timeline.label_after(index);
         }
-        let (index, label, end) = self.timeline.sticky(top.item_ix)?;
-        if index == top.item_ix && top.offset_in_item <= px(0.) {
-            return None;
-        }
-        let viewport = self.scroll.viewport_bounds();
-        let shift = end
-            .and_then(|end| self.scroll.bounds_for_item(end))
-            .map_or(px(0.), |bounds| {
-                (bounds.top() - viewport.top() - px(HEADING_HEIGHT)).min(px(0.))
-            });
-        Some(
-            div().absolute().inset_0().overflow_hidden().child(
-                div()
+        (
+            slot.child(
+                section_label(label.clone(), colors)
                     .absolute()
-                    .top(shift)
-                    .left_0()
-                    .right_0()
-                    .child(heading(label.clone(), colors)),
+                    .top(y)
+                    .w_full(),
             ),
+            fade,
         )
+    }
+
+    fn shows_scroll_top(&self) -> bool {
+        let screen = self.scroll.viewport_bounds().size.height;
+        screen > px(0.) && -self.scroll.scroll_px_offset_for_scrollbar().y > screen
+    }
+
+    fn scroll_to_top(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if cx.reduce_motion() {
+            self.scroll.scroll_to(ListOffset::default());
+        } else {
+            let offset = -self.scroll.scroll_px_offset_for_scrollbar().y;
+            self.scrolling_to_top = Some((cx.background_executor().now(), offset));
+        }
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn step_scroll_to_top(&mut self, window: &Window, cx: &gpui::App) {
+        let Some((start, distance)) = self.scrolling_to_top else {
+            return;
+        };
+        let elapsed = cx
+            .background_executor()
+            .now()
+            .saturating_duration_since(start);
+        let progress = elapsed.as_secs_f32() / SCROLL_TOP_DURATION.as_secs_f32();
+        if progress >= 1. {
+            self.scrolling_to_top = None;
+            self.scroll.scroll_to(ListOffset::default());
+            return;
+        }
+        let goal = distance * (1. - progress).powi(3);
+        self.scroll
+            .scroll_by(goal + self.scroll.scroll_px_offset_for_scrollbar().y);
+        window.request_animation_frame();
+    }
+
+    fn title_band(&self, colors: Theme, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
+        let height = self.header_height();
+        let scroll_top = self.shows_scroll_top();
+        let (id, text, icon, focus, hidden) = if scroll_top {
+            (
+                "timeline-scroll-top",
+                "Scroll to top",
+                "workspace/ArrowUp02Icon.svg",
+                &self.top_focus,
+                &self.calendar_focus,
+            )
+        } else {
+            (
+                "open-calendar",
+                "Open calendar",
+                "workspace/Calendar03Icon.svg",
+                &self.calendar_focus,
+                &self.top_focus,
+            )
+        };
+        if hidden.is_focused(window) {
+            self.focus.focus(window, cx);
+        }
+        let label = crate::i18n::t_resolved(text, cx);
+        let button = Button::new(id, ButtonVariant::Outline, &colors)
+            .max_w_full()
+            .a11y_button(label.text)
+            .child(div().min_w_0().truncate().child(label.text))
+            .a11y_language(label.locale)
+            .track_focus(focus)
+            .when(focus.is_focused(window), |button| {
+                button.border_color(colors.ring)
+            })
+            .block_mouse_except_scroll()
+            .child(
+                svg()
+                    .path(icon)
+                    .size(px(14.))
+                    .text_color(colors.muted_foreground),
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if scroll_top {
+                    this.scroll_to_top(window, cx);
+                } else {
+                    cx.emit(OpenNote::Calendar);
+                }
+            }));
+        let (heading, opacity) = self.sticky_heading(height, colors);
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .child(
+                div()
+                    .h(height)
+                    .pr_2()
+                    .flex()
+                    .items_center()
+                    .bg(colors.card)
+                    .block_mouse_except_scroll()
+                    .when(self.title_row.is_some(), |row| {
+                        row.child(crate::platform::windows::title_area().absolute().inset_0())
+                    })
+                    .child(heading)
+                    .child(button),
+            )
+            .when(opacity > 0., |band| {
+                band.child(fade(colors.card, true).opacity(opacity))
+            })
+    }
+
+    fn tab_to_header(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let modifiers = event.keystroke.modifiers;
+        if event.keystroke.key != "tab"
+            || modifiers.control
+            || modifiers.alt
+            || modifiers.platform
+            || modifiers.function
+            || self.menu.is_some()
+        {
+            return;
+        }
+        let header = if self.shows_scroll_top() {
+            &self.top_focus
+        } else {
+            &self.calendar_focus
+        };
+        let next = if header.is_focused(window) {
+            &self.focus
+        } else if self.focus.is_focused(window) {
+            header
+        } else {
+            return;
+        };
+        next.focus(window, cx);
+        cx.stop_propagation();
+        cx.notify();
     }
 }
 
-fn heading(label: Arc<str>, colors: Theme) -> gpui::Div {
+fn section_label(label: Arc<str>, colors: Theme) -> gpui::Div {
     div()
-        .h(px(HEADING_HEIGHT))
-        .pr_1()
-        .pb_1()
         .pl_3()
-        .bg(colors.card)
-        .text_color(colors.foreground)
-        .text_base()
-        .line_height(px(24.))
-        .font_weight(gpui::FontWeight::BOLD)
+        .truncate()
+        .text_xs()
+        .line_height(px(LABEL_HEIGHT))
+        .font_weight(crate::ui::theme::MEDIUM)
+        .text_color(colors.muted_foreground)
         .child(gpui::SharedString::from(label))
 }
 
-fn fade(color: Hsla) -> gpui::Div {
-    div()
-        .absolute()
-        .left_0()
-        .right_0()
-        .bottom_0()
-        .h(px(28.))
-        .bg(linear_gradient(
-            180.,
-            linear_color_stop(color.opacity(0.), 0.),
-            linear_color_stop(color, 1.),
-        ))
+fn upcoming_date(date: chrono::NaiveDate, today: chrono::NaiveDate) -> (String, Vec<String>) {
+    let name = date.format("%A, %B %-d").to_string();
+    let name = if date == today {
+        format!("Today, {name}")
+    } else {
+        name
+    };
+    let other_month = (date.year(), date.month()) != (today.year(), today.month());
+    let caption = other_month
+        .then(|| date.format("%b").to_string())
+        .into_iter()
+        .chain([date.format("%a").to_string()])
+        .collect();
+    (name, caption)
+}
+
+fn fade(color: Hsla, top: bool) -> gpui::Div {
+    let (from, to) = if top {
+        (color, color.opacity(0.))
+    } else {
+        (color.opacity(0.), color)
+    };
+    div().h(px(FADE_HEIGHT)).bg(linear_gradient(
+        180.,
+        linear_color_stop(from, 0.),
+        linear_color_stop(to, 1.),
+    ))
 }
 
 impl Render for LibraryView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.centre_row(window);
+        self.step_scroll_to_top(window, cx);
         let colors = theme(window);
         let remaining = self.remaining_scroll();
-        let sticky = self.sticky_heading(colors);
-        div()
+        let timeline = div()
             .id("timeline")
             .a11y_group(gpui::Role::List, "Timeline")
-            .size_full()
+            .w_full()
+            .flex_1()
+            .min_h_0()
             .relative()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
@@ -1385,8 +1559,15 @@ impl Render for LibraryView {
                 )
                 .size_full(),
             )
-            .when(remaining > px(12.), |view| view.child(fade(colors.card)))
-            .when_some(sticky, |view, sticky| view.child(sticky))
+            .when(remaining > px(12.), |view| {
+                view.child(
+                    fade(colors.card, false)
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom_0(),
+                )
+            })
             .when_some(self.menu.clone(), |view, menu| {
                 view.child(gpui::deferred(
                     gpui::anchored()
@@ -1436,7 +1617,15 @@ impl Render for LibraryView {
                                 )),
                         ),
                 ))
-            })
+            });
+        div()
+            .size_full()
+            .relative()
+            .flex()
+            .flex_col()
+            .on_key_down(cx.listener(Self::tab_to_header))
+            .child(timeline)
+            .child(self.title_band(colors, window, cx))
     }
 }
 
@@ -1502,7 +1691,6 @@ mod tests {
                 );
             });
         };
-        // The last rows cannot scroll to the top, so they are centred from where they land.
         library.update(cx, |library, cx| {
             library.set_active(Some(SessionId("note-58".into())), cx)
         });
@@ -1512,8 +1700,6 @@ mod tests {
             "a hidden row scrolls into view"
         );
         assert_shown("note-58", cx);
-        // A note opened before its row loads, like one created from a calendar event, is
-        // revealed once the row arrives.
         library.update(cx, |library, cx| {
             library.set_active(Some(SessionId("note-2".into())), cx);
             library.set_active(Some(SessionId("note-59".into())), cx);
@@ -1564,10 +1750,8 @@ mod tests {
             });
             cx.run_until_parked();
         };
-        // Startup shows an empty page before the library query returns.
         set_page(0, cx);
         set_page(500, cx);
-        // One Windows wheel event for 32 notches at three lines each.
         cx.simulate_event(gpui::ScrollEvent {
             position: gpui::point(px(140.), px(200.)),
             delta: gpui::ScrollDelta::Lines(gpui::point(0., -96.)),
@@ -1578,15 +1762,37 @@ mod tests {
             library.read_with(cx, |library, _| library.scroll.logical_scroll_top())
         };
         let scrolled = top(cx);
-        // 1,920 px passes roughly 23 rows of 54 px notes and 28 px headings.
         assert!(
             scrolled.item_ix >= 18,
             "the list stopped at row {}",
             scrolled.item_ix
         );
-        // Older notes arriving in bulk below the viewport leave the visible rows in place.
         set_page(700, cx);
         assert_eq!(top(cx), scrolled);
+    }
+
+    #[test]
+    fn upcoming_marks_today_and_names_only_another_month() {
+        let date = |year, month, day| chrono::NaiveDate::from_ymd_opt(year, month, day).unwrap();
+        let today = date(2026, 12, 30);
+        let words = |parts: &[&str]| {
+            parts
+                .iter()
+                .map(|part| part.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            upcoming_date(today, today),
+            ("Today, Wednesday, December 30".into(), words(&["Wed"]))
+        );
+        assert_eq!(
+            upcoming_date(date(2026, 12, 31), today),
+            ("Thursday, December 31".into(), words(&["Thu"]))
+        );
+        assert_eq!(
+            upcoming_date(date(2027, 1, 2), today),
+            ("Saturday, January 2".into(), words(&["Jan", "Sat"]))
+        );
     }
 
     #[test]
@@ -1709,11 +1915,6 @@ mod tests {
             Some("es")
         );
         assert_eq!(
-            tree.find(Role::Heading, "Notas anteriores")
-                .effective_language(),
-            Some("es")
-        );
-        assert_eq!(
             tree.find(Role::Heading, "a week ago").effective_language(),
             Some("en")
         );
@@ -1727,30 +1928,6 @@ mod tests {
         assert_eq!(
             ko_tree.find(Role::Heading, "예정").effective_language(),
             Some("ko")
-        );
-
-        window.update_view(|host, _, cx| {
-            host.library.update(cx, |library, cx| {
-                library.set_view(
-                    View {
-                        grouping: Grouping::Folder,
-                        ordering: super::timeline::Ordering::Newest,
-                    },
-                    cx,
-                );
-            });
-        });
-        let folder_tree = window.draw_tree();
-        assert_eq!(
-            folder_tree.find(Role::Heading, "Clients").raw().language(),
-            None
-        );
-        let no_folder = crate::i18n::t_resolved_for("ko", "No folder");
-        assert_eq!(
-            folder_tree
-                .find(Role::Heading, no_folder.text)
-                .effective_language(),
-            Some(no_folder.locale)
         );
     }
 
@@ -1817,14 +1994,7 @@ mod tests {
                 "a connected calendar keeps Upcoming, empty or not"
             );
             library.set_events(standup(now + chrono::Duration::days(2), false), cx);
-            library.set_view(
-                View {
-                    grouping: Grouping::Folder,
-                    ordering: super::timeline::Ordering::Newest,
-                },
-                cx,
-            );
-            assert!(!library.is_empty(), "Upcoming ignores the sort");
+            assert!(!library.is_empty());
             library.set_events(EventWindow::default(), cx);
             assert!(library.is_empty());
             library.set_page(

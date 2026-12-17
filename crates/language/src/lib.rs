@@ -96,10 +96,6 @@ impl Language {
         code
     }
 
-    // Fallbacks derive less specific codes instead of mutating the canonical
-    // tag. An alpha region intentionally blocks the language-only fallback
-    // ("en-US" does not match ["en"]), matching the pre-script-aware behavior
-    // where only region-less tags fell back to the bare language code.
     pub fn matches_any_code(&self, supported: &[&str]) -> bool {
         let bcp47 = self.bcp47_code();
         if supported.contains(&bcp47.as_str()) {
@@ -125,12 +121,6 @@ fn titlecase(part: &str) -> String {
     match chars.next() {
         Some(first) => first.to_ascii_uppercase().to_string() + chars.as_str(),
         None => lower,
-    }
-}
-
-impl specta::Type for Language {
-    fn inline(_: &mut specta::TypeCollection, _: specta::Generics) -> specta::DataType {
-        specta::DataType::Primitive(specta::datatype::PrimitiveType::String)
     }
 }
 
@@ -165,7 +155,6 @@ impl FromStr for Language {
         }
 
         let lang_part = parts[0].to_lowercase();
-        // Intl.Locale canonicalizes some ISO 639-1 codes to ISO 639-3 aliases.
         let lang_part = match lang_part.as_str() {
             "bho" => "bh",
             "fil" => "tl",
@@ -179,8 +168,6 @@ impl FromStr for Language {
         let mut variants = Vec::new();
 
         for part in &parts[1..] {
-            // A singleton starts extension/private-use subtags, which are not
-            // retained.
             if part.len() == 1 {
                 break;
             }

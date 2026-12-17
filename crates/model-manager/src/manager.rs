@@ -10,8 +10,6 @@ pub(crate) struct ActiveModel<M> {
     pub(crate) model: Arc<M>,
 }
 
-// Single lock for both fields: `get()` and the inactivity monitor previously
-// acquired two separate mutexes in opposite orders, which could deadlock.
 pub(crate) struct ManagerState<M> {
     pub(crate) active: Option<ActiveModel<M>>,
     pub(crate) last_activity: Option<tokio::time::Instant>,
@@ -49,20 +47,6 @@ impl<M: ModelLoader> Clone for ModelManager<M> {
 impl<M: ModelLoader> ModelManager<M> {
     pub fn builder() -> crate::ModelManagerBuilder<M> {
         crate::ModelManagerBuilder::default()
-    }
-
-    pub fn default_model_name(&self) -> Option<String> {
-        self.default_model
-            .try_read()
-            .map(|default_model| default_model.clone())
-            .expect("default model lock should not be contended during service setup")
-    }
-
-    pub fn has_default_model(&self) -> bool {
-        self.default_model
-            .try_read()
-            .map(|default_model| default_model.is_some())
-            .expect("default model lock should not be contended during service setup")
     }
 
     pub async fn register(&self, name: impl Into<String>, path: impl Into<PathBuf>) {
@@ -105,8 +89,6 @@ impl<M: ModelLoader> ModelManager<M> {
             return Err(Error::ModelFileNotFound(path.display().to_string()));
         }
 
-        // Held across the load on purpose: concurrent gets for the same model
-        // must not load it twice.
         let mut state = self.state.lock().await;
         let now = tokio::time::Instant::now();
 

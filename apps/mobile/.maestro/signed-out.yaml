@@ -7,12 +7,11 @@ name: Signed out
     visible:
       id: existing-account
     timeout: 60000
-- assertVisible: Set up Anarlog on your computer first
+- assertVisible: Start on your computer
 - assertVisible:
     id: send-desktop-link
 - assertVisible:
     id: usage-data-switch
-# iOS is a companion app: accounts are created on desktop, not on the phone.
 - runFlow:
     when:
       platform: iOS

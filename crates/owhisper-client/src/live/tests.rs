@@ -126,8 +126,6 @@ async fn split_dual_builds_mic_request_from_mic_speaker_params() {
         .await
         .unwrap();
 
-    // URL-configured providers read the speaker cap from the connection URI, so
-    // the mic side of a split session needs a request built from the mic params.
     let mic_uri = client
         .mic_request
         .as_ref()
@@ -173,9 +171,11 @@ async fn forward_dual_to_single_forwards_all_audio_without_dropping() {
     ]);
     let (mic_tx, mut mic_rx) = tokio::sync::mpsc::channel(1);
     let (spk_tx, mut spk_rx) = tokio::sync::mpsc::channel(1);
+    let (_, finalize_rx) = tokio::sync::mpsc::channel(1);
 
     let task = tokio::spawn(forward_dual_to_single(
         stream,
+        finalize_rx,
         mic_tx,
         spk_tx,
         TestAdapter,
@@ -208,7 +208,149 @@ async fn forward_dual_to_single_forwards_all_audio_without_dropping() {
     assert_eq!(second_mic.as_ref(), b"mic-2");
     assert_eq!(second_spk.as_ref(), b"spk-2");
 
-    let _: () = task.await.expect("forward task panicked");
+    task.await.expect("forward task panicked");
+}
+
+#[tokio::test]
+async fn split_stop_still_finalizes_the_socket_left_after_one_closes() {
+    let (input_tx, input_rx) = tokio::sync::mpsc::channel(1);
+    let (mic_tx, mic_rx) = tokio::sync::mpsc::channel(1);
+    let (spk_tx, _spk_rx) = tokio::sync::mpsc::channel(1);
+    let (finalize_tx, finalize_rx) = tokio::sync::mpsc::channel(1);
+    drop(mic_rx);
+
+    let task = tokio::spawn(forward_dual_to_single(
+        tokio_stream::wrappers::ReceiverStream::new(input_rx),
+        finalize_rx,
+        mic_tx,
+        spk_tx,
+        TestAdapter,
+        TestAdapter,
+    ));
+    input_tx
+        .send(ListenClientDualInput::Audio((
+            Bytes::from_static(b"mic"),
+            Bytes::from_static(b"spk"),
+        )))
+        .await
+        .unwrap();
+    input_tx.closed().await;
+    let _ = finalize_tx.send(()).await;
+
+    assert!(
+        task.await.expect("forward task panicked"),
+        "Stop should still finalize the speaker socket"
+    );
+}
+
+async fn frames_until_finalize(
+    listener: tokio::net::TcpListener,
+    connections: usize,
+) -> Vec<Vec<String>> {
+    use futures_util::StreamExt;
+
+    let mut tasks = Vec::new();
+    for _ in 0..connections {
+        let (socket, _) = listener.accept().await.unwrap();
+        tasks.push(tokio::spawn(async move {
+            let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+            let mut frames = Vec::new();
+            while let Some(Ok(message)) = ws.next().await {
+                match message {
+                    Message::Binary(audio) => {
+                        frames.push(String::from_utf8(audio.to_vec()).unwrap());
+                    }
+                    Message::Text(text) if text.as_str() == "finalize" => {
+                        frames.push("finalize".to_string());
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            frames
+        }));
+    }
+
+    let mut frames = Vec::new();
+    for task in tasks {
+        frames.push(task.await.unwrap());
+    }
+    frames.sort();
+    frames
+}
+
+fn audio_then_finalize(channel: &str, chunks: usize) -> Vec<String> {
+    (0..chunks)
+        .map(|chunk| format!("{channel}-{chunk}"))
+        .chain(["finalize".to_string()])
+        .collect()
+}
+
+#[tokio::test]
+async fn stop_sends_audio_queued_before_it_ahead_of_finalize() {
+    use crate::FinalizeHandle;
+    use owhisper_interface::MixedMessage;
+
+    const CHUNKS: usize = 40;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("ws://{}/listen", listener.local_addr().unwrap());
+    let server = tokio::spawn(frames_until_finalize(listener, 2));
+    let client = ListenClient::builder()
+        .adapter::<TestAdapter>()
+        .api_base(&base)
+        .build_dual()
+        .await
+        .unwrap();
+    let (tx, rx) = tokio::sync::mpsc::channel(CHUNKS);
+    let (_responses, handle) = client
+        .from_realtime_audio(tokio_stream::wrappers::ReceiverStream::new(rx))
+        .await
+        .unwrap();
+    for chunk in 0..CHUNKS {
+        tx.try_send(MixedMessage::Audio((
+            Bytes::from(format!("mic-{chunk}")),
+            Bytes::from(format!("spk-{chunk}")),
+        )))
+        .unwrap();
+    }
+    handle.finalize().await;
+    let split = tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("both split streams should finalize")
+        .unwrap();
+    assert_eq!(
+        split,
+        [
+            audio_then_finalize("mic", CHUNKS),
+            audio_then_finalize("spk", CHUNKS)
+        ]
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("ws://{}/listen", listener.local_addr().unwrap());
+    let server = tokio::spawn(frames_until_finalize(listener, 1));
+    let client = ListenClient::builder()
+        .adapter::<TestAdapter>()
+        .api_base(&base)
+        .build_single()
+        .await
+        .unwrap();
+    let (tx, rx) = tokio::sync::mpsc::channel(CHUNKS);
+    let (_responses, handle) = client
+        .from_realtime_audio(tokio_stream::wrappers::ReceiverStream::new(rx))
+        .await
+        .unwrap();
+    for chunk in 0..CHUNKS {
+        tx.try_send(MixedMessage::Audio(Bytes::from(format!("mic-{chunk}"))))
+            .unwrap();
+    }
+    handle.finalize().await;
+    let single = tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("the stream should finalize")
+        .unwrap();
+    assert_eq!(single, [audio_then_finalize("mic", CHUNKS)]);
 }
 
 #[test]

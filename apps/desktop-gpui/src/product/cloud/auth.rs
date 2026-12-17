@@ -1,7 +1,7 @@
 use std::{
     fmt,
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anlg_supabase_auth::{Claims, session::Session};
@@ -13,12 +13,13 @@ use serde_json::json;
 use tokio::sync::{Mutex, watch};
 use zeroize::Zeroizing;
 
-use super::transport::{Transport, failure, text};
+use super::transport::{SESSION_EXPIRED, Transport, failure, is_session_expired_response, text};
 
 pub(crate) const SIGN_IN_TO_CONTINUE: &str = "Sign in to continue";
 pub(crate) const SIGN_IN_TO_RENEW: &str = "Sign in again to renew this session";
 pub(crate) const SESSION_EXPIRED_LOCAL: &str = "Session expired";
 pub(crate) const STORED_SESSION_INVALID: &str = "Stored session is invalid. Sign out to clear it";
+const REJECTED_REFRESH_RETRY: Duration = Duration::from_secs(600);
 
 pub trait SecureStore: Send + Sync {
     fn read(&self, key: String) -> BoxFuture<'static, Result<Option<Zeroizing<String>>>>;
@@ -89,14 +90,12 @@ fn storage_error() -> ServiceError {
     failure("Secure credential storage is locked or unavailable. Unlock it and retry")
 }
 
-/// Where the signed-in session persists.
 pub trait SessionStore: Send + Sync {
     fn load(&self) -> BoxFuture<'static, Result<Option<Session>>>;
     fn save(&self, session: &Session) -> BoxFuture<'static, Result<()>>;
     fn clear(&self) -> BoxFuture<'static, Result<()>>;
 }
 
-/// A sandbox profile's session: one item of this app's secure store.
 pub struct KeychainSession {
     store: Arc<dyn SecureStore>,
     key: String,
@@ -135,11 +134,8 @@ impl SessionStore for KeychainSession {
     }
 }
 
-/// A channel run's session, kept where and how the shipping app keeps it: its supabase-js
-/// storage map, which the Tauri app reads after a rollback and the bundled CLI shares.
 pub struct ShippingSession {
     store: Arc<anlg_desktop_identity::session::SessionStore>,
-    /// The key shipping's supabase-js client reads.
     key: String,
 }
 
@@ -173,7 +169,6 @@ impl SessionStore for ShippingSession {
     fn load(&self) -> BoxFuture<'static, Result<Option<Session>>> {
         self.blocking(|store, key| {
             let map = store.load();
-            // The desktop key first; the CLI may have saved its login under its own.
             let value = map.get(key).or_else(|| {
                 map.iter()
                     .find(|(name, _)| {
@@ -181,7 +176,6 @@ impl SessionStore for ShippingSession {
                     })
                     .map(|(_, value)| value)
             });
-            // Like supabase-js, an unreadable session reads as signed out and stays stored.
             Ok(value.and_then(|value| match serde_json::from_str(value) {
                 Ok(session) => Some(session),
                 Err(error) => {
@@ -196,7 +190,6 @@ impl SessionStore for ShippingSession {
         let value = serde_json::to_string(session);
         self.blocking(move |store, key| {
             let value = value.map_err(|_| failure("Could not persist session"))?;
-            // Rewrite the stored map, other entries included, with this one session in it.
             let mut map = store.load();
             map.retain(|name, _| {
                 !name.ends_with(anlg_desktop_identity::session::SESSION_KEY_SUFFIX)
@@ -235,11 +228,6 @@ impl fmt::Debug for AuthLease {
 }
 
 impl AuthLease {
-    pub fn authorize(&self, request: reqwest::RequestBuilder) -> Result<reqwest::RequestBuilder> {
-        self.check()?;
-        Ok(request.bearer_auth(self.token.as_str()))
-    }
-
     pub fn access_token(&self) -> Result<&str> {
         self.check()?;
         Ok(self.token.as_str())
@@ -264,9 +252,79 @@ pub trait SecureAuthProvider: Send + Sync {
     fn credential(&self, account: Arc<str>) -> BoxFuture<'static, Result<AuthLease>>;
 }
 
-struct State {
-    session: Option<Session>,
+enum Account {
+    SignedOut,
+    SignedIn(SignedIn),
+}
+
+struct SignedIn {
+    session: Session,
     cancel: CancellationToken,
+    saved: bool,
+    spent: Vec<Zeroizing<String>>,
+}
+
+enum Event {
+    SignedIn(Session),
+    SignedOut,
+    Stored(Session, bool),
+    Saved,
+    Replaced,
+    Renewed(Session),
+}
+
+impl Account {
+    fn apply(&mut self, event: Event) -> Result<Option<Session>> {
+        if let (Account::SignedIn(old), Event::SignedIn(_) | Event::SignedOut) = (&self, &event) {
+            old.cancel.cancel();
+        }
+        match (&mut *self, event) {
+            (_, Event::SignedIn(session)) => {
+                *self = Account::SignedIn(SignedIn {
+                    session,
+                    cancel: CancellationToken::new(),
+                    saved: true,
+                    spent: Vec::new(),
+                });
+            }
+            (_, Event::SignedOut) => *self = Account::SignedOut,
+            (Account::SignedOut, Event::Replaced) => {}
+            (Account::SignedOut, _) => return Err(failure(SIGN_IN_TO_CONTINUE)),
+            (Account::SignedIn(account), Event::Stored(stored, adopt)) => {
+                let token = stored.refresh_token();
+                if token.is_some_and(|token| account.spent.iter().any(|spent| **spent == token)) {
+                    return Ok((!account.saved).then(|| account.session.clone()));
+                }
+                if !account.saved && token == account.session.refresh_token() {
+                    account.saved = true;
+                } else if adopt {
+                    (account.session, account.saved) = (stored, true);
+                }
+            }
+            (Account::SignedIn(account), Event::Saved) => account.saved = true,
+            (Account::SignedIn(account), Event::Replaced) => {
+                (account.saved, account.spent) = (true, Vec::new());
+            }
+            (Account::SignedIn(account), Event::Renewed(renewed)) => {
+                if user_id(&renewed) != user_id(&account.session) {
+                    return Err(ServiceError::Conflict);
+                }
+                let spent = std::mem::replace(&mut account.session, renewed);
+                let token = spent.refresh_token().unwrap_or_default();
+                account.spent.push(Zeroizing::new(token.into()));
+                let saved = std::mem::replace(&mut account.saved, false);
+                return Ok(saved.then(|| account.session.clone()));
+            }
+        }
+        Ok(None)
+    }
+
+    fn signed_in(&self) -> Result<&SignedIn> {
+        match self {
+            Account::SignedIn(account) => Ok(account),
+            Account::SignedOut => Err(failure(SIGN_IN_TO_CONTINUE)),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -274,19 +332,27 @@ struct PendingLogin {
     state: String,
     started: u64,
     verifier: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    redeemed: Option<RedeemedCode>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct RedeemedCode {
+    code: String,
+    refresh_token: String,
 }
 
 pub(crate) struct Auth {
     pub store: Arc<dyn SecureStore>,
     pub transport: Transport,
     session: Arc<dyn SessionStore>,
-    state: Mutex<State>,
+    state: Mutex<Account>,
+    rejected: Mutex<Option<(Zeroizing<String>, Instant)>>,
+    writing: Arc<Mutex<()>>,
     identity: watch::Sender<Identity>,
 }
 
 impl Auth {
-    /// Keeps a sandbox profile's session in `store`. A channel run must pass the shipping
-    /// app's session store to `with_session`.
     pub async fn new(transport: Transport, store: Arc<dyn SecureStore>) -> Result<Arc<Self>> {
         let key = transport.config.secrets.session().ok_or_else(|| {
             failure("A channel run keeps its sign-in in the shipping app's session store")
@@ -306,16 +372,15 @@ impl Auth {
             transport,
             session,
             identity,
-            state: Mutex::new(State {
-                session: None,
-                cancel: CancellationToken::new(),
-            }),
+            state: Mutex::new(Account::SignedOut),
+            rejected: Mutex::default(),
+            writing: Arc::default(),
         });
         if let Some(session) = this.session.load().await? {
             this.validate_session(&session)?;
             let mut state = this.state.lock().await;
-            this.announce(&mut state, Some(&session));
-            state.session = Some(session);
+            state.apply(Event::SignedIn(session.clone()))?;
+            this.announce(Some(&session));
         }
         Ok(this)
     }
@@ -332,9 +397,7 @@ impl Auth {
         self.identity.subscribe()
     }
 
-    fn announce(&self, state: &mut State, session: Option<&Session>) {
-        state.cancel.cancel();
-        state.cancel = CancellationToken::new();
+    fn announce(&self, session: Option<&Session>) {
         let generation = self.identity.borrow().generation + 1;
         let user = session.and_then(|session| session.user.as_ref());
         crate::telemetry::set_account(
@@ -368,84 +431,110 @@ impl Auth {
         if self.identity.borrow().account_id.as_deref() != Some(account) {
             return Err(ServiceError::Conflict);
         }
-        let needs_refresh = |session: &Session| {
+        let refresh = |session: &Session| {
             force || session.requires_refresh(SystemTime::now(), Duration::from_secs(90))
         };
-        let session = state
-            .session
-            .as_ref()
-            .ok_or_else(|| failure(SIGN_IN_TO_CONTINUE))?;
-        if needs_refresh(session) {
-            // Another app sharing the session, such as the CLI, may have rotated it since it
-            // was read; refreshing with the old token would fail and sign this app out.
-            if let Some(stored) = self.session.load().await?
-                && stored.user.as_ref().map(|user| user.id.as_str()) == Some(account)
-            {
-                state.session = Some(stored);
-            }
+        if !state.signed_in()?.saved {
+            desktop_runtime::shielded(self.settle(&mut state, account, true)).await?;
         }
-        let session = state
-            .session
-            .as_ref()
-            .ok_or_else(|| failure(SIGN_IN_TO_CONTINUE))?;
-        if needs_refresh(session) {
-            let refresh_token = session
-                .refresh_token()
-                .ok_or_else(|| failure(SIGN_IN_TO_RENEW))?
-                .to_owned();
-            let url = self
-                .transport
-                .config
-                .supabase
-                .join("/auth/v1/token?grant_type=refresh_token")
-                .map_err(|_| failure("Invalid auth route"))?;
-            let response = self
-                .transport
-                .send(
-                    Method::POST,
-                    url,
-                    None,
-                    Some(&json!({"refresh_token": refresh_token})),
-                    &[("apikey", self.transport.config.anon_key.clone())],
-                )
-                .await?;
-            let mut renewed: Session = serde_json::from_value(Transport::checked(response)?)
-                .map_err(|_| failure("Invalid refreshed session"))?;
-            self.validate_session(&renewed)?;
-            if renewed.user.as_ref().map(|user| user.id.as_str()) != Some(account) {
-                return Err(ServiceError::Conflict);
-            }
-            normalize_expiry(&mut renewed);
-            self.persist(&renewed).await?;
-            state.session = Some(renewed);
+        let signed_in = state.signed_in()?;
+        if signed_in.saved && refresh(&signed_in.session) {
+            self.settle(&mut state, account, true).await?;
         }
-        let session = state
-            .session
-            .as_ref()
-            .ok_or_else(|| failure(SIGN_IN_TO_CONTINUE))?;
+        let signed_in = state.signed_in()?;
+        if refresh(&signed_in.session) {
+            let token = signed_in.session.refresh_token();
+            let token = Zeroizing::new(token.ok_or_else(|| failure(SIGN_IN_TO_RENEW))?.to_owned());
+            let mut rejected = self.rejected.lock().await;
+            if rejected.as_ref().is_some_and(|(refused, at)| {
+                *refused == token && at.elapsed() < REJECTED_REFRESH_RETRY
+            }) {
+                return Err(failure(SESSION_EXPIRED));
+            }
+            desktop_runtime::shielded(async {
+                let Some(renewed) = self.renew(&token).await? else {
+                    *rejected = Some((token, Instant::now()));
+                    return Err(failure(SESSION_EXPIRED));
+                };
+                match state.apply(Event::Renewed(renewed))? {
+                    Some(renewed) => self.save(&mut state, renewed).await,
+                    None => self.settle(&mut state, account, false).await,
+                }
+            })
+            .await?;
+        }
+        let session = &state.signed_in()?.session;
         if session.expires_soon(SystemTime::now(), Duration::ZERO) {
             return Err(failure(SESSION_EXPIRED_LOCAL));
         }
         Ok(AuthLease {
             identity: self.identity(),
-            cancelled: state.cancel.clone(),
+            cancelled: state.signed_in()?.cancel.clone(),
             token: Zeroizing::new(session.access_token.clone()),
             expires_at: session.expires_at.unwrap_or(0),
         })
     }
 
-    async fn persist(&self, session: &Session) -> Result<()> {
-        self.session.save(session).await
+    async fn renew(&self, refresh_token: &str) -> Result<Option<Session>> {
+        let supabase = &self.transport.config.supabase;
+        let url = supabase.join("/auth/v1/token?grant_type=refresh_token");
+        let url = url.map_err(|_| failure("Invalid auth route"))?;
+        let body = json!({"refresh_token": refresh_token});
+        let headers = [("apikey", self.transport.config.anon_key.clone())];
+        let response = self
+            .transport
+            .send(Method::POST, url, None, Some(&body), &headers);
+        let response = response.await?;
+        if is_session_expired_response(response.status, &response.body) {
+            return Ok(None);
+        }
+        let mut session: Session = serde_json::from_value(Transport::checked(response)?)
+            .map_err(|_| failure("Invalid refreshed session"))?;
+        self.validate_session(&session)?;
+        normalize_expiry(&mut session);
+        Ok(Some(session))
     }
 
-    /// Shipping's browser hand-off: the web `/auth` page signs in and returns to the app with
-    /// a one-time code and this request's `state`; the code is redeemed with the PKCE verifier.
+    async fn persist(&self, session: &Session) -> Result<()> {
+        let write = self.session.save(session);
+        let turn = self.writing.clone().try_lock_owned();
+        let turn = turn.map_err(|_| storage_error())?;
+        tokio::spawn(async move {
+            let _turn = turn;
+            write.await
+        })
+        .await
+        .map_err(|_| storage_error())?
+    }
+
+    async fn save(&self, account: &mut Account, session: Session) -> Result<()> {
+        if let Err(error) = self.persist(&session).await {
+            tracing::warn!(%error, "renewed session not saved");
+            return Ok(());
+        }
+        account.apply(Event::Saved).map(drop)
+    }
+
+    async fn settle(&self, account: &mut Account, id: &str, adopt: bool) -> Result<()> {
+        let saved = account.signed_in()?.saved;
+        if !saved && self.writing.try_lock().is_err() {
+            return Ok(());
+        }
+        let stored = match self.session.load().await {
+            Ok(Some(stored)) if user_id(&stored) == Some(id) => stored,
+            Err(error) if saved => return Err(error),
+            _ => return Ok(()),
+        };
+        match account.apply(Event::Stored(stored, adopt))? {
+            Some(session) => self.save(account, session).await,
+            None => Ok(()),
+        }
+    }
+
     pub async fn begin_sign_in(&self) -> Result<Url> {
         self.begin_sign_in_with(false).await
     }
 
-    /// Starts sign-in, optionally requesting a fresh account picker (`account=switch`) when
-    /// switching from a personal email to a work email during onboarding.
     pub async fn begin_sign_in_with(&self, switch_account: bool) -> Result<Url> {
         let _state = self.state.lock().await;
         let pkce = crate::meeting::subscription::create_pkce();
@@ -453,15 +542,9 @@ impl Auth {
             state: uuid::Uuid::new_v4().to_string(),
             started: now(),
             verifier: pkce.verifier,
+            redeemed: None,
         };
-        self.store
-            .write(
-                self.secrets().pending_sign_in(),
-                Zeroizing::new(
-                    serde_json::to_string(&pending)
-                        .map_err(|_| failure("Could not start sign in"))?,
-                ),
-            )
+        self.save_pending(&pending, "Could not start sign in")
             .await?;
         let mut url = self.transport.config.web_flow("/auth")?;
         {
@@ -475,6 +558,12 @@ impl Auth {
         Ok(url)
     }
 
+    async fn save_pending(&self, pending: &PendingLogin, error: &str) -> Result<()> {
+        let value = serde_json::to_string(pending).map_err(|_| failure(error))?;
+        let key = self.secrets().pending_sign_in();
+        self.store.write(key, Zeroizing::new(value)).await
+    }
+
     pub async fn deep_link(&self, url: Url) -> Result<Identity> {
         let callback = &self.transport.config.callback;
         if url.scheme() != callback.scheme()
@@ -486,13 +575,15 @@ impl Auth {
             return Err(failure("Unexpected sign-in callback"));
         }
         let mut state = self.state.lock().await;
+        if self.writing.try_lock().is_err() {
+            return Err(storage_error());
+        }
         let pending = self
             .store
             .read(self.secrets().pending_sign_in())
             .await?
             .ok_or_else(|| failure("No sign-in request is pending"))?;
-        // A request saved by a build without PKCE has no verifier and can't be completed.
-        let pending: PendingLogin = serde_json::from_str(&pending)
+        let mut pending: PendingLogin = serde_json::from_str(&pending)
             .map_err(|_| failure("Sign-in request is no longer valid. Start sign-in again"))?;
         let pairs = url.query_pairs().collect::<Vec<_>>();
         let parameter = |name| -> Result<String> {
@@ -510,55 +601,42 @@ impl Auth {
                 "Sign-in request expired or belongs to another device",
             ));
         }
-        let exchange = self
-            .transport
-            .send(
-                Method::POST,
-                self.transport
-                    .config
-                    .web
-                    .join("/api/desktop-auth/token")
-                    .map_err(|_| failure("Invalid auth endpoint"))?,
-                None,
-                Some(&json!({"code": parameter("code")?, "code_verifier": pending.verifier})),
-                &[],
-            )
-            .await?;
-        if exchange.status == StatusCode::BAD_REQUEST {
-            return Err(failure(
-                "Sign-in code expired or was already used. Start sign-in again",
-            ));
-        }
-        let exchange = Transport::checked(exchange)?;
-        // Exchanging the redeemed refresh token proves it and returns the account.
-        let response = self
-            .transport
-            .send(
-                Method::POST,
-                self.transport
-                    .config
-                    .supabase
-                    .join("/auth/v1/token?grant_type=refresh_token")
-                    .map_err(|_| failure("Invalid auth endpoint"))?,
-                None,
-                Some(&json!({"refresh_token": text(&exchange, "refresh_token")?})),
-                &[("apikey", self.transport.config.anon_key.clone())],
-            )
-            .await?;
-        let mut session: Session = serde_json::from_value(Transport::checked(response)?)
-            .map_err(|_| failure("Invalid session response"))?;
-        normalize_expiry(&mut session);
-        self.validate_session(&session)?;
+        let code = parameter("code")?;
+        let refresh_token = match &pending.redeemed {
+            Some(redeemed) if redeemed.code == code => redeemed.refresh_token.clone(),
+            _ => {
+                let transport = &self.transport;
+                let url = transport.config.web.join("/api/desktop-auth/token");
+                let url = url.map_err(|_| failure("Invalid auth endpoint"))?;
+                let body = json!({"code": code, "code_verifier": pending.verifier});
+                let exchange = transport.send(Method::POST, url, None, Some(&body), &[]);
+                let exchange = exchange.await?;
+                if exchange.status == StatusCode::BAD_REQUEST {
+                    return Err(failure(
+                        "Sign-in code expired or was already used. Start sign-in again",
+                    ));
+                }
+                let exchange = Transport::checked(exchange)?;
+                let refresh_token = text(&exchange, "refresh_token")?.to_owned();
+                pending.redeemed = Some(RedeemedCode {
+                    code,
+                    refresh_token: refresh_token.clone(),
+                });
+                self.save_pending(&pending, "Could not continue sign in")
+                    .await?;
+                refresh_token
+            }
+        };
+        let session = self.renew(&refresh_token).await?;
+        let session = session.ok_or_else(|| failure(SESSION_EXPIRED))?;
         self.persist(&session).await?;
+        state.apply(Event::Replaced)?;
         self.store.remove(self.secrets().pending_sign_in()).await?;
-        self.announce(&mut state, Some(&session));
-        state.session = Some(session);
+        state.apply(Event::SignedIn(session.clone()))?;
+        self.announce(Some(&session));
         Ok(self.identity())
     }
 
-    /// Removes this device's end-to-end encryption keys for the account: the enrollment key
-    /// always, the recovery key and one still waiting to be claimed only when asked. A waiting
-    /// key may already be the one the server requires, if its claim's response was lost.
     pub async fn remove_device_keys(&self, account: &str, recovery: bool) -> Result<()> {
         let secrets = self.secrets();
         let mut slots = vec![secrets.enrollment(account)?];
@@ -574,12 +652,12 @@ impl Auth {
 
     pub async fn sign_out(&self) -> Result<()> {
         let mut state = self.state.lock().await;
-        let old = state.session.take();
-        self.announce(&mut state, None);
+        let old = state.signed_in().map(|old| old.session.clone());
+        state.apply(Event::SignedOut)?;
+        self.announce(None);
         let removed = self.session.clear().await;
         let pending_removed = self.store.remove(self.secrets().pending_sign_in()).await;
-        if let Some(session) = old {
-            // Local erasure must not depend on reachability of the logout endpoint.
+        if let Ok(session) = old {
             let _ = self
                 .transport
                 .send(
@@ -599,6 +677,15 @@ impl Auth {
         pending_removed
     }
 
+    #[cfg(test)]
+    pub(crate) async fn expire_refresh_rejection(&self) {
+        if let Some((_, at)) = self.rejected.lock().await.as_mut()
+            && let Some(earlier) = at.checked_sub(REJECTED_REFRESH_RETRY)
+        {
+            *at = earlier;
+        }
+    }
+
     pub async fn claims(&self, account: &str) -> Result<Claims> {
         let lease = self.lease(account, false).await?;
         Claims::decode_insecure(lease.access_token()?)
@@ -607,11 +694,13 @@ impl Auth {
 }
 
 fn normalize_expiry(session: &mut Session) {
-    if session.expires_at.is_none() {
-        session.expires_at = session
-            .expires_in
-            .map(|duration| now().saturating_add(duration));
+    if let Some(duration) = session.expires_in {
+        session.expires_at = Some(now().saturating_add(duration));
     }
+}
+
+fn user_id(session: &Session) -> Option<&str> {
+    session.user.as_ref().map(|user| user.id.as_str())
 }
 
 fn now() -> u64 {
@@ -619,4 +708,98 @@ fn now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const A: &str = "180dc97e-633a-4766-9184-799f89db530b";
+    const B: &str = "73d1e15a-9117-4260-8c78-5081a0c5012e";
+
+    fn session(user: &str, refresh: &str) -> Session {
+        serde_json::from_value(json!({
+            "access_token": format!("{refresh}-access"), "refresh_token": refresh,
+            "token_type": "bearer", "expires_in": 3600, "expires_at": 1,
+            "user": {"id": user, "aud": "authenticated", "app_metadata": {}, "user_metadata": {}}
+        }))
+        .unwrap()
+    }
+
+    fn account(state: &str) -> Account {
+        let Some((refresh, saved)) = state.split_once(' ') else {
+            return Account::SignedOut;
+        };
+        Account::SignedIn(SignedIn {
+            session: session(A, refresh),
+            cancel: CancellationToken::new(),
+            saved: saved == "saved",
+            spent: vec![Zeroizing::new("spent".into())],
+        })
+    }
+
+    fn outcome(mut account: Account, event: Event) -> String {
+        let leases = account.signed_in().map(|account| account.cancel.clone());
+        let returned = match account.apply(event) {
+            Ok(None) => "-".to_owned(),
+            Ok(Some(session)) => format!("save {}", session.refresh_token().unwrap()),
+            Err(error) => error.to_string(),
+        };
+        let now = match &account {
+            Account::SignedOut => "out".to_owned(),
+            Account::SignedIn(account) => {
+                let saved = if account.saved { "saved" } else { "unsaved" };
+                format!("{} {saved}", account.session.refresh_token().unwrap())
+            }
+        };
+        let cancelled = leases.is_ok_and(|leases| leases.is_cancelled());
+        format!(
+            "{returned}; {now}{}",
+            if cancelled { "; cancelled" } else { "" }
+        )
+    }
+
+    #[test]
+    fn account_transitions_save_a_renewal_only_over_a_spent_token_and_never_take_up_a_stale_one() {
+        let sign_in = |user, refresh| Event::SignedIn(session(user, refresh));
+        let stored = |refresh, adopt| Event::Stored(session(A, refresh), adopt);
+        let renewed = |user, refresh| Event::Renewed(session(user, refresh));
+        let conflict = format!("{}; r1 saved", ServiceError::Conflict);
+        let rows = [
+            ("out", sign_in(A, "r1"), "-; r1 saved"),
+            ("r1 unsaved", sign_in(B, "b1"), "-; b1 saved; cancelled"),
+            ("r1 unsaved", Event::SignedOut, "-; out; cancelled"),
+            ("out", Event::SignedOut, "-; out"),
+            ("out", stored("r1", true), "Sign in to continue; out"),
+            ("out", renewed(A, "r2"), "Sign in to continue; out"),
+            ("out", Event::Saved, "Sign in to continue; out"),
+            ("out", Event::Replaced, "-; out"),
+            ("r1 saved", stored("spent", true), "-; r1 saved"),
+            ("r1 unsaved", stored("spent", true), "save r1; r1 unsaved"),
+            ("r1 unsaved", stored("r1", false), "-; r1 saved"),
+            ("r1 unsaved", stored("cli", false), "-; r1 unsaved"),
+            ("r1 unsaved", stored("cli", true), "-; cli saved"),
+            ("r1 saved", stored("cli", true), "-; cli saved"),
+            ("r1 unsaved", Event::Saved, "-; r1 saved"),
+            ("r1 saved", renewed(A, "r2"), "save r2; r2 unsaved"),
+            ("r1 unsaved", renewed(A, "r2"), "-; r2 unsaved"),
+            ("r1 saved", renewed(B, "b1"), &conflict),
+            ("r1 unsaved", Event::Replaced, "-; r1 saved"),
+        ];
+        for (row, (start, event, expected)) in rows.into_iter().enumerate() {
+            assert_eq!(
+                outcome(account(start), event),
+                expected,
+                "row {row}: {start}"
+            );
+        }
+
+        let mut renewing = account("r1 saved");
+        renewing.apply(renewed(A, "r2")).unwrap();
+        assert_eq!(outcome(renewing, stored("r1", true)), "save r2; r2 unsaved");
+        let mut kept = account("r1 saved");
+        assert!(kept.apply(renewed(A, "r1")).unwrap().is_some());
+        kept.apply(Event::Saved).unwrap();
+        assert_eq!(outcome(kept, stored("r1", true)), "-; r1 saved");
+    }
 }

@@ -10,7 +10,6 @@ import { CircleNotch } from "@anlg/ui/components/icons";
 
 import { env } from "@/env";
 import { getAccessToken } from "@/functions/access-token";
-import { useAnalytics } from "@/hooks/use-posthog";
 import { useMountEffect } from "@/hooks/useMountEffect";
 import { captureOperationalError } from "@/lib/error-reporting";
 import {
@@ -23,6 +22,7 @@ import {
   resolveConnectSessionRequest,
   usesHeadlessOAuth,
 } from "@/lib/integration-headless-auth";
+import { useAnalytics } from "@/providers/posthog";
 
 import {
   IntegrationButton,
@@ -74,8 +74,6 @@ export function ConnectFlow({
         previousSession,
       });
       const token = await getAccessToken();
-      // The session binds to the token's account, so it must be the one this page names
-      // even if the browser signed in to another account after the page loaded.
       if (jwtDecode(token).sub !== account.id) {
         throw new Error("The signed-in account changed. Reload this page.");
       }
@@ -208,12 +206,8 @@ export function ConnectFlow({
   };
 
   const startHeadlessAuth = (token: string) => {
-    // nango.auth() opens the popup synchronously. Do not await before this
-    // call or browsers will block the provider window.
     const nango = new Nango({ connectSessionToken: token });
     nangoRef.current = nango;
-    // The connect/reconnect session already binds the connection. Passing a
-    // client-side connection ID is rejected by Nango's session model.
     const auth = nango.auth(search.integration_id, {
       detectClosedAuthWindow: true,
     });

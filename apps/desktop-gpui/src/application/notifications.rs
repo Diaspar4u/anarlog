@@ -1,6 +1,3 @@
-//! Shipping's sidebar toast registry (`sidebar/toast/{registry,index}.tsx`): at most one
-//! app notice at a time, the first whose condition holds and that the user has not dismissed.
-
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -14,7 +11,7 @@ use serde_json::{Value, json};
 use super::{ApplicationView, toasts};
 use crate::{
     contracts::ProductRoute,
-    meeting::config::Setup,
+    meeting::{capture::ALREADY_RECORDING, config::Setup},
     platform::tray::UpdateMenu,
     product::settings::{self, Snapshot},
 };
@@ -22,19 +19,17 @@ use crate::{
 const DISMISSALS_KEY: &str = "gpui_toast_dismissals";
 const CAPTURE_SETUP_TOAST: &str = "capture-setup";
 const DAY_MS: i64 = 24 * 60 * 60 * 1_000;
+const RESTART_COUNTDOWN: Duration = Duration::from_secs(3);
 
 #[derive(Default)]
 pub(super) struct Notifications {
     preferences: Option<Arc<Snapshot>>,
-    /// The notice on screen: its toast id and presentation.
-    shown: Option<(String, String)>,
+    shown: Option<(Notice, String)>,
     session_dismissed: HashSet<String>,
-    /// Permanent dismissals and day snoozes; `None` until read.
     stored: Option<Stored>,
     update_failed: bool,
     downloading: bool,
     downloads: Vec<(String, u8)>,
-    /// The version this launch updated to, until What's new opens.
     pub(super) updated: Option<&'static str>,
 }
 
@@ -42,6 +37,7 @@ pub(super) struct Notifications {
 struct Stored {
     dismissed: Vec<String>,
     snoozed: HashMap<String, i64>,
+    shown_update: Option<String>,
 }
 
 impl Stored {
@@ -62,12 +58,43 @@ impl Stored {
                 .flatten()
                 .filter_map(|(id, until)| Some((id.clone(), until.as_i64()?)))
                 .collect(),
+            shown_update: value["shown_update"].as_str().map(str::to_owned),
         }
+    }
+
+    fn encode(&self) -> String {
+        json!({
+            "dismissed": self.dismissed,
+            "snoozed": self.snoozed,
+            "shown_update": self.shown_update,
+        })
+        .to_string()
+    }
+
+    fn mark_update_shown(&mut self, version: &str) -> bool {
+        if self.update_hidden(version) {
+            return false;
+        }
+        self.shown_update = Some(version.to_owned());
+        true
+    }
+
+    fn update_hidden(&self, version: &str) -> bool {
+        self.shown_update
+            .as_deref()
+            .is_some_and(|shown| !newer(version, shown))
+    }
+}
+
+fn newer(version: &str, than: &str) -> bool {
+    use desktop_runtime::updater::Version;
+    match (Version::parse(version), Version::parse(than)) {
+        (Ok(version), Ok(than)) => version > than,
+        _ => version != than,
     }
 }
 
 impl Stored {
-    /// Adds the shipping app's permanent dismissals, which use the same ids.
     fn merge_shipping(&mut self, dismissed: Vec<String>) {
         for id in dismissed {
             if !self.dismissed.contains(&id) {
@@ -77,7 +104,6 @@ impl Stored {
     }
 }
 
-/// Shipping's `DismissedToasts`; unreadable storage counts as none, as in shipping.
 async fn shipping_dismissals(
     runtime: &desktop_runtime::RuntimeHandle,
     store: Arc<anlg_desktop_identity::store_json::StoreJson>,
@@ -101,11 +127,11 @@ async fn shipping_dismissals(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Lifecycle {
-    /// Shown while its condition holds; no Dismiss button.
     Condition,
     Session,
     Day,
     Permanent,
+    UntilNewer,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,7 +155,6 @@ struct Notice {
     lifecycle: Lifecycle,
     error: bool,
     loading: bool,
-    logo: bool,
 }
 
 impl Notice {
@@ -150,7 +175,6 @@ impl Notice {
             lifecycle,
             error: false,
             loading: false,
-            logo: false,
         }
     }
 
@@ -160,7 +184,7 @@ impl Notice {
             .map(|(label, _)| (label.text, label.locale))
             .unwrap_or_default();
         format!(
-            "{}:{}:{}:{}:{}:{}:{}:{}",
+            "{}:{}:{}:{}:{}:{}:{}:{}:{:?}",
             self.id,
             self.message,
             self.locale,
@@ -169,14 +193,13 @@ impl Notice {
             self.loading,
             action_label,
             action_locale,
+            self.lifecycle,
         )
     }
 }
 
 struct Inputs<'a> {
-    /// `None` while auth is resolving, as it stays when cloud sign-in is not configured.
     signed_in: Option<bool>,
-    /// The signed-in account's plan is known to be Free, so Anarlog's hosted models refuse it.
     free: bool,
     stt: (&'a str, &'a str),
     llm: (&'a str, &'a str),
@@ -184,11 +207,8 @@ struct Inputs<'a> {
     live: bool,
     downloads: &'a [(String, u8)],
     update: &'a UpdateMenu,
-    /// Restart was chosen; shipping hides the update actions while it installs.
     installing: bool,
-    /// "Automatically install updates": updates download and install without a word.
     automatic: bool,
-    /// The version this launch updated to.
     updated: Option<&'a str>,
     locale: &'static str,
 }
@@ -212,7 +232,6 @@ fn configured_stt(provider: &str, model: &str) -> bool {
     }
 }
 
-/// Shipping's `createDesktopUpdateToast` over the lifecycle's update state.
 fn update_notice(update: &UpdateMenu, installing: bool, locale: &str) -> Option<Notice> {
     Some(match update {
         UpdateMenu::CheckForUpdate => return None,
@@ -293,7 +312,6 @@ fn update_notice(update: &UpdateMenu, installing: bool, locale: &str) -> Option<
     })
 }
 
-/// `createToastRegistry`'s entries whose condition holds, in priority order.
 fn registry(inputs: &Inputs) -> Vec<Notice> {
     let locale = inputs.locale;
     let loading = inputs.signed_in.is_none();
@@ -337,13 +355,16 @@ fn registry(inputs: &Inputs) -> Vec<Notice> {
             ..Notice::new("downloading-model", message, msg_locale, Lifecycle::Session)
         });
     }
-    // Never show update prompts mid-meeting; they resurface after. Automatic updates show none:
-    // they install as the app quits, and the tray, menu and Settings offer Restart.
-    if let Some(update) = update_notice(inputs.update, inputs.installing, locale)
-        .filter(|_| !inputs.live && !inputs.automatic)
-    {
-        notices.push(update);
-    }
+    let update = update_notice(inputs.update, inputs.installing, locale).filter(|_| !inputs.live);
+    notices.extend(match inputs.update {
+        _ if !inputs.automatic => update,
+        UpdateMenu::RestartToApply(version) => update.map(|notice| Notice {
+            dismissal: version.to_string(),
+            lifecycle: Lifecycle::UntilNewer,
+            ..notice
+        }),
+        _ => None,
+    });
     if let Some(version) = inputs.updated.filter(|_| !inputs.live) {
         let (message, msg_locale) =
             crate::i18n::tf_resolved_for(locale, "Updated to Anarlog {0}", &[("0", version)]);
@@ -365,7 +386,6 @@ fn registry(inputs: &Inputs) -> Vec<Notice> {
         notices.push(Notice {
             dismissal: "auth-promotion".into(),
             action: Some((crate::i18n::t_resolved_for(locale, "Sign in"), Act::SignIn)),
-            logo: true,
             ..Notice::new(
                 "sign-in-benefits",
                 message.text,
@@ -428,7 +448,6 @@ fn now_ms() -> i64 {
 }
 
 impl Notifications {
-    /// "Automatically install updates", on unless turned off; `None` until preferences load.
     pub(super) fn automatic_updates(&self) -> Option<bool> {
         let preferences = self.preferences.as_ref()?;
         Some(
@@ -440,16 +459,22 @@ impl Notifications {
     }
 
     fn dismissed(&self, notice: &Notice, now: i64) -> bool {
+        if self.session_dismissed.contains(&notice.dismissal) {
+            return true;
+        }
         let Some(stored) = &self.stored else {
-            // Persisted dismissals are still loading.
             return notice.lifecycle != Lifecycle::Condition;
         };
         match notice.lifecycle {
-            Lifecycle::Condition => false,
+            Lifecycle::Condition | Lifecycle::Session => false,
             Lifecycle::Permanent => stored.dismissed.contains(&notice.dismissal),
-            Lifecycle::Day if stored.snoozed.get(&notice.dismissal) > Some(&now) => true,
-            _ => self.session_dismissed.contains(&notice.dismissal),
+            Lifecycle::Day => stored.snoozed.get(&notice.dismissal) > Some(&now),
+            Lifecycle::UntilNewer => stored.update_hidden(&notice.dismissal),
         }
+    }
+
+    fn timed_out(&mut self, dismissal: String) {
+        self.session_dismissed.insert(dismissal);
     }
 
     fn current(&self, notices: Vec<Notice>, now: i64) -> Option<Notice> {
@@ -458,7 +483,6 @@ impl Notifications {
             .find(|notice| !self.dismissed(notice, now))
     }
 
-    /// Shipping's `floating_bar_enabled` setting, on by default.
     pub(super) fn floating_bar_enabled(&self) -> bool {
         self.preferences
             .as_ref()
@@ -499,7 +523,6 @@ impl ApplicationView {
                     return;
                 }
             };
-            // Like shipping, notices wait half a second after launch.
             cx.background_executor()
                 .timer(Duration::from_millis(500))
                 .await;
@@ -520,19 +543,12 @@ impl ApplicationView {
                     .update(cx, |this, cx| {
                         match snapshot {
                             Ok(snapshot) => {
-                                let use_24_hour_time = snapshot
-                                    .get("use_24_hour_time")
-                                    .and_then(|setting| setting.value.as_bool())
-                                    .unwrap_or(false);
-                                let timezone = choice(&snapshot, "timezone").parse().ok();
-                                let show_folder = snapshot
-                                    .get("sidebar_show_folder")
-                                    .and_then(|setting| setting.value.as_bool())
-                                    .unwrap_or(true);
-                                let show_tags = snapshot
-                                    .get("sidebar_show_tags")
-                                    .and_then(|setting| setting.value.as_bool())
-                                    .unwrap_or(false);
+                                let settings::Timeline {
+                                    use_24_hour_time,
+                                    timezone,
+                                    show_folder,
+                                    show_tags,
+                                } = settings::Timeline::new(&snapshot);
                                 let week_start = crate::workspace::calendar::week_start(
                                     choice(&snapshot, "week_start"),
                                     crate::product::locale::system_time_locale().as_deref(),
@@ -554,19 +570,19 @@ impl ApplicationView {
                                 });
                                 crate::telemetry::apply_consent(&snapshot);
                                 crate::telemetry::sync_settings_properties(&snapshot);
-                                crate::product::catalog_remote::set_enabled(
-                                    snapshot
-                                        .get("model_catalog_updates")
-                                        .and_then(|setting| setting.value.as_bool())
-                                        .unwrap_or(true),
-                                );
+                                crate::product::catalog_remote::apply_settings(&snapshot);
                                 this.automation.update(cx, |automation, _| {
                                     automation.set_preferences(snapshot.clone())
                                 });
                                 this.schedule_preferences(snapshot.clone(), cx);
+                                let was_automatic = this.notifications.automatic_updates();
                                 this.notifications.preferences = Some(snapshot);
-                                if this.notifications.automatic_updates() == Some(false) {
-                                    this.clear_pending_update(cx);
+                                match this.notifications.automatic_updates() {
+                                    Some(false) => this.clear_pending_update(cx),
+                                    Some(true) if was_automatic == Some(false) => {
+                                        this.save_pending_update(cx)
+                                    }
+                                    _ => {}
                                 }
                                 this.sync_floating_bar(cx);
                             }
@@ -589,7 +605,6 @@ impl ApplicationView {
         }));
     }
 
-    /// Model download percentages have no event; the host tick redraws when they move.
     pub(super) fn poll_downloads(&mut self, cx: &mut Context<Self>) {
         let downloads = self
             .native
@@ -602,10 +617,14 @@ impl ApplicationView {
         }
     }
 
-    /// The registry's notice for the current state; `None` before preferences load and while
-    /// onboarding, quitting or updating.
     fn notice(&mut self, cx: &mut Context<Self>) -> Option<Notice> {
         if self.closing || self.writers_paused {
+            return None;
+        }
+        if super::startup::is_active(cx)
+            || super::lock::is_gated(cx)
+            || self.instruction.read(cx).is_active()
+        {
             return None;
         }
         let snapshot = self.notifications.preferences.clone()?;
@@ -629,7 +648,6 @@ impl ApplicationView {
         });
         let downloads = self.notifications.downloads.clone();
         let update = self.update_menu();
-        // Session dismissals of a failed update or a finished download do not outlive them.
         let failed = matches!(update, UpdateMenu::Failed(..));
         if self.notifications.update_failed && !failed {
             self.notifications
@@ -644,8 +662,6 @@ impl ApplicationView {
         }
         self.notifications.downloading = !downloads.is_empty();
         let locale = crate::i18n::current_locale(cx);
-        // After a failed native startup, setup nudges would bury its error; only an update helps,
-        // so it is offered even with automatic updates on.
         let notices = if self.startup_error.is_some() {
             update_notice(&update, self.update_installing(), locale)
                 .into_iter()
@@ -678,23 +694,29 @@ impl ApplicationView {
         self.notifications.current(notices, now_ms())
     }
 
-    /// Shows, replaces or removes the registry's toast after a render that changed it.
     pub(super) fn sync_notice(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if let Some((shown, _)) = &self.notifications.shown
+            && shown.lifecycle == Lifecycle::UntilNewer
+            && !toasts::is_showing(&shown.id, cx)
+        {
+            let version = shown.dismissal.clone();
+            self.notifications.shown = None;
+            self.update_toast_shown(&version, cx);
+        }
         let notice = self.notice(cx);
         let presentation = notice.as_ref().map(Notice::presentation);
         if self.notifications.shown.as_ref().map(|(_, shown)| shown) == presentation.as_ref() {
             return;
         }
         let previous = self.notifications.shown.take();
-        self.notifications.shown = notice
-            .as_ref()
-            .zip(presentation)
-            .map(|(notice, presentation)| (notice.id.clone(), presentation));
+        self.notifications.shown = notice.clone().zip(presentation);
         cx.defer_in(window, move |this, _, cx| {
-            if let Some((id, _)) = previous
-                && notice.as_ref().is_none_or(|notice| notice.id != id)
+            if let Some((previous, _)) = previous
+                && notice
+                    .as_ref()
+                    .is_none_or(|notice| notice.id != previous.id)
             {
-                toasts::dismiss(&id, cx);
+                toasts::dismiss(&previous.id, cx);
             }
             if let Some(notice) = notice {
                 toasts::show(this.notice_toast(notice, cx), cx);
@@ -702,7 +724,6 @@ impl ApplicationView {
         });
     }
 
-    /// A recording whose audio stopped before the end keeps what was captured and says when.
     pub(super) fn audio_stopped(&mut self, stopped_at_ms: u64, cx: &mut Context<Self>) {
         let seconds = stopped_at_ms / 1000;
         let at = if seconds >= 3600 {
@@ -735,8 +756,11 @@ impl ApplicationView {
             toasts::Toast::loading(notice.message.clone())
         } else if notice.error {
             toasts::Toast::error(notice.message.clone())
+        } else if notice.lifecycle == Lifecycle::UntilNewer {
+            toasts::Toast::info(notice.message.clone())
+                .dismiss_label(crate::i18n::t_resolved("Later", cx))
         } else {
-            toasts::Toast::info(notice.message.clone()).sticky()
+            toasts::Toast::info(notice.message.clone())
         }
         .id(SharedString::from(notice.id.clone()))
         .locale(notice.locale)
@@ -744,27 +768,53 @@ impl ApplicationView {
         if let Some(detail) = notice.detail.clone() {
             toast = toast.description(detail);
         }
-        if notice.logo {
-            toast = toast.image("product/AnarlogIcon.png");
-        }
         if let Some((label, act)) = notice.action {
-            // What's new removes its notice once the release notes open, and keeps it while
-            // Settings holds them back.
             if act == Act::WhatsNew {
                 toast = toast.keep_on_action();
             }
             let view = view.clone();
-            toast = toast.localized_action(label, move |window, cx| {
-                let _ = view.update(cx, |this, cx| this.notice_action(act, window, cx));
-            });
+            toast = if act == Act::Install {
+                let locale = crate::i18n::current_locale(cx);
+                toast.countdown_action(
+                    label,
+                    RESTART_COUNTDOWN,
+                    move |seconds| {
+                        crate::i18n::tf_resolved_for(
+                            locale,
+                            "Restarting in {0}s",
+                            &[("0", &seconds.to_string())],
+                        )
+                    },
+                    move |cx| {
+                        let _ = view.update(cx, |this, cx| this.apply_update(false, cx));
+                    },
+                )
+            } else {
+                toast.localized_action(label, move |window, cx| {
+                    let _ = view.update(cx, |this, cx| this.notice_action(act, window, cx));
+                })
+            };
         }
-        toast.on_dismiss(move |_, cx| {
-            let _ = view.update(cx, |this, cx| this.dismiss_notice(&notice, cx));
-        })
+        let dismissal = notice.dismissal.clone();
+        let timed_out = view.clone();
+        toast
+            .on_dismiss(move |_, cx| {
+                let _ = view.update(cx, |this, cx| this.dismiss_notice(&notice, cx));
+            })
+            .on_timeout(move |cx| {
+                let _ = timed_out.update(cx, |this, cx| {
+                    this.notifications.timed_out(dismissal.clone());
+                    cx.notify();
+                });
+            })
     }
 
-    /// A recording that can't start until a setting changes gets a toast that opens it.
     pub(super) fn capture_failed(&mut self, error: &ServiceError, cx: &mut Context<Self>) {
+        if matches!(error, ServiceError::Failed(reason) if reason.as_ref() == ALREADY_RECORDING) {
+            let reason = crate::i18n::t_resolved(ALREADY_RECORDING, cx);
+            let toast = toasts::Toast::error(reason.text).locale(reason.locale);
+            return toasts::show(toast.id(ALREADY_RECORDING), cx);
+        }
         let Some(setup) = Setup::of(error) else {
             return self.status(&error.to_string(), cx);
         };
@@ -773,14 +823,11 @@ impl ApplicationView {
         self.setup_toast(toast, setup, cx);
     }
 
-    /// A recording that started without transcription says so. Settings can't open while it
-    /// records, so only signing in is offered until it ends.
     pub(super) fn recording_without_transcript(&mut self, setup: Setup, cx: &mut Context<Self>) {
         let title = crate::i18n::t_resolved("Recording without a transcript", cx);
         let toast = toasts::Toast::warning(title.text)
             .locale(title.locale)
-            .description(setup.saved_audio_message(cx))
-            .sticky();
+            .description(setup.saved_audio_message(cx));
         if setup == Setup::SignIn {
             self.setup_toast(toast, setup, cx);
         } else {
@@ -788,18 +835,15 @@ impl ApplicationView {
         }
     }
 
-    /// A failed recording saved no audio, so its notice that the audio is saved goes away.
     pub(super) fn recording_without_transcript_failed(&mut self, cx: &mut Context<Self>) {
         toasts::dismiss(CAPTURE_SETUP_TOAST, cx);
     }
 
-    /// Once that recording ends, its fix is one click away.
     pub(super) fn recorded_without_transcript(&mut self, setup: Setup, cx: &mut Context<Self>) {
         let title = crate::i18n::t_resolved("Recording saved without a transcript", cx);
         let toast = toasts::Toast::warning(title.text)
             .locale(title.locale)
-            .description(crate::i18n::t(setup.message(), cx))
-            .sticky();
+            .description(crate::i18n::t(setup.message(), cx));
         self.setup_toast(toast, setup, cx);
     }
 
@@ -845,9 +889,12 @@ impl ApplicationView {
     }
 
     fn dismiss_notice(&mut self, notice: &Notice, cx: &mut Context<Self>) {
+        if notice.lifecycle == Lifecycle::UntilNewer {
+            return self.update_toast_shown(&notice.dismissal, cx);
+        }
         let stored = self.notifications.stored.get_or_insert_default();
         match notice.lifecycle {
-            Lifecycle::Condition => return,
+            Lifecycle::Condition | Lifecycle::UntilNewer => return,
             Lifecycle::Session => {
                 self.notifications
                     .session_dismissed
@@ -864,9 +911,20 @@ impl ApplicationView {
                     .insert(notice.dismissal.clone(), now_ms() + DAY_MS);
             }
         }
-        let value = json!({"dismissed": stored.dismissed, "snoozed": stored.snoozed}).to_string();
-        // A rollback to the Tauri app reads permanent dismissals from its own store.
-        let shipping = (notice.lifecycle == Lifecycle::Permanent)
+        self.save_dismissals(notice.lifecycle == Lifecycle::Permanent, cx);
+    }
+
+    fn update_toast_shown(&mut self, version: &str, cx: &mut Context<Self>) {
+        let stored = self.notifications.stored.get_or_insert_default();
+        if stored.mark_update_shown(version) {
+            self.save_dismissals(false, cx);
+        }
+    }
+
+    fn save_dismissals(&mut self, permanent: bool, cx: &mut Context<Self>) {
+        let stored = self.notifications.stored.get_or_insert_default();
+        let value = stored.encode();
+        let shipping = permanent
             .then(|| crate::shipping_store::ShippingStore::get(cx))
             .flatten()
             .map(|store| (store, json!(stored.dismissed)));
@@ -955,8 +1013,14 @@ mod tests {
             })
             .is_empty()
         );
+        assert!(
+            registry(&Inputs {
+                section: Some("intelligence"),
+                ..inputs(local, missing)
+            })
+            .is_empty()
+        );
         assert_eq!(ids(&registry(&inputs(local, missing))), ["missing-llm"]);
-        // While auth resolves, hosted providers count as usable.
         assert!(registry(&inputs(cloud, ("anarlog", "auto"))).is_empty());
         let signed_out = Inputs {
             signed_in: Some(false),
@@ -973,7 +1037,6 @@ mod tests {
             })),
             ["sign-in-benefits", "missing-stt"]
         );
-        // A lapsed plan can't record with Anarlog's hosted transcription either.
         let free = Inputs {
             signed_in: Some(true),
             free: true,
@@ -1024,6 +1087,7 @@ mod tests {
         notifications.stored = Some(Stored {
             dismissed: vec!["auth-promotion".into()],
             snoozed: HashMap::from([("desktop-update:1.2.0:available".into(), now + DAY_MS)]),
+            ..Stored::default()
         });
         assert_eq!(
             notifications
@@ -1033,9 +1097,21 @@ mod tests {
         );
         notifications.stored = Some(Stored::default());
         assert_eq!(
-            notifications.current(notices, now).map(|notice| notice.id),
+            notifications
+                .current(notices.clone(), now)
+                .map(|notice| notice.id),
             Some("desktop-update:1.2.0:available".into())
         );
+        for next in [Some("sign-in-benefits"), Some("missing-stt"), None] {
+            let shown = notifications.current(notices.clone(), now).unwrap();
+            notifications.timed_out(shown.dismissal);
+            assert_eq!(
+                notifications
+                    .current(notices.clone(), now)
+                    .map(|notice| notice.id),
+                next.map(String::from)
+            );
+        }
         assert_eq!(
             Stored::decode(Some(
                 &json!({"dismissed": ["auth-promotion"], "snoozed": {"a": 5}})
@@ -1043,18 +1119,18 @@ mod tests {
             Stored {
                 dismissed: vec!["auth-promotion".into()],
                 snoozed: HashMap::from([("a".into(), 5)]),
+                ..Stored::default()
             }
         );
     }
 
     #[test]
-    fn automatic_updates_show_no_update_toast_and_an_update_offers_whats_new() {
+    fn automatic_updates_show_only_a_downloaded_update_and_an_update_offers_whats_new() {
         let local = ("anarlog", "soniqo-parakeet-streaming");
         let byok = ("openai", "gpt-4o");
         for update in [
             UpdateMenu::Available("1.2.0".into()),
             UpdateMenu::Downloading("1.2.0".into(), Some(40)),
-            UpdateMenu::RestartToApply("1.2.0".into()),
             UpdateMenu::Failed("1.2.0".into(), "offline".into()),
         ] {
             let manual = Inputs {
@@ -1118,6 +1194,131 @@ mod tests {
                 Some((crate::i18n::LocalizedText::english("Retry"), Act::Download)),
                 true
             )
+        );
+    }
+
+    fn ready(version: &str) -> UpdateMenu {
+        UpdateMenu::RestartToApply(version.into())
+    }
+
+    fn automatic(update: &UpdateMenu) -> Inputs<'_> {
+        Inputs {
+            automatic: true,
+            update,
+            ..inputs(
+                ("anarlog", "soniqo-parakeet-streaming"),
+                ("openai", "gpt-4o"),
+            )
+        }
+    }
+
+    #[test]
+    fn automatic_updates_show_one_ready_toast_naming_the_latest_download() {
+        let older = ready("1.2.0");
+        let notices = registry(&automatic(&older));
+        assert_eq!(ids(&notices), ["desktop-update:1.2.0:ready"]);
+        assert_eq!(notices[0].message, "Anarlog 1.2.0 is ready to install");
+        assert_eq!(
+            notices[0].action,
+            Some((crate::i18n::LocalizedText::english("Restart"), Act::Install))
+        );
+        assert_eq!(notices[0].lifecycle, Lifecycle::UntilNewer);
+
+        let busy = Inputs {
+            signed_in: Some(false),
+            updated: Some("1.1.0"),
+            ..automatic(&older)
+        };
+        let notices = registry(&busy);
+        assert_eq!(
+            notices
+                .iter()
+                .filter(|notice| notice.id.starts_with("desktop-update:"))
+                .count(),
+            1
+        );
+        let mut notifications = Notifications {
+            stored: Some(Stored::default()),
+            ..Notifications::default()
+        };
+        let now = now_ms();
+        assert_eq!(
+            notifications.current(notices, now).map(|notice| notice.id),
+            Some("desktop-update:1.2.0:ready".into())
+        );
+
+        let newer = ready("1.3.0");
+        assert_eq!(
+            ids(&registry(&automatic(&newer))),
+            ["desktop-update:1.3.0:ready"]
+        );
+        let mut stored = Stored::default();
+        assert!(stored.mark_update_shown("1.2.0"));
+        notifications.stored = Some(stored);
+        let current = |notifications: &Notifications, update| {
+            notifications
+                .current(registry(&automatic(update)), now)
+                .map(|notice| notice.id)
+        };
+        assert_eq!(current(&notifications, &older), None);
+        assert_eq!(
+            current(&notifications, &newer),
+            Some("desktop-update:1.3.0:ready".into())
+        );
+    }
+
+    #[test]
+    fn a_shown_ready_toast_stays_hidden_for_its_version_after_a_relaunch() {
+        let mut stored = Stored {
+            dismissed: vec!["auth-promotion".into()],
+            ..Stored::default()
+        };
+        assert!(stored.mark_update_shown("1.2.0"), "Later or its timeout");
+        assert!(!stored.mark_update_shown("1.2.0"));
+        assert!(!stored.mark_update_shown("1.1.0"));
+
+        let saved: Value = serde_json::from_str(&stored.encode()).unwrap();
+        let relaunched = Notifications {
+            stored: Some(Stored::decode(Some(&saved))),
+            ..Notifications::default()
+        };
+        assert_eq!(relaunched.stored.as_ref(), Some(&stored));
+        let now = now_ms();
+        let current = |update: &UpdateMenu| {
+            relaunched
+                .current(registry(&automatic(update)), now)
+                .map(|notice| notice.id)
+        };
+        assert_eq!(current(&ready("1.2.0")), None);
+        assert_eq!(
+            current(&ready("1.1.0")),
+            None,
+            "an older version never brings it back"
+        );
+        assert_eq!(
+            current(&ready("1.3.0")),
+            Some("desktop-update:1.3.0:ready".into())
+        );
+        assert_eq!(
+            current(&ready("1.3.0-rc.1")),
+            Some("desktop-update:1.3.0-rc.1:ready".into())
+        );
+    }
+
+    #[test]
+    fn the_ready_toast_waits_for_a_live_meeting_to_end() {
+        let update = ready("1.2.0");
+        let during = Inputs {
+            live: true,
+            ..automatic(&update)
+        };
+        assert!(registry(&during).is_empty());
+        assert_eq!(
+            ids(&registry(&Inputs {
+                live: false,
+                ..during
+            })),
+            ["desktop-update:1.2.0:ready"]
         );
     }
 }

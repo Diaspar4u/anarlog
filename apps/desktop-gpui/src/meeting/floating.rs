@@ -1,7 +1,3 @@
-//! The floating meeting bar: shipping's macOS panel (`plugins/windows/swift-lib`
-//! `FloatingBarView.swift`) with the live transcript bubbles from `meeting-float/route-state.ts`.
-//! It renders inside its own transparent window sized by [`container_size`].
-
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use anlg_listener_core::LiveTranscriptSegment;
@@ -13,7 +9,7 @@ use gpui::{
     canvas, div, point, prelude::*, px, rgb, size, svg,
 };
 
-use super::live::{CaptureMode, LiveMeeting, LiveState};
+use super::live::{CaptureMode, LiveMeeting, LiveState, NoteSpeakers};
 use super::widgets::dancing_bars;
 use crate::ui::{
     a11y::Accessible,
@@ -33,16 +29,11 @@ pub(crate) const EXPANDED_PADDING: f32 = 12.;
 const HANDLE_TOP_PADDING: f32 = 7.;
 const HANDLE_HEIGHT: f32 = 12.;
 pub const HANDLE_RESERVED: f32 = HANDLE_TOP_PADDING + HANDLE_HEIGHT + 2.;
-/// Shipping's `LIVE_TRANSCRIPT_PREVIEW_SEGMENT_LIMIT`.
 const BUBBLE_LIMIT: usize = 200;
 const OVERLAP_MS: i64 = 300;
-/// The macOS bar's default `floating_bar_opacity`.
 const OPACITY: f32 = 0.78;
-/// Shipping's `FloatingBarLayout.dragClickThreshold`: movements past 4px drag the panel and
-/// suppress the release click on buttons underneath.
 const DRAG_CLICK_THRESHOLD: f32 = 4.;
 
-/// Tracks whole-bar dragging across buttons and content areas (shipping's `dragClickSuppressor`).
 #[derive(Default)]
 pub(crate) struct FloatingDrag {
     press: Option<DragPress>,
@@ -201,10 +192,6 @@ impl FloatingDrag {
     }
 }
 
-/// Registers window-wide capture/bubble mouse listeners so dragging anywhere on a floating bar
-/// (including over buttons and the expanded transcript) moves the panel without triggering clicks.
-/// Must be mounted as the first child of the bar's root so its `Bubble` mouse-up runs after child
-/// `on_click` handlers and clears click suppression cleanly.
 pub(crate) fn floating_drag_canvas(drag: Rc<RefCell<FloatingDrag>>) -> impl IntoElement {
     canvas(
         |_, _, _| {},
@@ -249,7 +236,6 @@ pub(crate) fn controls_width(shows_expand: bool) -> f32 {
     }
 }
 
-/// The panel's window size, the bar plus its inset and hover-handle reserve.
 pub fn container_size(expanded: bool, shows_expand: bool) -> Size<gpui::Pixels> {
     let (width, height) = if expanded {
         (EXPANDED_WIDTH, EXPANDED_HEIGHT)
@@ -265,13 +251,10 @@ pub fn container_size(expanded: bool, shows_expand: bool) -> Size<gpui::Pixels> 
     )
 }
 
-/// Shipping's `getFloatingLiveCaptionToggleVisible`: captions exist only for live transcription.
 pub fn shows_expand(live: &LiveMeeting) -> bool {
     live.capture == CaptureMode::Live || live.paused.is_some()
 }
 
-/// Whether the transcript drawer can show now. A locked app keeps the bar's controls but not the
-/// transcript, and unlocking restores the drawer as it was.
 pub fn transcript_allowed(live: &LiveMeeting, cx: &gpui::App) -> bool {
     shows_expand(live) && !crate::application::lock::is_gated(cx)
 }
@@ -288,7 +271,6 @@ pub struct Bubble {
     pub overlaps_next: bool,
 }
 
-/// Shipping's `getFloatingSegmentText`.
 fn segment_text(segment: &LiveTranscriptSegment) -> String {
     let words: Vec<&str> = segment
         .words
@@ -312,22 +294,29 @@ fn segment_text(segment: &LiveTranscriptSegment) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Shipping's `getFloatingTranscriptBubbles`: the newest segments as chat bubbles, the
-/// microphone as "You" and other voices numbered in the order they were first heard.
 pub fn bubbles(
     segments: &[Arc<LiveTranscriptSegment>],
     labeler: &mut SpeakerLabeler,
 ) -> Vec<Bubble> {
-    bubbles_for_locale(segments, labeler, crate::i18n::SOURCE_LOCALE)
+    bubbles_for_locale(segments, labeler, crate::i18n::SOURCE_LOCALE, None)
 }
 
 pub fn bubbles_for_locale(
     segments: &[Arc<LiveTranscriptSegment>],
     labeler: &mut SpeakerLabeler,
     locale: &str,
+    speakers: Option<&NoteSpeakers>,
 ) -> Vec<Bubble> {
     let start = segments.len().saturating_sub(BUBBLE_LIMIT);
-    let self_label = crate::i18n::t_static(locale, "You");
+    let self_label = super::speaker::self_display_label_for(
+        locale,
+        speakers.and_then(|speakers| speakers.self_name.as_deref()),
+    );
+    let speaker_context = speakers.map(|speakers| anlg_transcript::SpeakerContext {
+        intervals: speakers.speaker_intervals.clone(),
+        meetings: Vec::new(),
+    });
+    let live_started_at = speakers.map_or(0, |speakers| speakers.live_started_at);
     let mut bubbles: Vec<Bubble> = segments[start..]
         .iter()
         .filter_map(|segment| {
@@ -335,14 +324,66 @@ pub fn bubbles_for_locale(
             if text.is_empty() {
                 return None;
             }
-            // Every voice takes a number in first-heard order, the microphone included, so
-            // remote voices keep the transcript tab's numbers.
             let number = labeler.unknown_speaker_number(&anonymous(&segment.key));
-            let is_self = segment.key.channel == ChannelProfile::DirectMic;
-            let speaker = if is_self {
-                self_label.to_owned()
+            let owner_at = |start_ms: i64, end_ms: i64| {
+                speaker_context.as_ref().is_none_or(|context| {
+                    context.owner_microphone_at(
+                        live_started_at.saturating_add(start_ms),
+                        live_started_at.saturating_add(end_ms),
+                    )
+                })
+            };
+            let microphone_self = segment.key.channel == ChannelProfile::DirectMic
+                && if segment.words.is_empty() {
+                    owner_at(segment.start_ms, segment.end_ms)
+                } else {
+                    segment.words.iter().all(|word| {
+                        word.id
+                            .as_deref()
+                            .and_then(|id| speakers?.microphone_owner.get(id).copied())
+                            .unwrap_or_else(|| owner_at(word.start_ms, word.end_ms))
+                    })
+                };
+            let assigned: Vec<Option<&(SharedString, bool)>> = speakers
+                .map(|speakers| {
+                    let mut previous = None;
+                    segment
+                        .words
+                        .iter()
+                        .map(|word| {
+                            previous = match word.id.as_deref() {
+                                Some(id) => speakers.assigned.get(id),
+                                None => previous,
+                            };
+                            previous
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let shared = assigned
+                .first()
+                .copied()
+                .flatten()
+                .filter(|first| assigned.iter().all(|label| *label == Some(*first)));
+            let split = shared.is_none() && assigned.iter().any(Option::is_some);
+            let remote = speakers.and_then(|speakers| speakers.remote.as_ref());
+            let (speaker, is_self) = if let Some((label, assigned_self)) = shared {
+                if *assigned_self {
+                    (self_label.clone(), true)
+                } else {
+                    (label.to_string(), false)
+                }
+            } else if split {
+                (format!("Speaker {number}"), false)
+            } else if microphone_self {
+                (self_label.clone(), true)
+            } else if segment.key.channel == ChannelProfile::RemoteParty
+                && segment.key.speaker_human_id.is_none()
+                && let Some(remote) = remote
+            {
+                (remote.to_string(), false)
             } else {
-                format!("Speaker {number}")
+                (format!("Speaker {number}"), false)
             };
             Some(Bubble {
                 id: segment.id.clone(),
@@ -367,7 +408,6 @@ fn anonymous(key: &SegmentKey) -> SegmentKey {
     }
 }
 
-/// Shipping's `markFloatingTranscriptOverlaps`: speech that runs 300ms into another speaker's.
 fn mark_overlaps(bubbles: &mut [Bubble]) {
     fn other(boundaries: &[(bool, SharedString, i64)], bubble: &Bubble) -> Option<i64> {
         boundaries
@@ -425,6 +465,7 @@ pub struct FloatingBar {
     labeler: SpeakerLabeler,
     bubbles: Vec<Bubble>,
     segments: Option<Arc<[Arc<LiveTranscriptSegment>]>>,
+    speakers: Option<Arc<NoteSpeakers>>,
     locale: &'static str,
     scroll: BottomAnchor,
     drag: Rc<RefCell<FloatingDrag>>,
@@ -448,6 +489,7 @@ impl FloatingBar {
             labeler: SpeakerLabeler::new(),
             bubbles: Vec::new(),
             segments: None,
+            speakers: None,
             locale: crate::i18n::current_locale(cx),
             scroll: BottomAnchor::new(true),
             drag: Rc::new(RefCell::new(FloatingDrag::default())),
@@ -458,12 +500,10 @@ impl FloatingBar {
         bar
     }
 
-    /// Whether the live transcript drawer is currently expanded.
     pub fn expanded(&self) -> bool {
         self.expanded
     }
 
-    /// Opens or collapses the live transcript, as the expand control does.
     pub fn set_expanded(&mut self, expanded: bool, cx: &mut Context<Self>) {
         let shows_expand = self.live.read(cx).current().is_some_and(shows_expand);
         let expanded = expanded && shows_expand;
@@ -479,7 +519,6 @@ impl FloatingBar {
             return;
         };
         if self.session.as_ref() != Some(&live.session) {
-            // Each meeting starts with captions minimized (`LiveCaptionDefaultVisibilitySync`).
             self.session = Some(live.session.clone());
             self.labeler = SpeakerLabeler::new();
             self.expanded = false;
@@ -489,14 +528,22 @@ impl FloatingBar {
             self.set_expanded(false, cx);
         }
         let locale = crate::i18n::current_locale(cx);
+        let speakers = self.live.read(cx).note_speakers(&live.session).cloned();
         let changed = self
             .segments
             .as_ref()
             .is_none_or(|segments| !Arc::ptr_eq(segments, &live.segments))
-            || self.locale != locale;
+            || self.locale != locale
+            || self.speakers.as_ref().map(Arc::as_ptr) != speakers.as_ref().map(Arc::as_ptr);
         if changed {
-            self.bubbles = bubbles_for_locale(&live.segments, &mut self.labeler, locale);
+            self.bubbles = bubbles_for_locale(
+                &live.segments,
+                &mut self.labeler,
+                locale,
+                speakers.as_deref(),
+            );
             self.segments = Some(live.segments.clone());
+            self.speakers = speakers;
             self.locale = locale;
         }
         cx.notify();
@@ -632,7 +679,6 @@ fn palette(dark: bool) -> Palette {
     palette_with(dark, OPACITY)
 }
 
-/// The bar's colors at a `floating_bar_opacity`; dictation draws at its 0.95 maximum.
 pub(crate) fn palette_with(dark: bool, opacity: f32) -> Palette {
     let content: Hsla = if dark { rgb(0xffffff) } else { rgb(0x1f1c1a) }.into();
     let surface: Hsla = if dark { rgb(0x6e7066) } else { rgb(0xdbd9d1) }.into();
@@ -797,7 +843,6 @@ impl Render for FloatingBar {
         let shows_expand = transcript_allowed(&live, cx);
         let expanded = self.expanded && shows_expand;
         let container = container_size(expanded, shows_expand);
-        // The bar owns its window's size: compact, or tall enough for the live transcript.
         if window.viewport_size() != container {
             window.defer(cx, move |window, _| window.resize(container));
         }
@@ -805,7 +850,6 @@ impl Render for FloatingBar {
         let body = container.height - px(INSET * 2. + HANDLE_RESERVED);
         let handle = self.hovered && !expanded;
         let error = live.warning.is_some();
-        // A recording without transcription keeps the alert mark until it stops.
         let setup_required = matches!(live.capture, CaptureMode::SetupRequired(_));
         let alert = error || setup_required;
         let accent: Hsla = rgb(if error { ERROR_ACCENT } else { ACCENT }).into();
@@ -1098,9 +1142,349 @@ mod tests {
         );
         assert!(bubbles[0].overlaps_next && bubbles[1].overlaps_previous);
         assert!(!bubbles[2].overlaps_previous && !bubbles[2].overlaps_next);
-        // Numbering is first-heard for the meeting, so later windows keep each voice's number.
         let later = super::bubbles(&segments[2..3], &mut labeler);
         assert_eq!(later[0].speaker.as_ref(), "Speaker 3");
+    }
+
+    #[gpui::test]
+    fn live_captions_name_voices_as_the_recording_note_does(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(crate::ui::theme::UiFonts::init);
+        cx.update(|cx| cx.set_global(crate::i18n::LocaleState::default()));
+        let directory = tempfile::tempdir().unwrap();
+        let (runtime, ready) = desktop_runtime::RuntimeHandle::start(desktop_runtime::Profile {
+            database: directory.path().join("library.sqlite"),
+        })
+        .unwrap();
+        futures::executor::block_on(ready.receive()).unwrap();
+        let sql = |sql: &'static str| {
+            let reply = runtime
+                .submit(move |services| async move {
+                    services
+                        .executor
+                        .execute(sql.into(), vec![])
+                        .await
+                        .map_err(|error| {
+                            desktop_runtime::ServiceError::Failed(error.to_string().into())
+                        })
+                })
+                .unwrap();
+            futures::executor::block_on(reply.receive()).unwrap();
+        };
+        sql("INSERT INTO sessions (id, title) VALUES ('s', 'Weekly sync')");
+        sql("INSERT INTO humans (id, name) VALUES ('h-ana', 'Ana Lima'), ('h-ben', 'Ben Ortiz')");
+        sql(
+            "INSERT INTO session_participants (id, session_id, human_id, source) VALUES ('p-ana', 's', 'h-ana', 'auto')",
+        );
+        sql(
+            r#"INSERT INTO transcripts (id, session_id, started_at_ms, ended_at_ms, words_json, speaker_hints_json)
+            VALUES ('t', 's', 0, 4000,
+              '[{"id":"wa","text":"Hello","start_ms":0,"end_ms":900,"channel":0},{"id":"wb","text":"Hi","start_ms":1000,"end_ms":1900,"channel":1},{"id":"we1","text":"Then","start_ms":4000,"end_ms":4400,"channel":1},{"id":"we2","text":"me","start_ms":4500,"end_ms":4900,"channel":1},{"id":"wf","text":"yes","start_ms":5500,"end_ms":5900,"channel":1}]',
+              '[{"id":"wb:user_speaker_assignment:segment","word_id":"wb","type":"user_speaker_assignment","value":"{\"human_id\":\"h-ben\",\"scope\":\"segment\",\"word_ids\":[\"wb\"]}"},{"id":"we2:user_speaker_assignment:segment","word_id":"we2","type":"user_speaker_assignment","value":"{\"human_id\":\"h-ben\",\"scope\":\"segment\",\"word_ids\":[\"we2\"]}"},{"id":"wf:user_speaker_assignment:segment","word_id":"wf","type":"user_speaker_assignment","value":"{\"human_id\":\"h-ben\",\"scope\":\"segment\",\"word_ids\":[\"wf\"]}"}]')"#,
+        );
+        let follow = runtime.clone();
+        let (bar, cx) = cx.add_window_view(|_, cx| {
+            let session = SessionId("s".into());
+            let live = LiveState::install(cx);
+            let mut meeting =
+                LiveMeeting::new(session.clone(), super::super::live::SessionMode::Active);
+            let mut assigned = segment(
+                "b",
+                ChannelProfile::RemoteParty,
+                Some(0),
+                (1000, 1900),
+                &["Hi"],
+            );
+            Arc::get_mut(&mut assigned).unwrap().words[0].id = Some("wb".into());
+            let mut split = segment(
+                "e",
+                ChannelProfile::RemoteParty,
+                Some(0),
+                (4000, 4900),
+                &["Then", "me"],
+            );
+            let words = &mut Arc::get_mut(&mut split).unwrap().words;
+            words[0].id = Some("we1".into());
+            words[1].id = Some("we2".into());
+            let mut leading_partial = segment(
+                "f",
+                ChannelProfile::RemoteParty,
+                Some(0),
+                (5000, 5900),
+                &["So", "yes"],
+            );
+            Arc::get_mut(&mut leading_partial).unwrap().words[1].id = Some("wf".into());
+            let mut microphone =
+                segment("a", ChannelProfile::DirectMic, None, (0, 900), &["Hello"]);
+            Arc::get_mut(&mut microphone).unwrap().words[0].id = Some("wa".into());
+            meeting.segments = Arc::from([
+                microphone,
+                assigned,
+                segment(
+                    "c",
+                    ChannelProfile::MixedCapture,
+                    None,
+                    (2000, 2900),
+                    &["Room"],
+                ),
+                segment(
+                    "d",
+                    ChannelProfile::RemoteParty,
+                    Some(1),
+                    (3000, 3900),
+                    &["Later"],
+                ),
+                split,
+                leading_partial,
+            ]);
+            live.update(cx, |state, cx| {
+                state.set(Some(meeting), cx);
+                state.follow_note_speakers(&follow, Some(session), cx);
+            });
+            FloatingBar::new(live, cx)
+        });
+        let settle = |cx: &mut gpui::VisualTestContext, expected: [&str; 6]| {
+            for _ in 0..400 {
+                cx.run_until_parked();
+                let speakers = bar.read_with(cx, |bar, _| {
+                    bar.bubbles
+                        .iter()
+                        .map(|bubble| bubble.speaker.to_string())
+                        .collect::<Vec<_>>()
+                });
+                if speakers == expected {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("captions never showed {expected:?}");
+        };
+
+        settle(
+            cx,
+            [
+                "You",
+                "Ben Ortiz",
+                "Speaker 3",
+                "Ana Lima",
+                "Speaker 2",
+                "Speaker 2",
+            ],
+        );
+
+        sql(
+            "INSERT INTO session_participants (id, session_id, human_id, source) VALUES ('p-ben', 's', 'h-ben', 'manual')",
+        );
+        settle(
+            cx,
+            [
+                "You",
+                "Ben Ortiz",
+                "Speaker 3",
+                "Speaker 4",
+                "Speaker 2",
+                "Speaker 2",
+            ],
+        );
+
+        sql(r#"INSERT INTO app_settings (id, value_json) VALUES ('self_human_id', '"h-ben"')"#);
+        settle(
+            cx,
+            [
+                "Ben Ortiz (you)",
+                "Ben Ortiz (you)",
+                "Speaker 3",
+                "Ana Lima",
+                "Speaker 2",
+                "Speaker 2",
+            ],
+        );
+        let selves = |cx: &mut gpui::VisualTestContext| {
+            bar.read_with(cx, |bar, _| {
+                bar.bubbles
+                    .iter()
+                    .map(|bubble| bubble.is_self)
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(selves(cx), [true, true, false, false, false, false]);
+
+        sql(
+            r#"UPDATE sessions SET metadata_json = '{"speaker_context":{"intervals":[{"start_ms":0,"end_ms":1000,"active_call":false,"calendar_call":false,"mic_isolated":false,"shared_microphone":true,"title":"","self_names":[],"participants":[]},{"start_ms":1000,"end_ms":7000,"active_call":false,"calendar_call":false,"mic_isolated":true,"shared_microphone":false,"title":"","self_names":[],"participants":[]}]}}' WHERE id = 's'"#,
+        );
+        settle(
+            cx,
+            [
+                "Speaker 1",
+                "Ben Ortiz (you)",
+                "Speaker 3",
+                "Speaker 4",
+                "Speaker 2",
+                "Speaker 2",
+            ],
+        );
+        assert_eq!(selves(cx), [false, true, false, false, false, false]);
+        sql(
+            r#"UPDATE sessions SET metadata_json = '{"speaker_context":{"intervals":[{"start_ms":0,"end_ms":1000,"active_call":false,"calendar_call":false,"mic_isolated":true,"shared_microphone":false,"title":"","self_names":[],"participants":[]},{"start_ms":1000,"end_ms":7000,"active_call":false,"calendar_call":false,"mic_isolated":false,"shared_microphone":true,"title":"","self_names":[],"participants":[]}]}}' WHERE id = 's'"#,
+        );
+        settle(
+            cx,
+            [
+                "Ben Ortiz (you)",
+                "Ben Ortiz (you)",
+                "Speaker 3",
+                "Speaker 4",
+                "Speaker 2",
+                "Speaker 2",
+            ],
+        );
+        assert_eq!(selves(cx), [true, true, false, false, false, false]);
+        sql("UPDATE sessions SET metadata_json = '{}' WHERE id = 's'");
+        sql("DELETE FROM app_settings WHERE id = 'self_human_id'");
+
+        sql(
+            "UPDATE transcripts SET speaker_hints_json = '[]', content_revision = content_revision + 1 WHERE id = 't'",
+        );
+        settle(
+            cx,
+            [
+                "You",
+                "Speaker 2",
+                "Speaker 3",
+                "Speaker 4",
+                "Speaker 2",
+                "Speaker 2",
+            ],
+        );
+
+        sql(
+            r#"UPDATE sessions SET metadata_json = '{"speaker_context":{"intervals":[{"start_ms":0,"end_ms":10000,"active_call":true,"calendar_call":false,"mic_isolated":false,"shared_microphone":false,"title":"","self_names":[],"participants":[]}]}}' WHERE id = 's'"#,
+        );
+        sql(
+            r#"UPDATE transcripts SET words_json = json_insert(words_json,
+                '$[#]', json('{"id":"wo1","text":"one","start_ms":6000,"end_ms":6100,"channel":0}'),
+                '$[#]', json('{"id":"wo2","text":"two","start_ms":6100,"end_ms":6200,"channel":0}'),
+                '$[#]', json('{"id":"wo3","text":"three","start_ms":6200,"end_ms":6300,"channel":0}'),
+                '$[#]', json('{"id":"wo4","text":"four","start_ms":6300,"end_ms":6400,"channel":0}'),
+                '$[#]', json('{"id":"wo5","text":"five","start_ms":6400,"end_ms":6500,"channel":0}'),
+                '$[#]', json('{"id":"wo6","text":"six","start_ms":6500,"end_ms":6600,"channel":0}'),
+                '$[#]', json('{"id":"wo7","text":"seven","start_ms":6600,"end_ms":6700,"channel":0}'),
+                '$[#]', json('{"id":"wo8","text":"eight","start_ms":6700,"end_ms":6800,"channel":0}'),
+                '$[#]', json('{"id":"wo9","text":"nine","start_ms":6800,"end_ms":6900,"channel":0}')),
+              speaker_hints_json = '[{"id":"wa:provider_speaker_index","word_id":"wa","type":"provider_speaker_index","value":"{\"channel\":0,\"speaker_index\":1}"},{"id":"wo1:provider_speaker_index","word_id":"wo1","type":"provider_speaker_index","value":"{\"channel\":0,\"speaker_index\":0}"},{"id":"wo2:provider_speaker_index","word_id":"wo2","type":"provider_speaker_index","value":"{\"channel\":0,\"speaker_index\":0}"},{"id":"wo3:provider_speaker_index","word_id":"wo3","type":"provider_speaker_index","value":"{\"channel\":0,\"speaker_index\":0}"},{"id":"wo4:provider_speaker_index","word_id":"wo4","type":"provider_speaker_index","value":"{\"channel\":0,\"speaker_index\":0}"},{"id":"wo5:provider_speaker_index","word_id":"wo5","type":"provider_speaker_index","value":"{\"channel\":0,\"speaker_index\":0}"},{"id":"wo6:provider_speaker_index","word_id":"wo6","type":"provider_speaker_index","value":"{\"channel\":0,\"speaker_index\":0}"},{"id":"wo7:provider_speaker_index","word_id":"wo7","type":"provider_speaker_index","value":"{\"channel\":0,\"speaker_index\":0}"},{"id":"wo8:provider_speaker_index","word_id":"wo8","type":"provider_speaker_index","value":"{\"channel\":0,\"speaker_index\":0}"},{"id":"wo9:provider_speaker_index","word_id":"wo9","type":"provider_speaker_index","value":"{\"channel\":0,\"speaker_index\":0}"}]',
+              content_revision = content_revision + 1 WHERE id = 't'"#,
+        );
+        settle(
+            cx,
+            [
+                "Speaker 1",
+                "Speaker 2",
+                "Speaker 3",
+                "Speaker 4",
+                "Speaker 2",
+                "Speaker 2",
+            ],
+        );
+        assert_eq!(selves(cx), [false; 6]);
+
+        let guest_words = (0..36)
+            .map(|index| anlg_transcript::FinalizedWord {
+                id: format!("wg{index}"),
+                text: "guest".into(),
+                start_ms: 7000 + index * 50,
+                end_ms: 7040 + index * 50,
+                channel: 0,
+                state: anlg_transcript::WordState::Final,
+                speaker_index: Some(1),
+            })
+            .collect();
+        futures::executor::block_on(
+            super::super::store::TranscriptStore(runtime.clone())
+                .journal(
+                    "t".into(),
+                    "guest-journal".into(),
+                    anlg_listener_core::LiveTranscriptDelta {
+                        new_words: guest_words,
+                        replaced_ids: Vec::new(),
+                        partials: Vec::new(),
+                    },
+                )
+                .unwrap()
+                .receive(),
+        )
+        .unwrap();
+        sql("UPDATE session_participants SET source = 'excluded' WHERE id = 'p-ben'");
+        settle(
+            cx,
+            [
+                "Speaker 1",
+                "Ana Lima",
+                "Speaker 3",
+                "Ana Lima",
+                "Ana Lima",
+                "Ana Lima",
+            ],
+        );
+        assert_eq!(selves(cx), [false; 6]);
+
+        cx.update(|_, cx| {
+            let live = LiveState::global(cx).unwrap();
+            live.update(cx, |state, cx| {
+                let mut meeting = state.current().unwrap().clone();
+                let mut segments = meeting.segments.to_vec();
+                let mut unfolded = segment(
+                    "g",
+                    ChannelProfile::DirectMic,
+                    None,
+                    (9000, 9100),
+                    &["Later"],
+                );
+                Arc::get_mut(&mut unfolded).unwrap().words[0].id = Some("wn".into());
+                segments[0] = unfolded;
+                meeting.segments = segments.into();
+                state.set(Some(meeting), cx);
+            });
+        });
+        futures::executor::block_on(
+            super::super::store::TranscriptStore(runtime.clone())
+                .journal(
+                    "t".into(),
+                    "assigned-journal".into(),
+                    anlg_listener_core::LiveTranscriptDelta {
+                        new_words: vec![anlg_transcript::FinalizedWord {
+                            id: "wn".into(),
+                            text: "Later".into(),
+                            start_ms: 9000,
+                            end_ms: 9100,
+                            channel: 0,
+                            state: anlg_transcript::WordState::Final,
+                            speaker_index: Some(1),
+                        }],
+                        replaced_ids: Vec::new(),
+                        partials: Vec::new(),
+                    },
+                )
+                .unwrap()
+                .receive(),
+        )
+        .unwrap();
+        sql(
+            r#"UPDATE transcripts SET speaker_hints_json = json_insert(speaker_hints_json, '$[#]', json('{"id":"wa:user_speaker_assignment","word_id":"wa","type":"user_speaker_assignment","value":"{\"human_id\":\"h-ben\",\"scope\":\"speaker\",\"channel\":0,\"speaker_index\":1}"}')), content_revision = content_revision + 1 WHERE id = 't'"#,
+        );
+        settle(
+            cx,
+            [
+                "Ben Ortiz",
+                "Ana Lima",
+                "Speaker 3",
+                "Ana Lima",
+                "Ana Lima",
+                "Ana Lima",
+            ],
+        );
+        assert_eq!(selves(cx), [false; 6]);
+
+        futures::executor::block_on(runtime.shutdown()).unwrap();
     }
 
     #[test]
@@ -1262,7 +1646,6 @@ mod tests {
             bar.read_with(cx, |bar, _| bar.drag.borrow().moved_origins.clone())
         };
 
-        // Dragging from the Stop button moves the panel to the expected origins and suppresses Stop.
         let start = stop_bounds.center();
         let dragged = point(start.x + px(20.), start.y + px(10.));
         cx.simulate_mouse_down(start, MouseButton::Left, gpui::Modifiers::none());
@@ -1273,12 +1656,10 @@ mod tests {
         assert_eq!(moved_origins(cx), vec![(470., 290.), (450., 280.)]);
         assert_eq!(stops.load(std::sync::atomic::Ordering::SeqCst), 0);
 
-        // A normal click on Stop (< 4px movement) still stops listening.
         cx.simulate_click(start, gpui::Modifiers::none());
         cx.run_until_parked();
         assert_eq!(stops.load(std::sync::atomic::Ordering::SeqCst), 1);
 
-        // Dragging from Expand moves the panel without expanding; clicking Expand expands.
         let expand_start = expand_bounds.center();
         cx.simulate_mouse_down(expand_start, MouseButton::Left, gpui::Modifiers::none());
         cx.simulate_mouse_move(
@@ -1298,7 +1679,6 @@ mod tests {
         cx.run_until_parked();
         assert!(bar.read_with(cx, |bar, _| bar.expanded()));
 
-        // Expanded transcript body is also draggable across the whole panel.
         cx.simulate_resize(container_size(true, true));
         cx.update(|window, cx| window.draw(cx).clear(cx));
         cx.run_until_parked();
@@ -1338,28 +1718,24 @@ mod tests {
             moved_origins: Vec::new(),
         };
 
-        // Small jitter below threshold keeps waiting and does not suppress clicks.
         assert_eq!(
             drag.poll_pointer(7, Some((502., 301.)), 4.0),
             FloatingDragPoll::Wait
         );
         assert!(!drag.suppressing_click());
 
-        // Stale poll IDs from an earlier press stop without disturbing the active press.
         assert_eq!(
             drag.poll_pointer(6, Some((560., 320.)), 4.0),
             FloatingDragPoll::Stop
         );
         assert!(!drag.suppressing_click());
 
-        // Moving past the threshold outside the panel drives native repositioning.
         assert_eq!(
             drag.poll_pointer(7, Some((560., 255.)), 4.0),
             FloatingDragPoll::Move(510, 235)
         );
         assert!(drag.suppressing_click());
 
-        // Releasing the button finishes the press while keeping click suppression for mouse-up.
         assert_eq!(drag.poll_pointer(7, None, 4.0), FloatingDragPoll::Stop);
         assert!(drag.suppressing_click());
         drag.clear_suppressed_click();

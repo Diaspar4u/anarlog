@@ -3,9 +3,7 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
-/// A built-in scene the camera draws behind the person (`WatermarkBackground.Scene`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(rename_all = "snake_case")]
 pub enum CameraScene {
     Studio,
@@ -23,9 +21,7 @@ impl CameraScene {
     }
 }
 
-/// What Anarlog Camera puts behind the person.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "specta", derive(specta::Type))]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CameraBackground {
     None,
@@ -34,7 +30,6 @@ pub enum CameraBackground {
 }
 
 impl CameraBackground {
-    /// The scene used when Anarlog replaces a meeting app's background image.
     pub const DEFAULT_IMAGE: Self = Self::Scene {
         scene: CameraScene::Studio,
     };
@@ -43,7 +38,6 @@ impl CameraBackground {
         !matches!(self, Self::None)
     }
 
-    /// The agent's wire value, read by `WatermarkBackground.decode`.
     pub fn wire(self) -> serde_json::Value {
         match self {
             Self::None => serde_json::json!({ "kind": "none" }),
@@ -53,9 +47,7 @@ impl CameraBackground {
     }
 }
 
-/// The person's camera choices. Everything is off until they opt in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct CameraPrefs {
     pub enabled: bool,
     pub auto_switch: bool,
@@ -73,27 +65,17 @@ impl Default for CameraPrefs {
 }
 
 impl CameraPrefs {
-    /// Both the camera and automatic switching are on.
     pub fn switches(&self) -> bool {
         self.enabled && self.auto_switch
     }
 }
 
-/// The saved background and the write that produced it. Every background write gets a new
-/// revision, so a compare-and-set can tell "still what I wrote" from "changed back to the same
-/// value".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BackgroundRevision {
     pub background: CameraBackground,
     pub revision: u64,
 }
 
-/// This device's camera preferences, in one JSON file of their own. They stay local: the camera
-/// extension and the meeting apps are per Mac. A missing or unreadable file is everything off.
-///
-/// Settings and the automatic switch write the Background from different threads. Each write
-/// hands it to `apply` (the camera) before the next one can start, so the camera gets them in the
-/// order they were saved and ends on the saved one.
 pub struct PrefsStore {
     path: Option<PathBuf>,
     state: Mutex<(CameraPrefs, u64)>,
@@ -132,8 +114,6 @@ impl PrefsStore {
         self.update(|prefs| prefs.auto_switch = auto_switch)
     }
 
-    /// The person's own choice: always wins, and is a new write even when the value is the same,
-    /// so an automatic undo never takes it back.
     pub fn set_background<T>(
         &self,
         background: CameraBackground,
@@ -144,8 +124,6 @@ impl PrefsStore {
         Ok((written, apply(background)))
     }
 
-    /// Writes `background` only while the saved one is still exactly `expected`; None, and
-    /// nothing applied, when the person changed it since.
     pub fn set_background_if<T>(
         &self,
         expected: BackgroundRevision,
@@ -181,7 +159,6 @@ impl PrefsStore {
         let mut state = self.lock();
         let mut next = state.0;
         change(&mut next);
-        // Fail closed: memory changes only once the file did.
         self.persist(&next)?;
         state.0 = next;
         Ok(next)
@@ -249,7 +226,6 @@ mod tests {
     #[test]
     fn a_failed_write_changes_nothing() {
         let dir = tempfile::tempdir().unwrap();
-        // A directory where the file should be: every write fails.
         let path = dir.path().join("camera-watermark.json");
         std::fs::create_dir(&path).unwrap();
         let store = PrefsStore::load(Some(path));
@@ -267,7 +243,6 @@ mod tests {
             .unwrap();
         assert_eq!(store.get().background, CameraBackground::Blur);
 
-        // The person picks Blur themselves: same value, but their write.
         store
             .set_background(CameraBackground::Blur, |_| ())
             .unwrap();
@@ -279,7 +254,6 @@ mod tests {
         assert!(undo.is_none());
         assert_eq!(store.get().background, CameraBackground::Blur);
 
-        // Turning switching off is no background write: an undo still applies.
         let written = store.background();
         store.set_auto_switch(false).unwrap();
         assert!(

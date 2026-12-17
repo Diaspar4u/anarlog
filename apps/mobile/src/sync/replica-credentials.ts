@@ -41,9 +41,20 @@ export class ReplicaCredentialError extends Error {
   }
 }
 
-// Same capability desktop sends: this build keeps unsent edits in the
-// accepted-state outbox and bundles the Apache-licensed sqlite-sync. The API
-// refuses replica credentials without it once SQLite Cloud is retired.
+const expectedCodes = new Set<ReplicaCredentialErrorCode>([
+  "device_limit",
+  "identity_mismatch",
+  "not_entitled",
+  "reauth_required",
+  "upgrade_required",
+]);
+
+export function isExpectedReplicaCredentialError(error: unknown): boolean {
+  return (
+    error instanceof ReplicaCredentialError && expectedCodes.has(error.code)
+  );
+}
+
 const CLOUDSYNC_TRANSPORTS = "replica, accepted_replica";
 
 const keyIdPattern = /^[A-Za-z0-9_-]{22}$/;

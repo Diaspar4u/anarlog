@@ -13,77 +13,61 @@ use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState, hotkey:
 
 static NATIVE_HANDLER_INSTALLED: AtomicBool = AtomicBool::new(false);
 
-/// Whether this session uses the Wayland XDG GlobalShortcuts portal rather than `global-hotkey`.
 pub fn uses_portal() -> bool {
     cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some()
 }
 
-/// A shortcut binding as reported by the Wayland GlobalShortcuts portal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BoundShortcut {
     pub id: Arc<str>,
     pub trigger_description: String,
 }
 
-/// Returns true when `id` identifies the meeting-recording global shortcut (native `"record"` or
-/// a Wayland portal trigger-scoped `"record-trigger-..."` binding).
 pub(crate) fn is_record_shortcut_id(id: &str) -> bool {
     id == "record" || id.starts_with("record-trigger-")
 }
 
-/// Returns true when `shortcuts` contains `id` with a non-empty desktop-assigned trigger.
 pub(crate) fn has_bound_trigger(shortcuts: &[BoundShortcut], id: &str) -> bool {
     shortcuts.iter().any(|shortcut| {
         shortcut.id.as_ref() == id && !shortcut.trigger_description.trim().is_empty()
     })
 }
 
-/// Asynchronous lifecycle outcome from the Wayland GlobalShortcuts portal worker.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PortalBindingOutcome {
-    /// The portal approved request `request_id` and returned the active bound shortcuts.
     Bound {
         request_id: u64,
         shortcuts: Vec<BoundShortcut>,
     },
-    /// The user explicitly declined/cancelled the portal approval dialog.
-    /// `session_closed` is true when the previously live portal session had to be closed
-    /// (for example to release a disabled shortcut), invalidating any peer binding that shared it.
     Declined {
         request_id: u64,
         message: String,
         session_closed: bool,
     },
-    /// Session creation, subscription, or binding failed or timed out.
-    /// `session_closed` is true when the previously live portal session had to be closed
-    /// (for example to release a disabled shortcut), invalidating any peer binding that shared it.
     Failed {
         request_id: u64,
         message: String,
         session_closed: bool,
     },
-    /// The compositor updated the active session's shortcut triggers (`ShortcutsChanged`).
-    Changed { shortcuts: Vec<BoundShortcut> },
-    /// The compositor closed the active portal session; live state was invalidated.
+    Changed {
+        shortcuts: Vec<BoundShortcut>,
+    },
     SessionClosed,
 }
 
-/// Immediate outcome of submitting a shortcut replacement request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReplaceOutcome {
-    /// Bindings are already active (native backend, cleared portal bindings, or portal session
-    /// already confirmed with this exact set).
     Applied {
         confirmed: Option<Vec<BoundShortcut>>,
     },
-    /// Request was queued on the Wayland portal; wait for [`PortalBindingOutcome`] for `request_id`.
-    Pending { request_id: u64 },
-    /// The user already declined this exact binding set; caller must not auto-reprompt.
-    Declined { message: String },
+    Pending {
+        request_id: u64,
+    },
+    Declined {
+        message: String,
+    },
 }
 
-/// Translates a `global_hotkey::hotkey::HotKey` into XDG GlobalShortcuts portal trigger syntax
-/// (matching `plugins/shortcut/src/global/trigger.rs`).
 pub fn portal_trigger(key: HotKey) -> Result<String> {
     use global_hotkey::hotkey::Modifiers;
 
@@ -193,7 +177,6 @@ pub struct NativeShortcuts {
 }
 
 impl NativeShortcuts {
-    /// Construct once on GPUI's platform thread, before registering any shortcuts.
     pub fn new(notify: impl Fn(Arc<str>, bool) + Send + Sync + 'static) -> Result<Self> {
         #[cfg(target_os = "linux")]
         if uses_portal() {
@@ -227,8 +210,6 @@ impl NativeShortcuts {
         })
     }
 
-    /// Replaces the active shortcut bindings. On Wayland, `force` retries even if the same
-    /// binding set was previously declined or already bound.
     pub fn replace_with_outcome(
         &mut self,
         bindings: &[Shortcut],
@@ -245,7 +226,6 @@ impl NativeShortcuts {
         }
     }
 
-    /// Takes the asynchronous portal outcome stream when backed by the Wayland portal.
     pub fn take_portal_outcomes(&mut self) -> Option<UnboundedReceiver<PortalBindingOutcome>> {
         match &mut self.backend {
             Backend::HotKey(_) => None,
@@ -495,8 +475,6 @@ mod portal {
         }
     }
 
-    /// Runs `future` with a timeout without requiring a Tokio runtime (keeps `ashpd`/`zbus` on
-    /// `async-io` so Linux AccessKit/atspi workers remain healthy).
     async fn with_timeout<T>(duration: Duration, future: impl Future<Output = T>) -> Option<T> {
         let (tx, rx) = oneshot::channel::<()>();
         let signal = Arc::new((Mutex::new(false), Condvar::new()));
@@ -763,7 +741,6 @@ mod portal {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn close_active_session<S: PortalSession>(
         active_session: &mut Option<S>,
         active_closed: &mut Option<BoxStream<'static, ()>>,
@@ -788,7 +765,6 @@ mod portal {
             .is_some()
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn handle_active_loss<S: PortalSession>(
         active_session: &mut Option<S>,
         active_closed: &mut Option<BoxStream<'static, ()>>,
@@ -821,7 +797,6 @@ mod portal {
         Shutdown,
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn await_while_serving<S, T>(
         future: impl Future<Output = T>,
         timeout: Duration,
@@ -963,7 +938,6 @@ mod portal {
             .any(|binding| !desired_roles.contains(shortcut_role(binding.id.as_ref())))
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn close_active_if_removed<S: PortalSession>(
         active_session: &mut Option<S>,
         active_closed: &mut Option<BoxStream<'static, ()>>,
@@ -1350,8 +1324,6 @@ mod portal {
                 }
             };
 
-            // Keep any previously bound session live while waiting for desktop approval so
-            // existing shortcuts (such as `record`) stay usable during the prompt.
             let bind_outcome = await_while_serving(
                 portal.bind_shortcuts(&new_session, &req.desired),
                 timeouts.bind,
@@ -1803,14 +1775,6 @@ impl<A: ShortcutAdapter> Shortcuts<A> {
     }
 }
 
-pub struct UnavailableShortcuts;
-
-impl ShortcutAdapter for UnavailableShortcuts {
-    fn replace(&mut self, _: &[Shortcut]) -> Result<()> {
-        Err(ServiceError::Unsupported("Native global shortcuts require registration and a Wayland portal adapter where applicable".into()))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::{
@@ -1990,7 +1954,6 @@ mod tests {
                     Some(Err(err)) => return Err(err),
                     None => {
                         let (_tx, rx) = mpsc::unbounded();
-                        // Hold sender open by leaking? Instead keep a channel that never closes.
                         std::mem::forget(_tx);
                         (rx, false)
                     }
@@ -2119,7 +2082,6 @@ mod tests {
             PortalBindingOutcome::Bound { request_id: id, .. } if id == request_id
         ));
 
-        // Buffer Activated -> Deactivated -> Activated before polling, plus a wrong-session signal.
         let session = "/org/freedesktop/portal/desktop/session/test/1".to_owned();
         let shortcut_id: Arc<str> = "dictation-trigger-CTRL-ALT-space".into();
         harness
@@ -2161,8 +2123,6 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
-        // Assert on raw worker notifications BEFORE router deduplication so a missing session
-        // filter would fail even though the foreign Activated shares the next shortcut ID.
         assert_eq!(
             *raw_notifications.lock().unwrap(),
             vec![
@@ -2180,7 +2140,6 @@ mod tests {
             ]
         );
 
-        // Verify the delivered order starts and then stops hands-free dictation.
         let mut controller = crate::dictation::controller::Controller::new(true);
         assert_eq!(
             controller.press(),
@@ -2217,7 +2176,6 @@ mod tests {
             },
         ];
 
-        // Session 1 binds `record` and stays controllable via `closed_1_tx`.
         let (closed_1_tx, closed_1_rx) = mpsc::unbounded();
         harness
             .sessions
@@ -2233,7 +2191,6 @@ mod tests {
             PortalBindingOutcome::Bound { request_id, .. } if request_id == r1
         ));
 
-        // Session 2 holds approval pending via a oneshot gate; `record` on session 1 stays usable.
         let (closed_2_tx, closed_2_rx) = mpsc::unbounded();
         let (gate_tx, gate_rx) =
             oneshot::channel::<std::result::Result<Vec<BoundShortcut>, BindError>>();
@@ -2255,7 +2212,6 @@ mod tests {
             panic!("expected pending");
         };
 
-        // Press `record` on session 1 while dictation approval is still pending.
         let deadline = Instant::now() + Duration::from_secs(2);
         while harness.bind_calls.load(AtomicOrdering::SeqCst) < 2 {
             assert!(Instant::now() < deadline, "bind 2 did not start");
@@ -2278,7 +2234,6 @@ mod tests {
         }
         assert_eq!(delivered.lock().unwrap()[0], ("record".into(), true));
 
-        // User declines session 2 -> Declined outcome, no auto-reprompt on same set, force retries.
         gate_tx
             .send(Err(BindError::Declined("declined by user".into())))
             .unwrap();
@@ -2297,7 +2252,6 @@ mod tests {
         assert_eq!(harness.bind_calls.load(AtomicOrdering::SeqCst), 2);
         drop(closed_2_tx);
 
-        // Session creation failure does NOT lock out resubmitting the same bindings.
         harness
             .sessions
             .lock()
@@ -2312,7 +2266,6 @@ mod tests {
             recv_outcome(&mut outcomes),
             PortalBindingOutcome::Failed { request_id, .. } if request_id == r3
         ));
-        // Bind error (non-decline) also invalidates pending so resubmitting recovers.
         let (_closed_fail_tx, closed_fail_rx) = mpsc::unbounded();
         harness
             .sessions
@@ -2335,7 +2288,6 @@ mod tests {
             recv_outcome(&mut outcomes),
             PortalBindingOutcome::Failed { request_id, .. } if request_id == r3b
         ));
-        // Resubmitting without force recovers after bind failure.
         let (closed_3_tx, closed_3_rx) = mpsc::unbounded();
         harness
             .sessions
@@ -2353,7 +2305,6 @@ mod tests {
         ));
         drop(closed_1_tx);
 
-        // ShortcutsChanged on the live session updates confirmed bindings and notifies listeners.
         let updated = vec![BoundShortcut {
             id: "dictation-trigger-CTRL-ALT-space".into(),
             trigger_description: "Meta+F9".into(),
@@ -2378,7 +2329,6 @@ mod tests {
             }
         );
 
-        // Portal closing the live session invalidates live state so resubmitting recovers.
         closed_3_tx.unbounded_send(()).unwrap();
         assert_eq!(
             recv_outcome(&mut outcomes),
@@ -2405,7 +2355,6 @@ mod tests {
     fn wayland_portal_shutdown_bounds_unresponsive_session_close() {
         let (mut backend, mut outcomes, harness) = test_portal(fast_timeouts(), |_, _| {});
         let (_closed_tx, closed_rx) = mpsc::unbounded();
-        // `hang_close = true` simulates a portal that never replies to Session.Close.
         harness
             .sessions
             .lock()
@@ -2461,7 +2410,6 @@ mod tests {
             },
         ];
 
-        // Session 1 owns record + dictation + cancel.
         let ReplaceOutcome::Pending { request_id: r1 } =
             backend.replace(&with_dictation, false).unwrap()
         else {
@@ -2472,8 +2420,6 @@ mod tests {
             PortalBindingOutcome::Bound { request_id, .. } if request_id == r1
         ));
 
-        // Disabling dictation requests only `record`; declining session 2 must close session 1
-        // so the compositor releases the disabled dictation shortcut.
         harness
             .bind_actions
             .lock()
@@ -2505,7 +2451,6 @@ mod tests {
             );
         }
 
-        // Re-enable dictation on session 3, then disable dictation and fail session 4.
         let ReplaceOutcome::Pending { request_id: r3 } =
             backend.replace(&with_dictation, false).unwrap()
         else {
@@ -2588,7 +2533,6 @@ mod tests {
             PortalBindingOutcome::Bound { request_id, .. } if request_id == r1
         ));
 
-        // Declining a dictation key change must NOT close session 1 (which still owns `record`).
         harness
             .bind_actions
             .lock()
@@ -2668,7 +2612,6 @@ mod tests {
             },
         ];
 
-        // Session 1 binds `record`.
         let ReplaceOutcome::Pending { request_id: r1 } = backend.replace(&record, false).unwrap()
         else {
             panic!("expected pending");
@@ -2678,8 +2621,6 @@ mod tests {
             PortalBindingOutcome::Bound { request_id, .. } if request_id == r1
         ));
 
-        // Session 2 responds with only dictation (omitting `record`): must close session 2,
-        // keep session 1 alive, and report Failed.
         harness
             .bind_actions
             .lock()
@@ -2713,7 +2654,6 @@ mod tests {
             );
         }
 
-        // `record` on session 1 is still active and delivers events.
         harness
             .signal_tx
             .unbounded_send(PortalSignal::Activated {
@@ -2731,8 +2671,6 @@ mod tests {
         }
         assert_eq!(delivered.lock().unwrap()[0], ("record".into(), true));
 
-        // A complete replacement binding both `record` and dictation activates normally and retires
-        // session 1.
         let ReplaceOutcome::Pending { request_id: r3 } =
             backend.replace(&with_dictation, false).unwrap()
         else {
@@ -2788,7 +2726,6 @@ mod tests {
             cancel_shortcut,
         ];
 
-        // Session 1 binds dictation + cancel.
         let ReplaceOutcome::Pending { request_id: r1 } =
             backend.replace(&dictation_only, false).unwrap()
         else {
@@ -2799,8 +2736,6 @@ mod tests {
             PortalBindingOutcome::Bound { request_id, .. } if request_id == r1
         ));
 
-        // Session 2 adds recording, but portal responds with only recording (omitting the
-        // unchanged dictation trigger): must reject, keep session 1 open, and report Failed.
         harness
             .bind_actions
             .lock()
@@ -2838,7 +2773,6 @@ mod tests {
             );
         }
 
-        // Dictation on session 1 is still active and delivers events.
         harness
             .signal_tx
             .unbounded_send(PortalSignal::Activated {
@@ -2859,7 +2793,6 @@ mod tests {
             ("dictation-trigger-CTRL-ALT-space".into(), true)
         );
 
-        // A complete replacement confirming both triggers activates and retires session 1.
         let ReplaceOutcome::Pending { request_id: r3 } =
             backend.replace(&with_record, false).unwrap()
         else {
@@ -2883,7 +2816,6 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
 
-        // Explicitly removing dictation must succeed without requiring the removed dictation ID.
         let ReplaceOutcome::Pending { request_id: r4 } =
             backend.replace(&[record_shortcut], false).unwrap()
         else {
@@ -2934,7 +2866,6 @@ mod tests {
         ];
         let dictation_only = vec![dictation_shortcut, cancel_shortcut];
 
-        // Session 1 binds recording + dictation + cancel.
         let ReplaceOutcome::Pending { request_id: r1 } = backend.replace(&initial, false).unwrap()
         else {
             panic!("expected pending");
@@ -2944,7 +2875,6 @@ mod tests {
             PortalBindingOutcome::Bound { request_id, .. } if request_id == r1
         ));
 
-        // Declining a recording trigger rebind must preserve session 1 so dictation stays live.
         harness
             .bind_actions
             .lock()
@@ -2997,8 +2927,6 @@ mod tests {
             ("dictation-trigger-CTRL-ALT-space".into(), true)
         );
 
-        // Clearing recording and declining the dictation-only replacement must close session 1
-        // to release the cleared recording key and signal `session_closed: true` to controllers.
         harness
             .bind_actions
             .lock()

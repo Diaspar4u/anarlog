@@ -1,7 +1,3 @@
-//! Shipping's app toasts: `@anlg/ui` `toast.*` as `AppToaster` shows them on desktop
-//! (compact, stacked bottom-right). Any view posts one with [`show`] or a shorthand such as
-//! [`error`]; the main window renders the stack.
-
 use std::{
     rc::Rc,
     sync::atomic::{AtomicU64, Ordering},
@@ -9,16 +5,15 @@ use std::{
 };
 
 use gpui::{
-    Animation, AnimationExt, App, AppContext, Context, ElementId, Entity, FontWeight, Global, Hsla,
-    InteractiveElement, IntoElement, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Task, Transformation, Window, div, img, percentage,
-    prelude::FluentBuilder, px, relative, rgb, svg,
+    Animation, AnimationExt, App, AppContext, Background, Context, ElementId, Entity, FontWeight,
+    Global, HoverListenerMode, Hsla, InteractiveElement, IntoElement, ParentElement, Render,
+    SharedString, StatefulInteractiveElement, Styled, Task, Window, div, linear_color_stop,
+    linear_gradient, prelude::FluentBuilder, px, relative, rgb,
 };
 
 use crate::ui::a11y::Accessible;
 use crate::ui::theme::{MEDIUM, radius, system_font, theme};
 
-/// `TOAST_DURATIONS` in `@anlg/ui` toast.tsx.
 const SUCCESS: Duration = Duration::from_millis(3_000);
 const INFO: Duration = Duration::from_millis(4_000);
 const WARNING: Duration = Duration::from_millis(6_000);
@@ -39,12 +34,26 @@ pub enum Tone {
 }
 
 type Handler = Rc<dyn Fn(&mut Window, &mut App)>;
+type TimeoutHandler = Rc<dyn Fn(&mut App)>;
 
 #[derive(Clone)]
 struct ToastAction {
     label: SharedString,
     locale: Option<&'static str>,
-    handler: Handler,
+    press: Press,
+}
+
+#[derive(Clone)]
+enum Press {
+    Run(Handler),
+    Countdown(Countdown),
+}
+
+#[derive(Clone)]
+struct Countdown {
+    duration: Duration,
+    label: Rc<dyn Fn(u64) -> (String, &'static str)>,
+    handler: TimeoutHandler,
 }
 
 #[derive(Clone)]
@@ -55,13 +64,13 @@ pub struct Toast {
     description: Option<SharedString>,
     tone: Tone,
     loading: bool,
-    image: Option<SharedString>,
     action: Option<ToastAction>,
     duration: Option<Duration>,
     dismissible: bool,
+    dismiss_label: Option<crate::i18n::LocalizedText>,
     action_dismisses: bool,
-    gauge: Option<(Instant, Duration)>,
     on_dismiss: Option<Handler>,
+    on_timeout: Option<TimeoutHandler>,
 }
 
 impl Toast {
@@ -74,13 +83,13 @@ impl Toast {
             description: None,
             tone,
             loading: false,
-            image: None,
             action: None,
             duration,
             dismissible: true,
+            dismiss_label: None,
             action_dismisses: true,
-            gauge: None,
             on_dismiss: None,
+            on_timeout: None,
         }
     }
 
@@ -100,15 +109,13 @@ impl Toast {
         Self::new(Tone::Error, message, Some(ERROR))
     }
 
-    /// `toast.loading`: a spinner and no timer.
     pub fn loading(message: impl Into<SharedString>) -> Self {
         Self {
             loading: true,
-            ..Self::new(Tone::Info, message, None)
+            ..Self::new(Tone::Info, message, Some(INFO))
         }
     }
 
-    /// Posting a toast with a visible toast's id replaces it in place.
     pub fn id(mut self, id: impl Into<SharedString>) -> Self {
         self.id = id.into();
         self
@@ -124,7 +131,6 @@ impl Toast {
         self
     }
 
-    /// The primary button; clicking it runs `handler` and dismisses the toast.
     pub fn action(
         mut self,
         label: impl Into<SharedString>,
@@ -133,12 +139,11 @@ impl Toast {
         self.action = Some(ToastAction {
             label: label.into(),
             locale: None,
-            handler: Rc::new(handler),
+            press: Press::Run(Rc::new(handler)),
         });
         self
     }
 
-    /// The primary button tagged with its own resolved display language for screen readers.
     pub fn localized_action(
         mut self,
         label: crate::i18n::LocalizedText,
@@ -147,12 +152,30 @@ impl Toast {
         self.action = Some(ToastAction {
             label: label.text.into(),
             locale: Some(crate::i18n::resolve_display_locale(label.locale)),
-            handler: Rc::new(handler),
+            press: Press::Run(Rc::new(handler)),
         });
         self
     }
 
-    /// Like shipping, an error toast never stays longer than five seconds unless it is sticky.
+    pub fn countdown_action(
+        mut self,
+        label: crate::i18n::LocalizedText,
+        duration: Duration,
+        counting: impl Fn(u64) -> (String, &'static str) + 'static,
+        handler: impl Fn(&mut App) + 'static,
+    ) -> Self {
+        self.action = Some(ToastAction {
+            label: label.text.into(),
+            locale: Some(crate::i18n::resolve_display_locale(label.locale)),
+            press: Press::Countdown(Countdown {
+                duration,
+                label: Rc::new(counting),
+                handler: Rc::new(handler),
+            }),
+        });
+        self
+    }
+
     pub fn duration(mut self, duration: Duration) -> Self {
         self.duration = Some(if self.tone == Tone::Error {
             duration.min(ERROR)
@@ -162,40 +185,33 @@ impl Toast {
         self
     }
 
-    /// `duration: Infinity`: the toast stays until dismissed.
     pub fn sticky(mut self) -> Self {
         self.duration = None;
         self
     }
 
-    /// Without it the toast has no Dismiss button (`closeButton: false`).
     pub fn dismissible(mut self, dismissible: bool) -> Self {
         self.dismissible = dismissible;
         self
     }
 
-    /// Keeps the toast up after its action runs (`action.dismissOnClick: false`), for a
-    /// condition that only clears on its own, such as an expired session.
+    pub fn dismiss_label(mut self, label: crate::i18n::LocalizedText) -> Self {
+        self.dismiss_label = Some(label);
+        self
+    }
+
     pub fn keep_on_action(mut self) -> Self {
         self.action_dismisses = false;
         self
     }
 
-    /// An image in place of the tone icon.
-    pub fn image(mut self, path: impl Into<SharedString>) -> Self {
-        self.image = Some(path.into());
-        self
-    }
-
-    /// The undo toast's draining bar along the bottom edge.
-    pub fn gauge(mut self, started: Instant, total: Duration) -> Self {
-        self.gauge = Some((started, total));
-        self
-    }
-
-    /// Runs when the user dismisses the toast with its Dismiss button.
     pub fn on_dismiss(mut self, handler: impl Fn(&mut Window, &mut App) + 'static) -> Self {
         self.on_dismiss = Some(Rc::new(handler));
+        self
+    }
+
+    pub fn on_timeout(mut self, handler: impl Fn(&mut App) + 'static) -> Self {
+        self.on_timeout = Some(Rc::new(handler));
         self
     }
 
@@ -206,11 +222,11 @@ impl Toast {
 
 struct Item {
     toast: Toast,
-    /// Time left while paused, or the full duration before the first tick.
     remaining: Option<Duration>,
     deadline: Option<Instant>,
     expanded: bool,
     leaving: Option<Instant>,
+    counting: Option<Instant>,
 }
 
 impl Item {
@@ -222,15 +238,21 @@ impl Item {
     }
 
     fn has_details(&self) -> bool {
-        self.toast.duration.is_some()
-            || self.toast.description.is_some()
-            || self.toast.gauge.is_some()
+        self.toast.description.is_some()
+    }
+
+    fn countdown(&self) -> Option<&Countdown> {
+        match &self.toast.action.as_ref()?.press {
+            Press::Countdown(countdown) => Some(countdown),
+            Press::Run(_) => None,
+        }
     }
 }
 
 pub struct Toasts {
     items: Vec<Item>,
     hovered: bool,
+    hidden: bool,
     ticker: Option<Task<()>>,
 }
 
@@ -238,22 +260,30 @@ struct ToastStore(Entity<Toasts>);
 
 impl Global for ToastStore {}
 
-/// Creates the app-wide stack; the main window renders the returned view.
 pub fn install(cx: &mut App) -> Entity<Toasts> {
-    let toasts = cx.new(|_| Toasts {
-        items: Vec::new(),
-        hovered: false,
-        ticker: None,
-    });
+    let toasts = stack(cx);
     cx.set_global(ToastStore(toasts.clone()));
     toasts
+}
+
+pub fn stack(cx: &mut App) -> Entity<Toasts> {
+    cx.new(|_| Toasts {
+        items: Vec::new(),
+        hovered: false,
+        hidden: false,
+        ticker: None,
+    })
 }
 
 pub fn show(toast: Toast, cx: &mut App) {
     let Some(store) = cx.try_global::<ToastStore>().map(|store| store.0.clone()) else {
         return;
     };
-    store.update(cx, |toasts, cx| {
+    show_in(&store, toast, cx);
+}
+
+pub fn show_in(stack: &Entity<Toasts>, toast: Toast, cx: &mut App) {
+    stack.update(cx, |toasts, cx| {
         toasts.insert(toast, Instant::now());
         toasts.watch(cx);
         cx.notify();
@@ -272,7 +302,6 @@ pub fn dismiss(id: &str, cx: &mut App) {
     });
 }
 
-/// Shorthands key the toast by its text, so repeating a message replaces it.
 pub fn error(message: impl Into<SharedString>, cx: &mut App) {
     let message = message.into();
     show(Toast::error(message.clone()).id(message), cx);
@@ -290,11 +319,12 @@ pub fn info(message: impl Into<SharedString>, cx: &mut App) {
 
 impl Toasts {
     fn insert(&mut self, toast: Toast, now: Instant) {
-        let item = Item {
+        let mut item = Item {
             remaining: toast.duration,
-            deadline: toast.duration.map(|duration| now + duration),
+            deadline: None,
             expanded: true,
             leaving: None,
+            counting: None,
             toast,
         };
         match self
@@ -303,12 +333,63 @@ impl Toasts {
             .find(|existing| existing.toast.id == item.toast.id)
         {
             Some(existing) => {
-                *existing = Item {
-                    expanded: existing.expanded,
-                    ..item
+                if existing.toast.loading && item.toast.loading && existing.leaving.is_none() {
+                    item.remaining = existing.remaining;
+                    item.deadline = existing.deadline;
                 }
+                item.expanded = existing.expanded;
+                *existing = item;
             }
             None => self.items.push(item),
+        }
+        self.run_timers(now);
+    }
+
+    fn run_timers(&mut self, now: Instant) {
+        let held = self.hovered || self.hidden;
+        let start = self.items.len().saturating_sub(VISIBLE);
+        let front = self.items.len().saturating_sub(1);
+        let stacked = front > start && !self.hovered;
+        for (index, item) in self.items.iter_mut().enumerate() {
+            if index < start || (stacked && index != front) {
+                item.counting = None;
+            }
+            let run = !held && item.leaving.is_none() && item.counting.is_none();
+            match item.deadline {
+                Some(deadline) if !run => {
+                    item.remaining = Some(deadline.saturating_duration_since(now));
+                    item.deadline = None;
+                }
+                None if run => item.deadline = item.remaining.map(|remaining| now + remaining),
+                _ => {}
+            }
+        }
+    }
+
+    fn hover(&mut self, hovered: bool, now: Instant) {
+        self.hovered = hovered;
+        self.run_timers(now);
+    }
+
+    fn hide(&mut self, hidden: bool, now: Instant) {
+        self.hidden = hidden;
+        if hidden {
+            self.hovered = false;
+            self.stop_countdowns();
+        }
+        self.run_timers(now);
+    }
+
+    fn stop_countdowns(&mut self) {
+        for item in &mut self.items {
+            item.counting = None;
+        }
+    }
+
+    pub(crate) fn set_hidden(&mut self, hidden: bool, cx: &mut Context<Self>) {
+        if self.hidden != hidden {
+            self.hide(hidden, Instant::now());
+            self.watch(cx);
         }
     }
 
@@ -319,7 +400,9 @@ impl Toasts {
             .find(|item| item.toast.id.as_ref() == id && item.leaving.is_none())
         {
             Some(item) => {
-                item.deadline = None;
+                if let Some(deadline) = item.deadline.take() {
+                    item.remaining = Some(deadline.saturating_duration_since(now));
+                }
                 item.leaving = Some(now);
                 true
             }
@@ -327,36 +410,50 @@ impl Toasts {
         }
     }
 
-    /// Starts expired toasts leaving and drops those whose exit finished.
-    fn expire(&mut self, now: Instant) {
-        for item in &mut self.items {
-            if item.leaving.is_none() && item.deadline.is_some_and(|deadline| deadline <= now) {
-                item.deadline = None;
+    fn toggle_countdown(&mut self, id: &str, now: Instant) -> bool {
+        let Some(item) = self.items.iter_mut().find(|item| {
+            item.toast.id.as_ref() == id && item.leaving.is_none() && item.countdown().is_some()
+        }) else {
+            return false;
+        };
+        item.counting = match item.counting {
+            Some(_) => None,
+            None => Some(now),
+        };
+        self.run_timers(now);
+        true
+    }
+
+    fn expire(&mut self, now: Instant) -> Vec<TimeoutHandler> {
+        let mut timed_out = Vec::new();
+        for item in self.items.iter_mut().filter(|item| item.leaving.is_none()) {
+            let filled = item.countdown().and_then(|countdown| {
+                item.counting
+                    .filter(|started| now >= *started + countdown.duration)
+                    .map(|_| countdown.handler.clone())
+            });
+            if let Some(handler) = filled {
                 item.leaving = Some(now);
+                timed_out.push(handler);
+            } else if item.deadline.is_some_and(|deadline| deadline <= now) {
+                item.deadline = None;
+                item.remaining = Some(Duration::ZERO);
+                item.leaving = Some(now);
+                timed_out.extend(item.toast.on_timeout.clone());
             }
         }
         self.items
             .retain(|item| item.leaving.is_none_or(|left| now < left + EXIT));
-    }
-
-    fn toggle_timer(&mut self, id: &str, now: Instant) {
-        let Some(item) = self
-            .items
-            .iter_mut()
-            .find(|item| item.toast.id.as_ref() == id && item.leaving.is_none())
-        else {
-            return;
-        };
-        match item.deadline.take() {
-            Some(deadline) => item.remaining = Some(deadline.saturating_duration_since(now)),
-            None => item.deadline = item.remaining.map(|remaining| now + remaining),
+        if self.items.is_empty() {
+            self.hovered = false;
         }
+        timed_out
     }
 
     fn busy(&self) -> bool {
-        self.items
-            .iter()
-            .any(|item| item.deadline.is_some() || item.leaving.is_some())
+        self.items.iter().any(|item| {
+            item.deadline.is_some() || item.leaving.is_some() || item.counting.is_some()
+        })
     }
 
     fn watch(&mut self, cx: &mut Context<Self>) {
@@ -368,16 +465,23 @@ impl Toasts {
                 cx.background_executor()
                     .timer(Duration::from_millis(100))
                     .await;
-                let busy = this.update(cx, |this, cx| {
-                    this.expire(Instant::now());
+                let Ok((busy, timed_out)) = this.update(cx, |this, cx| {
+                    let timed_out = this.expire(Instant::now());
                     cx.notify();
                     let busy = this.busy();
                     if !busy {
                         this.ticker = None;
                     }
-                    busy
+                    (busy, timed_out)
+                }) else {
+                    break;
+                };
+                cx.update(|cx| {
+                    for handler in timed_out {
+                        handler(cx);
+                    }
                 });
-                if !busy.unwrap_or(false) {
+                if !busy {
                     break;
                 }
             }
@@ -391,6 +495,28 @@ impl Toasts {
         }
     }
 
+    fn press_countdown(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
+        let pressed = self.toggle_countdown(id, Instant::now());
+        if pressed {
+            self.watch(cx);
+            cx.notify();
+        }
+        pressed
+    }
+
+    pub(crate) fn time_left(&self, id: &str) -> Option<Duration> {
+        self.items
+            .iter()
+            .find(|item| item.toast.id.as_ref() == id && item.leaving.is_none())
+            .and_then(|item| item.remaining(Instant::now()))
+    }
+
+    pub(crate) fn showing(&self, id: &str) -> bool {
+        self.items
+            .iter()
+            .any(|item| item.toast.id.as_ref() == id && item.leaving.is_none())
+    }
+
     #[cfg(test)]
     pub(crate) fn has_active_action(&self, id: &str) -> bool {
         self.items.iter().any(|item| {
@@ -399,16 +525,20 @@ impl Toasts {
     }
 }
 
-#[cfg(test)]
+pub(crate) fn hide_for_lock(cx: &mut App) {
+    let Some(store) = cx.try_global::<ToastStore>().map(|store| store.0.clone()) else {
+        return;
+    };
+    store.update(cx, |toasts, cx| toasts.set_hidden(true, cx));
+}
+
+pub(crate) fn time_left(id: &str, cx: &App) -> Option<Duration> {
+    cx.try_global::<ToastStore>()?.0.read(cx).time_left(id)
+}
+
 pub(crate) fn is_showing(id: &str, cx: &App) -> bool {
-    cx.try_global::<ToastStore>().is_some_and(|store| {
-        store
-            .0
-            .read(cx)
-            .items
-            .iter()
-            .any(|item| item.toast.id.as_ref() == id && item.leaving.is_none())
-    })
+    cx.try_global::<ToastStore>()
+        .is_some_and(|store| store.0.read(cx).showing(id))
 }
 
 #[cfg(test)]
@@ -422,12 +552,18 @@ pub(crate) fn trigger_action(id: &str, window: &mut Window, cx: &mut App) -> boo
                 item.toast
                     .action
                     .as_ref()
-                    .map(|action| (action.handler.clone(), item.toast.action_dismisses))
+                    .map(|action| (action.press.clone(), item.toast.action_dismisses))
             })
             .flatten()
     });
-    let Some((handler, close)) = action else {
+    let Some((press, close)) = action else {
         return false;
+    };
+    let handler = match press {
+        Press::Run(handler) => handler,
+        Press::Countdown(_) => {
+            return store.update(cx, |this, cx| this.press_countdown(id, cx));
+        }
     };
     handler(window, cx);
     if close {
@@ -437,30 +573,13 @@ pub(crate) fn trigger_action(id: &str, window: &mut Window, cx: &mut App) -> boo
     true
 }
 
-fn tone_icon(tone: Tone, colors: &crate::ui::theme::Theme) -> (&'static str, Hsla) {
+fn tone_color(tone: Tone, colors: &crate::ui::theme::Theme) -> Hsla {
     match tone {
-        Tone::Success => ("product/CheckmarkCircle02Icon.svg", rgb(0x009966).into()),
-        Tone::Warning => ("product/AlertCircleIcon.svg", rgb(0xe17100).into()),
-        Tone::Error => ("product/AlertCircleIcon.svg", colors.destructive),
-        Tone::Info => ("InfoIcon.svg", rgb(0x155dfc).into()),
+        Tone::Info => rgb(0x2b7fff).into(),
+        Tone::Success => rgb(0x009966).into(),
+        Tone::Warning => rgb(0xe17100).into(),
+        Tone::Error => colors.alert_foreground,
     }
-}
-
-/// A rounded progress pill inset from the toast card's edges so it stays clear of the rounded
-/// corners (GPUI's `overflow_hidden()` clips to a rectangle, not the corner arc).
-fn progress_track(fraction: f32, height: f32, track: Hsla, color: Hsla) -> gpui::Div {
-    div()
-        .w_full()
-        .h(px(height))
-        .rounded(radius::FULL)
-        .bg(track)
-        .child(
-            div()
-                .h_full()
-                .w(relative(fraction.clamp(0., 1.)))
-                .rounded(radius::FULL)
-                .bg(color),
-        )
 }
 
 fn button(
@@ -486,15 +605,8 @@ fn button(
         .a11y_button(label.clone())
         .child(label);
     if primary {
-        // The dark theme's primary is the popover color, so a primary fill would vanish into
-        // the card.
-        button
-            .bg(colors.foreground)
-            .text_color(colors.background)
-            .hover(|style| style.bg(colors.foreground.opacity(0.9)))
+        button.text_color(colors.background)
     } else {
-        // Muted foreground falls below 4.5:1 on the dark card; 60% foreground clears it in both
-        // themes.
         button
             .text_color(colors.foreground.opacity(0.6))
             .hover(|style| style.text_color(colors.foreground))
@@ -517,32 +629,24 @@ impl Toasts {
         let behind = stacked && depth > 0;
         let expanded = item.expanded && !behind;
         let remaining = item.remaining(now);
-        let (icon, color) = tone_icon(toast.tone, &colors);
-        let leading = if let Some(image) = &toast.image {
-            img(image.clone())
-                .size(px(20.))
-                .rounded(radius::SM)
-                .into_any_element()
-        } else if toast.loading {
-            svg()
-                .path("product/LoaderCircleIcon.svg")
-                .size(px(16.))
-                .text_color(colors.popover_foreground)
-                .with_animation(
-                    ElementId::Name(format!("toast-spin-{id}").into()),
-                    Animation::new(Duration::from_secs(1)).repeat(),
-                    |icon, delta| {
-                        icon.with_transformation(Transformation::rotate(percentage(delta)))
-                    },
-                )
-                .into_any_element()
+        let color = tone_color(toast.tone, &colors);
+        let fill = div().w_full().h_full().rounded(radius::FULL).bg(color);
+        let fill = if toast.loading {
+            fill.with_animation(
+                ElementId::Name(format!("toast-pulse-{id}").into()),
+                Animation::new(Duration::from_millis(1_200)).repeat(),
+                |fill, delta| fill.h(relative(0.4 + 0.6 * (delta * 2. - 1.).abs())),
+            )
+            .into_any_element()
         } else {
-            svg()
-                .path(icon)
-                .size(px(16.))
-                .text_color(color)
-                .into_any_element()
+            fill.into_any_element()
         };
+        let bar = div()
+            .w(px(3.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .child(fill);
         let toggle = {
             let id = id.clone();
             cx.listener(move |this: &mut Self, _, _, cx| {
@@ -556,7 +660,6 @@ impl Toasts {
                 }
             })
         };
-        // Handlers run outside this store's update: they may post or dismiss toasts.
         let store = cx.entity().downgrade();
         let run = move |id: SharedString, handler: Option<Handler>, close: bool| {
             let store = store.clone();
@@ -573,23 +676,63 @@ impl Toasts {
         let mut actions = Vec::new();
         if !behind {
             if let Some(action) = toast.action.clone() {
-                actions.push(
-                    button(
-                        format!("toast-action-{id}").into(),
-                        action.label,
-                        true,
-                        &colors,
-                    )
-                    .when_some(action.locale, |button, locale| button.a11y_language(locale))
-                    .on_click(run(
-                        id.clone(),
-                        Some(action.handler),
-                        toast.action_dismisses,
-                    )),
-                );
+                let counting = item
+                    .counting
+                    .zip(item.countdown())
+                    .map(|(started, countdown)| {
+                        let elapsed = now
+                            .saturating_duration_since(started)
+                            .min(countdown.duration);
+                        let seconds = (countdown.duration - elapsed).as_millis().div_ceil(1_000);
+                        let filled = elapsed.as_secs_f32()
+                            / countdown.duration.as_secs_f32().max(f32::EPSILON);
+                        ((countdown.label)(seconds.max(1) as u64), filled)
+                    });
+                let (label, locale) = match &counting {
+                    Some(((text, locale), _)) => (
+                        SharedString::from(text.clone()),
+                        Some(crate::i18n::resolve_display_locale(locale)),
+                    ),
+                    None => (action.label, action.locale),
+                };
+                let left = match counting {
+                    Some((_, filled)) => (!cx.reduce_motion()).then_some(filled),
+                    None => remaining.zip(toast.duration).map(|(left, total)| {
+                        (left.as_secs_f32() / total.as_secs_f32().max(f32::EPSILON)).clamp(0., 1.)
+                    }),
+                };
+                let fill = move |opacity: f32| -> Background {
+                    let fill = colors.foreground.opacity(opacity);
+                    match left {
+                        Some(left) => linear_gradient(
+                            90.,
+                            linear_color_stop(fill, left),
+                            linear_color_stop(colors.muted_foreground, left),
+                        ),
+                        None => fill.into(),
+                    }
+                };
+                let button = button(format!("toast-action-{id}").into(), label, true, &colors)
+                    .bg(fill(1.))
+                    .hover(move |style| style.bg(fill(0.9)))
+                    .when_some(locale, |button, locale| button.a11y_language(locale));
+                actions.push(match action.press {
+                    Press::Run(handler) => {
+                        button.on_click(run(id.clone(), Some(handler), toast.action_dismisses))
+                    }
+                    Press::Countdown(_) => {
+                        let id = id.clone();
+                        button.on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.press_countdown(&id, cx);
+                        }))
+                    }
+                });
             }
             if toast.dismissible {
-                let dismiss = crate::i18n::t_resolved("Dismiss", cx);
+                let dismiss = toast
+                    .dismiss_label
+                    .unwrap_or_else(|| crate::i18n::t_resolved("Dismiss", cx));
                 actions.push(
                     button(
                         format!("toast-dismiss-{id}").into(),
@@ -602,89 +745,10 @@ impl Toasts {
                 );
             }
         }
-        let gauge = toast.gauge.filter(|_| expanded).map(|(started, total)| {
-            let left = total.saturating_sub(now.saturating_duration_since(started));
-            left.as_secs_f32() / total.as_secs_f32().max(f32::EPSILON)
-        });
-        let footer = remaining.filter(|_| expanded).map(|remaining| {
-            let total = toast.duration.unwrap_or(remaining).as_secs_f32();
-            let progress = (remaining.as_secs_f32() / total.max(f32::EPSILON)).clamp(0., 1.);
-            let seconds = remaining.as_millis().div_ceil(1_000);
-            let paused = item.deadline.is_none();
-            let bar = match toast.tone {
-                Tone::Error => colors.destructive,
-                Tone::Success => rgb(0x00bc7d).into(),
-                _ => rgb(0x2b7fff).into(),
-            };
-            let id = id.clone();
-            div()
-                .id(SharedString::from(format!("toast-timer-{id}")))
-                .w_full()
-                .min_h(px(32.))
-                .px(px(10.))
-                .py(px(6.))
-                .when(gauge.is_none(), |view| view.rounded_b(radius::XL - px(1.)))
-                .flex()
-                .flex_col()
-                .gap(px(5.))
-                .border_t_1()
-                .border_color(colors.border.opacity(0.6))
-                .bg(colors.muted.opacity(0.5))
-                .text_color(colors.muted_foreground)
-                .text_size(px(11.))
-                .line_height(px(16.5))
-                .cursor_pointer()
-                .hover(|style| style.bg(colors.muted))
-                .a11y_button(if paused {
-                    "Resume timer"
-                } else {
-                    "Pause timer"
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.toggle_timer(&id, Instant::now());
-                    this.watch(cx);
-                    cx.notify();
-                }))
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(12.))
-                        .child(
-                            div()
-                                .flex()
-                                .gap(px(3.))
-                                .child(if paused { "Timer paused" } else { "Closing in" })
-                                .child(
-                                    div()
-                                        .text_color(colors.foreground)
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child(seconds.to_string()),
-                                )
-                                .child(if seconds == 1 { "second" } else { "seconds" }),
-                        )
-                        .child(
-                            div()
-                                .text_color(colors.foreground)
-                                .font_weight(MEDIUM)
-                                .child(crate::i18n::t(if paused { "Resume" } else { "Pause" }, cx)),
-                        ),
-                )
-                .child(progress_track(
-                    progress,
-                    2.,
-                    colors.border.opacity(0.4),
-                    bar,
-                ))
-        });
         let scale = (1. - depth as f32 * STACK_SCALE_STEP).max(0.88);
         let width = (window.viewport_size().width - px(32.)).min(px(WIDTH));
         let card = div()
             .id(SharedString::from(format!("toast-{id}")))
-            // Sonner's toasts are live regions; errors interrupt.
             .a11y_status_language(
                 toast.message.clone(),
                 toast.tone == Tone::Error,
@@ -706,50 +770,53 @@ impl Toasts {
             .text_color(colors.popover_foreground)
             .shadow_md()
             .when(!behind, |card| card.on_click(toggle))
+            .when(behind, |card| {
+                card.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(STACK_OFFSET))
+                        .occlude(),
+                )
+            })
             .child(
                 div()
                     .flex()
-                    .items_center()
-                    .min_h(px(44.))
                     .gap(px(8.))
                     .px(px(10.))
-                    .py(px(6.))
+                    .py(px(12.))
                     .when(item.has_details(), |header| header.cursor_pointer())
-                    .child(
-                        div()
-                            .size(px(32.))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(leading),
-                    )
+                    .child(bar)
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_size(px(13.))
-                            .line_height(px(20.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(toast.message.clone()),
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .line_height(px(20.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(toast.message.clone()),
+                            )
+                            .when_some(
+                                toast.description.clone().filter(|_| expanded),
+                                |text, description| {
+                                    text.child(
+                                        div()
+                                            .text_xs()
+                                            .line_height(px(16.))
+                                            .text_color(colors.muted_foreground)
+                                            .child(description),
+                                    )
+                                },
+                            ),
                     ),
             )
-            .when_some(
-                toast.description.clone().filter(|_| expanded),
-                |card, text| {
-                    card.child(
-                        div()
-                            .px(px(10.))
-                            .pb(px(10.))
-                            .text_xs()
-                            .line_height(px(16.))
-                            .text_color(colors.muted_foreground)
-                            .child(text),
-                    )
-                },
-            )
-            // The undo gauge sits in the description slot, whose padding remains.
-            .when(gauge.is_some(), |card| card.child(div().h(px(10.))))
             .when(!actions.is_empty(), |card| {
                 card.child(
                     div()
@@ -760,15 +827,6 @@ impl Toasts {
                         .pb(px(10.))
                         .children(actions),
                 )
-            })
-            .children(footer)
-            .when_some(gauge, |card, progress| {
-                card.child(div().px(px(10.)).pb(px(8.)).child(progress_track(
-                    progress,
-                    4.,
-                    colors.muted,
-                    colors.foreground,
-                )))
             });
         let leaving = item.leaving.map(|left| now.saturating_duration_since(left));
         let wrapper = div()
@@ -819,10 +877,10 @@ impl Render for Toasts {
         let start = self.items.len().saturating_sub(VISIBLE);
         let count = self.items.len() - start;
         let stacked = count > 1 && !self.hovered;
-        if self.items[start..]
-            .iter()
-            .any(|item| item.toast.gauge.is_some() || item.deadline.is_some())
-        {
+        let shown = if stacked { self.items.len() - 1 } else { start };
+        if self.items[shown..].iter().any(|item| {
+            (item.deadline.is_some() || item.counting.is_some()) && item.toast.action.is_some()
+        }) {
             window.request_animation_frame();
         }
         let cards = (start..self.items.len())
@@ -845,9 +903,11 @@ impl Render for Toasts {
                         .flex_col()
                         .when(!stacked, |stack| stack.gap(px(8.)))
                         .occlude()
+                        .hover_listener_mode(HoverListenerMode::InputModalityIndependent)
                         .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                             if this.hovered != *hovered {
-                                this.hovered = *hovered;
+                                this.hover(*hovered, Instant::now());
+                                this.watch(cx);
                                 cx.notify();
                             }
                         }))
@@ -865,12 +925,13 @@ mod tests {
         Toasts {
             items: Vec::new(),
             hovered: false,
+            hidden: false,
             ticker: None,
         }
     }
 
     #[test]
-    fn toasts_expire_by_tone_pause_on_request_and_replace_by_id() {
+    fn toasts_expire_by_tone_and_replace_by_id() {
         let start = Instant::now();
         let mut toasts = store();
         toasts.insert(Toast::success("Saved").id("a"), start);
@@ -882,9 +943,7 @@ mod tests {
         );
         toasts.insert(Toast::info("Loading").id("c").sticky(), start);
         toasts.insert(Toast::warning("Careful").id("d"), start);
-        toasts.toggle_timer("d", start + Duration::from_secs(1));
 
-        // Errors are capped at five seconds; success lasts three.
         let leaving = |toasts: &Toasts, id: &str| {
             toasts
                 .items
@@ -893,29 +952,217 @@ mod tests {
         };
         toasts.expire(start + Duration::from_secs(3));
         assert!(leaving(&toasts, "a"));
+        assert_eq!(
+            toasts.items[0].remaining(start + Duration::from_secs(3)),
+            Some(Duration::ZERO),
+            "a toast leaving on timeout shows its timer ran out"
+        );
         assert!(!leaving(&toasts, "b"));
         toasts.expire(start + Duration::from_secs(5));
         assert!(leaving(&toasts, "b"));
+        assert!(!leaving(&toasts, "d"), "a warning lasts six seconds");
+        toasts.expire(start + Duration::from_secs(6));
+        assert!(leaving(&toasts, "d"));
         toasts.expire(start + Duration::from_secs(10));
         let ids = toasts
             .items
             .iter()
             .map(|item| item.toast.id.as_ref())
             .collect::<Vec<_>>();
-        assert_eq!(ids, ["c", "d"], "sticky and paused toasts stay");
-        assert_eq!(
-            toasts.items[1].remaining(start + Duration::from_secs(60)),
-            Some(Duration::from_secs(5))
-        );
+        assert_eq!(ids, ["c"], "a sticky toast stays");
 
         toasts.insert(
             Toast::info("Replaced").id("c"),
             start + Duration::from_secs(10),
         );
-        assert_eq!(toasts.items.len(), 2);
+        assert_eq!(toasts.items.len(), 1);
         assert_eq!(toasts.items[0].toast.message.as_ref(), "Replaced");
         assert!(toasts.dismiss("c", start + Duration::from_secs(10)));
         assert!(!toasts.dismiss("c", start + Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn toasts_time_out_by_default_and_hold_while_hovered_or_hidden() {
+        let start = Instant::now();
+        let at = |seconds: u64| start + Duration::from_secs(seconds);
+        let showing = |toasts: &Toasts| {
+            toasts
+                .items
+                .iter()
+                .filter(|item| item.leaving.is_none())
+                .map(|item| item.toast.id.to_string())
+                .collect::<Vec<_>>()
+        };
+        let mut toasts = store();
+        toasts.insert(
+            Toast::info("Updated to Anarlog 2.0.14")
+                .id("info")
+                .on_timeout(|_| {}),
+            start,
+        );
+        toasts.insert(Toast::loading("Downloading (10%)").id("download"), start);
+        toasts.insert(
+            Toast::error("Quit paused")
+                .id("opt-out")
+                .sticky()
+                .on_timeout(|_| {}),
+            start,
+        );
+
+        toasts.hover(true, at(1));
+        toasts.insert(Toast::loading("Downloading (50%)").id("download"), at(2));
+        toasts.expire(at(30));
+        assert_eq!(showing(&toasts), ["info", "download", "opt-out"]);
+
+        toasts.hover(false, at(30));
+        assert!(toasts.expire(at(32)).is_empty());
+        assert_eq!(showing(&toasts), ["info", "download", "opt-out"]);
+        assert_eq!(
+            toasts.expire(at(33)).len(),
+            1,
+            "info's timeout handler runs"
+        );
+        assert_eq!(
+            showing(&toasts),
+            ["opt-out"],
+            "a sticky toast outlasts every timer"
+        );
+
+        toasts.hide(true, at(33));
+        toasts.insert(Toast::success("Saved").id("saved"), at(33));
+        toasts.expire(at(60));
+        assert_eq!(showing(&toasts), ["opt-out", "saved"]);
+        toasts.hide(false, at(60));
+        toasts.expire(at(63));
+        assert_eq!(showing(&toasts), ["opt-out"]);
+
+        toasts.hover(true, at(63));
+        assert!(toasts.dismiss("opt-out", at(63)));
+        assert!(toasts.expire(at(64)).is_empty());
+        toasts.insert(Toast::success("Copied").id("copied"), at(64));
+        toasts.expire(at(67));
+        assert!(showing(&toasts).is_empty());
+    }
+
+    #[gpui::test]
+    fn a_countdown_action_acts_only_once_its_gauge_fills_after_a_click(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let start = cx.executor().now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let restart = || {
+            Toast::info("Anarlog 1.2.0 is ready to install")
+                .id("update")
+                .countdown_action(
+                    crate::i18n::LocalizedText::english("Restart"),
+                    Duration::from_secs(3),
+                    |seconds| (format!("Restarting in {seconds}s"), "en"),
+                    |_| {},
+                )
+        };
+        let mut toasts = store();
+
+        toasts.insert(restart(), at(0));
+        assert!(toasts.expire(at(10_000)).is_empty());
+        assert!(!toasts.showing("update"));
+
+        toasts.insert(restart(), at(10_000));
+        assert!(toasts.toggle_countdown("update", at(12_000)));
+        assert!(toasts.expire(at(14_900)).is_empty());
+        assert!(toasts.showing("update"));
+        assert_eq!(toasts.expire(at(15_000)).len(), 1);
+        assert!(!toasts.showing("update"));
+        assert!(toasts.expire(at(16_000)).is_empty());
+
+        toasts.insert(restart(), at(20_000));
+        toasts.toggle_countdown("update", at(22_000));
+        assert!(toasts.toggle_countdown("update", at(24_000)));
+        assert!(toasts.expire(at(25_900)).is_empty());
+        assert!(toasts.showing("update"));
+        assert!(toasts.expire(at(26_000)).is_empty(), "it only times out");
+        assert!(!toasts.showing("update"));
+
+        toasts.insert(restart(), at(30_000));
+        toasts.toggle_countdown("update", at(30_000));
+        assert!(toasts.dismiss("update", at(31_000)));
+        assert!(toasts.expire(at(40_000)).is_empty());
+
+        toasts.insert(restart(), at(40_000));
+        toasts.toggle_countdown("update", at(40_000));
+        toasts.hide(true, at(41_000));
+        toasts.hide(false, at(42_000));
+        assert!(toasts.expire(at(45_000)).is_empty());
+        assert!(toasts.showing("update"));
+    }
+
+    #[gpui::test]
+    fn locking_the_app_holds_the_toasts_without_a_redraw(cx: &mut gpui::TestAppContext) {
+        let start = cx.executor().now();
+        let store = cx.update(|cx| {
+            let store = install(cx);
+            store.update(cx, |toasts, _| {
+                toasts.insert(
+                    Toast::info("Anarlog 1.2.0 is ready to install")
+                        .id("update")
+                        .countdown_action(
+                            crate::i18n::LocalizedText::english("Restart"),
+                            Duration::from_secs(3),
+                            |seconds| (format!("Restarting in {seconds}s"), "en"),
+                            |_| {},
+                        ),
+                    start,
+                );
+                assert!(toasts.toggle_countdown("update", start));
+            });
+            store
+        });
+
+        cx.update(crate::application::lock::lock_app);
+
+        let (acted, showing) = cx.update(|cx| {
+            store.update(cx, |toasts, _| {
+                let acted = toasts.expire(start + Duration::from_secs(10)).len();
+                (acted, toasts.showing("update"))
+            })
+        });
+        assert_eq!((acted, showing), (0, true));
+    }
+
+    #[gpui::test]
+    fn a_countdown_stops_once_a_newer_toast_covers_its_gauge(cx: &mut gpui::TestAppContext) {
+        let start = cx.executor().now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let counting_under = |newer: Toast, leave: Option<u64>| {
+            let mut toasts = store();
+            toasts.insert(
+                Toast::info("Anarlog 1.2.0 is ready to install")
+                    .id("update")
+                    .countdown_action(
+                        crate::i18n::LocalizedText::english("Restart"),
+                        Duration::from_secs(3),
+                        |seconds| (format!("Restarting in {seconds}s"), "en"),
+                        |_| {},
+                    ),
+                at(0),
+            );
+            toasts.hover(true, at(0));
+            toasts.toggle_countdown("update", at(0));
+            toasts.insert(newer, at(1_000));
+            if let Some(leave) = leave {
+                toasts.hover(false, at(leave));
+            }
+            let acted = toasts.expire(at(3_000)).len();
+            (acted, toasts.showing("update"))
+        };
+
+        assert_eq!(
+            counting_under(Toast::info("Saved").id("saved"), None),
+            (1, false)
+        );
+        assert_eq!(
+            counting_under(Toast::info("Saved").id("saved"), Some(1_500)),
+            (0, true)
+        );
     }
 
     #[test]
@@ -943,6 +1190,7 @@ mod tests {
             transcript: "transcript-1".into(),
             title: "".into(),
             retained: true,
+            retries_next_launch: true,
             result: Err(desktop_runtime::ServiceError::Failed(
                 "Transcription timed out".into(),
             )),
@@ -971,7 +1219,12 @@ mod tests {
             "recovery toast must not offer a Dismiss action"
         );
         assert!(
-            tree.try_find(Role::Button, "Pause timer").is_none(),
+            window.update_view(|host, _, cx| host
+                .toasts
+                .read(cx)
+                .items
+                .iter()
+                .all(|item| item.remaining(Instant::now()).is_none())),
             "recovery toast must stay sticky without an auto-dismiss timer"
         );
         let discard = tree.find(Role::Button, "Discard");
@@ -983,7 +1236,6 @@ mod tests {
             "activating Discard must run the discard handler"
         );
 
-        // Once the exit animation finishes, the toast disappears from the rendered tree.
         std::thread::sleep(EXIT + Duration::from_millis(50));
         window
             .platform

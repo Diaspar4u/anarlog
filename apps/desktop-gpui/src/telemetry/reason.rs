@@ -7,7 +7,6 @@ use crate::meeting::config::{
 };
 use crate::product::local::models::{MODEL_NOT_DOWNLOADED, NEEDS_APPLE_SILICON};
 
-/// Failures that ask the person to finish setting up a provider, by the message that asks.
 const SETUP_CODES: &[(&str, &str)] = &[
     (NO_PROVIDER, "no_provider"),
     (Setup::Provider.message(), "no_provider"),
@@ -26,7 +25,6 @@ const SETUP_CODES: &[(&str, &str)] = &[
     (NEEDS_SAVED_AUDIO, "needs_saved_audio"),
 ];
 
-/// Codes for failures that can succeed when tried again without changing anything.
 const RETRYABLE_CODES: &[&str] = &[
     "busy",
     "cancelled",
@@ -42,11 +40,6 @@ const RETRYABLE_CODES: &[&str] = &[
     "transcription_pending",
 ];
 
-/// The `failure_stage`, `error_code`, `retryable` and `attempt` properties of a failure event,
-/// sent once per failed action. A failure that asks the person to finish setup reports
-/// `failure_stage` `setup` with the unfinished step; anything else reports `stage` with an
-/// enumerated code. `attempt` is 1: no caller retries an action on its own before reporting it.
-/// Never the error text, which can hold paths, names or meeting content.
 pub fn failure_properties(error: &ServiceError, stage: &'static str) -> [(&'static str, Value); 4] {
     match setup_code(error) {
         Some(code) => failure_code_properties("setup", code),
@@ -68,12 +61,29 @@ pub fn failure_code_properties(
     [
         ("failure_stage", json!(stage)),
         ("error_code", json!(error_code)),
-        ("retryable", json!(RETRYABLE_CODES.contains(&error_code))),
+        ("retryable", json!(is_retryable(error_code))),
         ("attempt", json!(1)),
     ]
 }
 
-/// The setup step a recording made without transcription is waiting for.
+pub fn is_retryable(error_code: &str) -> bool {
+    RETRYABLE_CODES.contains(&error_code)
+}
+
+pub fn coverage_properties(
+    coverage: Option<anlg_listener2_core::CoverageCounts>,
+) -> Vec<(&'static str, Value)> {
+    let Some(coverage) = coverage.filter(|coverage| coverage.windows > 0) else {
+        return Vec::new();
+    };
+    vec![
+        ("coverage_ratio", json!(coverage.ratio())),
+        ("empty_on_speech_windows", json!(coverage.empty_on_speech)),
+        ("truncated_windows", json!(coverage.truncated)),
+        ("failed_windows", json!(coverage.failed)),
+    ]
+}
+
 pub fn setup_reason(setup: Setup) -> &'static str {
     setup_code_text(setup.message()).unwrap_or("unknown")
 }
@@ -105,8 +115,6 @@ fn error_code(error: &ServiceError) -> &'static str {
     }
 }
 
-/// The enumerated cause failure events send as `error_code`, read from an error's text so the
-/// text never leaves the device. Sentry groups by the same code.
 pub(super) fn error_code_text(message: &str) -> &'static str {
     let text = message.to_ascii_lowercase();
     if anlg_user_error::is_user_error_text(&text) {

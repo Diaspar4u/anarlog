@@ -18,8 +18,6 @@ export function createStripeSync({
     stripeWebhookSecret,
     stripeApiVersion,
     backfillRelatedEntities: true,
-    // Stripe event timestamps have one-second precision, so same-second lifecycle
-    // events must reconcile against the current subscription instead of payload order.
-    revalidateObjectsViaStripeApi: ["subscription"],
+    revalidateObjectsViaStripeApi: ["subscription", "entitlements"],
   });
 }

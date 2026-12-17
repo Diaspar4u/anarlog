@@ -1,10 +1,10 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use ractor::{
-    Actor, ActorCell, ActorId, ActorProcessingErr, ActorRef, ActorStatus, RpcReplyPort,
-    SupervisionEvent,
+    Actor, ActorCell, ActorId, ActorProcessingErr, ActorRef, ActorStatus, MessagingErr,
+    RpcReplyPort, SupervisionEvent,
 };
 use tracing::Instrument;
 
@@ -22,15 +22,11 @@ pub enum RootMsg {
     UpdateSessionConfig(SessionConfigUpdate, RpcReplyPort<()>),
     StopSession(RpcReplyPort<()>),
     StopSessionIfActive(String, RpcReplyPort<bool>),
-    /// `StartSession` for one capture of the session (`capture_id` is fresh per recording). Its
-    /// lifecycle events carry that id, and `StopCaptureIfActive` stops only this recording.
     StartCapture(
         SessionParams,
         String,
         RpcReplyPort<Result<(), StartSessionError>>,
     ),
-    /// Stops the active session only while it records this capture, so a late stop of an earlier
-    /// capture never ends a newer recording of the same session.
     StopCaptureIfActive(String, RpcReplyPort<bool>),
     #[doc(hidden)]
     CompleteDeferredStart(u64),
@@ -188,14 +184,30 @@ struct DeferredStart {
     deferred_ids: Vec<ActorId>,
 }
 
+#[derive(Clone, Copy)]
+enum CleanupFailure {
+    Deleting,
+    Recovering,
+}
+
+enum CleanupEvent {
+    SessionEnded,
+    Ran { retry: bool },
+}
+
+#[derive(Default)]
+struct Cleanup {
+    failures: HashMap<String, CleanupFailure>,
+    retry: Option<ractor::concurrency::JoinHandle<Result<(), MessagingErr<RootMsg>>>>,
+}
+
 pub struct RootState {
     runtime: Arc<dyn ListenerRuntime>,
     audio: Arc<dyn AudioProvider>,
     sessions: RootSessions,
     pending_starts: VecDeque<DeferredStart>,
     next_deferred_start_id: u64,
-    cleanup_failed_sessions: HashMap<String, bool>,
-    cleanup_retry_scheduled: bool,
+    cleanup: Cleanup,
 }
 
 pub struct RootActor;
@@ -217,19 +229,16 @@ impl Actor for RootActor {
         myself: ActorRef<Self::Msg>,
         args: Self::Arguments,
     ) -> Result<Self::State, ActorProcessingErr> {
-        let (retry, cleanup_failed_sessions) =
-            cleanup_interrupted_audio(args.runtime.clone(), HashSet::new(), HashMap::new()).await;
-        if retry {
-            myself.send_after(std::time::Duration::from_secs(30), || RootMsg::RetryCleanup);
-        }
+        let mut cleanup = Cleanup::default();
+        let retry = cleanup.pass(args.runtime.clone(), HashSet::new()).await;
+        cleanup.schedule(&myself, CleanupEvent::Ran { retry });
         Ok(RootState {
             runtime: args.runtime,
             audio: args.audio,
             sessions: RootSessions::default(),
             pending_starts: VecDeque::new(),
             next_deferred_start_id: 1,
-            cleanup_failed_sessions,
-            cleanup_retry_scheduled: retry,
+            cleanup,
         })
     }
 
@@ -245,17 +254,8 @@ impl Actor for RootActor {
                 for pending in &state.pending_starts {
                     active.insert(pending.params.session_id.clone());
                 }
-                let (retry, failed) = cleanup_interrupted_audio(
-                    state.runtime.clone(),
-                    active,
-                    std::mem::take(&mut state.cleanup_failed_sessions),
-                )
-                .await;
-                state.cleanup_failed_sessions = failed;
-                state.cleanup_retry_scheduled = retry;
-                if retry {
-                    myself.send_after(std::time::Duration::from_secs(30), || RootMsg::RetryCleanup);
-                }
+                let retry = state.cleanup.pass(state.runtime.clone(), active).await;
+                state.cleanup.schedule(&myself, CleanupEvent::Ran { retry });
             }
             RootMsg::StartSession(params, reply) => {
                 handle_start_request(&myself, params, None, reply, state).await;
@@ -326,92 +326,86 @@ impl Actor for RootActor {
                 handle_supervisor_completion(state, cell, Some(format!("{:?}", error)), true);
             }
         }
-        if !state.cleanup_retry_scheduled {
-            state.cleanup_retry_scheduled = true;
-            myself.send_after(std::time::Duration::from_secs(30), || RootMsg::RetryCleanup);
-        }
+        state.cleanup.schedule(&myself, CleanupEvent::SessionEnded);
         Ok(())
     }
 }
 
-async fn cleanup_interrupted_audio(
-    runtime: Arc<dyn ListenerRuntime>,
-    active: HashSet<String>,
-    previous_failures: HashMap<String, bool>,
-) -> (bool, HashMap<String, bool>) {
-    let cleanup_runtime = runtime.clone();
-    let fallback_failures = previous_failures.clone();
-    let cleanup = tokio::task::spawn_blocking(move || {
-        let mut failures = previous_failures;
-        let result = (|| {
-            let sessions_dir = cleanup_runtime
-                .vault_base()
-                .map_err(std::io::Error::other)?
-                .join("sessions");
-            let protected = cleanup_runtime.protected_audio_sessions()?;
-            crate::actors::recorder::recover_interrupted_captures_except(
-                &sessions_dir,
-                &active,
-                &protected,
-                &mut |session_id, deleting, result| {
-                    let previous = failures.get(session_id).copied();
-                    match result {
-                        Ok(()) => {
-                            failures.remove(session_id);
+impl Cleanup {
+    fn schedule(&mut self, myself: &ActorRef<RootMsg>, event: CleanupEvent) {
+        let arm = match (event, &self.retry) {
+            (CleanupEvent::SessionEnded, Some(_)) => return,
+            (CleanupEvent::SessionEnded, None) => true,
+            (CleanupEvent::Ran { retry }, _) => retry,
+        };
+        self.retry =
+            arm.then(|| myself.send_after(Duration::from_secs(30), || RootMsg::RetryCleanup));
+    }
+
+    async fn pass(&mut self, runtime: Arc<dyn ListenerRuntime>, active: HashSet<String>) -> bool {
+        let cleanup_runtime = runtime.clone();
+        let mut failures = std::mem::take(&mut self.failures);
+        let fallback_failures = failures.clone();
+        let cleanup = tokio::task::spawn_blocking(move || {
+            let result = (|| {
+                let sessions_dir = cleanup_runtime
+                    .vault_base()
+                    .map_err(std::io::Error::other)?
+                    .join("sessions");
+                let protected = cleanup_runtime.protected_audio_sessions()?;
+                crate::actors::recorder::recover_interrupted_captures_except(
+                    &sessions_dir,
+                    &active,
+                    &protected,
+                    &mut |session_id, deleting, result| {
+                        let failure = if deleting {
+                            CleanupFailure::Deleting
+                        } else {
+                            CleanupFailure::Recovering
+                        };
+                        let reported = match result {
+                            Ok(()) => failures.remove(session_id).or(deleting.then_some(failure)),
+                            Err(_) => {
+                                failures.insert(session_id.to_string(), failure);
+                                Some(failure)
+                            }
+                        };
+                        if let Some(reported) = reported {
+                            let error = result.as_ref().err().map(ToString::to_string);
+                            emit_audio_cleanup(&*cleanup_runtime, session_id, reported, error);
                         }
-                        Err(_) => {
-                            failures.insert(session_id.to_string(), deleting);
-                        }
-                    }
-                    if deleting || previous.is_some() || result.is_err() {
-                        emit_audio_cleanup(
-                            &*cleanup_runtime,
-                            session_id,
-                            if result.is_ok() {
-                                previous.unwrap_or(deleting)
-                            } else {
-                                deleting
-                            },
-                            result.as_ref().err().map(ToString::to_string),
-                        );
-                    }
-                },
-            )
-        })();
-        if result.is_ok() {
-            // A prior attempt may have succeeded elsewhere (for example on stop).
-            let completed: Vec<_> = failures
-                .keys()
-                .filter(|id| !active.contains(*id))
-                .cloned()
-                .collect();
-            for session_id in completed {
-                let deleting = failures.remove(&session_id).unwrap();
-                emit_audio_cleanup(&*cleanup_runtime, &session_id, deleting, None);
+                    },
+                )
+            })();
+            if result.is_ok() {
+                for (session_id, failure) in failures.extract_if(|id, _| !active.contains(id)) {
+                    emit_audio_cleanup(&*cleanup_runtime, &session_id, failure, None);
+                }
             }
-        }
-        (result, failures)
-    })
-    .await;
-    let (result, failures) = match cleanup {
-        Ok((result, failures)) => (result.map_err(|error| error.to_string()), failures),
-        Err(error) => (Err(error.to_string()), fallback_failures),
-    };
-    match result {
-        Ok(deferred) => {
-            emit_audio_cleanup(
-                &*runtime,
-                "",
-                true,
-                (!failures.is_empty())
-                    .then(|| "Cleanup is deferred while the recording is in use".to_string()),
-            );
-            (deferred || !failures.is_empty(), failures)
-        }
-        Err(error) => {
-            tracing::warn!(%error, "capture_startup_cleanup_failed");
-            emit_audio_cleanup(&*runtime, "", true, Some(error));
-            (true, failures)
+            (result, failures)
+        })
+        .await;
+        let (result, failures) = match cleanup {
+            Ok((result, failures)) => (result.map_err(|error| error.to_string()), failures),
+            Err(error) => (Err(error.to_string()), fallback_failures),
+        };
+        self.failures = failures;
+        match result {
+            Ok(deferred) => {
+                emit_audio_cleanup(
+                    &*runtime,
+                    "",
+                    CleanupFailure::Deleting,
+                    (!self.failures.is_empty())
+                        .then(|| "Cleanup is deferred while the recording is in use".to_string()),
+                );
+                deferred || !self.failures.is_empty()
+            }
+            Err(error) => {
+                tracing::warn!(%error, "capture_startup_cleanup_failed");
+                emit_audio_cleanup(&*runtime, "", CleanupFailure::Deleting, Some(error));
+                true
+            }
         }
     }
 }
@@ -419,10 +413,13 @@ async fn cleanup_interrupted_audio(
 fn emit_audio_cleanup(
     runtime: &dyn ListenerRuntime,
     session_id: &str,
-    deleting: bool,
+    failure: CleanupFailure,
     error: Option<String>,
 ) {
-    let operation = if deleting { "deletion" } else { "recovery" };
+    let operation = match failure {
+        CleanupFailure::Deleting => "deletion",
+        CleanupFailure::Recovering => "recovery",
+    };
     runtime.emit_error(crate::SessionErrorEvent::AudioError {
         session_id: session_id.to_string(),
         error: error.map_or_else(
@@ -506,10 +503,6 @@ async fn handle_start_request(
         return;
     }
 
-    // Yield once back to ractor's biased supervision loop so any already-queued
-    // `ActorFailed` / `ActorTerminated` event reports the real stop reason before reaping.
-    // Track the pending start in `RootState` so queued stops can see and cancel it before the
-    // self-cast continuation runs, and preserve FIFO ordering across queued starts.
     let stopped_ids = state.sessions.stopped_actor_ids();
     if !state.pending_starts.is_empty() || !stopped_ids.is_empty() {
         let id = state.next_deferred_start_id;
@@ -572,8 +565,6 @@ async fn start_session_impl(
     let span = session_span(&session_id);
 
     async {
-        // A stop that came before this start reached the root ended the capture first; one that
-        // comes after queues behind this start and finds it recording.
         if capture_id
             .as_deref()
             .is_some_and(|capture_id| !state.runtime.capture_is_current(capture_id))
@@ -693,10 +684,7 @@ fn reap_stopped_supervisors(
         );
     }
 
-    if !state.cleanup_retry_scheduled {
-        state.cleanup_retry_scheduled = true;
-        myself.send_after(std::time::Duration::from_secs(30), || RootMsg::RetryCleanup);
-    }
+    state.cleanup.schedule(myself, CleanupEvent::SessionEnded);
 }
 
 async fn stop_session_impl(state: &mut RootState) {
@@ -843,6 +831,27 @@ mod tests {
         }
     }
 
+    async fn cleanup_interrupted_audio(
+        runtime: Arc<dyn ListenerRuntime>,
+        active: HashSet<String>,
+        previous_failures: HashMap<String, bool>,
+    ) -> (bool, HashMap<String, bool>) {
+        let mut cleanup = Cleanup::default();
+        for (session_id, deleting) in previous_failures {
+            let failure = if deleting {
+                CleanupFailure::Deleting
+            } else {
+                CleanupFailure::Recovering
+            };
+            cleanup.failures.insert(session_id, failure);
+        }
+        let retry = cleanup.pass(runtime, active).await;
+        let failures = cleanup.failures.into_iter();
+        let failures =
+            failures.map(|(id, failure)| (id, matches!(failure, CleanupFailure::Deleting)));
+        (retry, failures.collect())
+    }
+
     #[tokio::test]
     async fn stopped_session_failure_starts_cleanup_after_a_clean_startup() {
         let dir = tempfile::tempdir().unwrap();
@@ -853,7 +862,7 @@ mod tests {
         };
         let (root, task) = Actor::spawn(None, RootActor, args()).await.unwrap();
         let mut state = RootActor.pre_start(root.clone(), args()).await.unwrap();
-        assert!(!state.cleanup_retry_scheduled);
+        assert!(state.cleanup.retry.is_none());
 
         let session = dir
             .path()
@@ -873,12 +882,12 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(state.cleanup_retry_scheduled);
+        assert!(state.cleanup.retry.is_some());
         RootActor
             .handle(root.clone(), RootMsg::RetryCleanup, &mut state)
             .await
             .unwrap();
-        assert!(!state.cleanup_retry_scheduled);
+        assert!(state.cleanup.retry.is_none());
         assert!(!session.join("audio.mp3").exists());
         root.stop(None);
         task.await.unwrap();
@@ -1225,10 +1234,6 @@ mod tests {
             .await
             .unwrap();
 
-        // 1. When a stopped supervisor is observed during StartCapture, handle_start_request must
-        // yield to supervision first instead of reaping as a clean stop. Once ActorFailed is
-        // delivered, the real failure is reported once and CompleteDeferredStart does not reap or
-        // double-emit.
         let (failed_probe, failed_task) = Actor::spawn(None, StoppedSupervisorProbe, ())
             .await
             .unwrap();
@@ -1277,8 +1282,6 @@ mod tests {
             .unwrap();
         assert_eq!(root_snapshot(&state).state, State::Inactive);
 
-        // Complete the deferred start after the supervision event (with capture authority closed so
-        // it exercises `CompleteDeferredStart` without spawning a side session or double-emitting).
         runtime
             .allow_captures
             .store(false, std::sync::atomic::Ordering::SeqCst);
@@ -1296,9 +1299,6 @@ mod tests {
             Err(StartSessionError::CaptureEnded)
         );
 
-        // 2. If an orphaned stopped supervisor genuinely received no supervision event even after
-        // yielding, fallback reaping reports an unexpected stop error (never a clean None end) and
-        // ignores late ActorFailed / ActorTerminated without double-emitting.
         let (finalizing_probe, finalizing_task) = Actor::spawn(None, StoppedSupervisorProbe, ())
             .await
             .unwrap();
@@ -1390,8 +1390,6 @@ mod tests {
         let failing_session_id = format!("session-post-stop-fail-{}", uuid::Uuid::new_v4());
         let failing_dir = dir.path().join("sessions").join(&failing_session_id);
         std::fs::create_dir_all(&failing_dir).unwrap();
-        // Blocking regular file at `audio-recovery` makes `SessionActor::post_stop`'s
-        // `delete_transcribed_capture_audio` return an error, emitting a real ractor `ActorFailed`.
         std::fs::write(failing_dir.join("audio-recovery"), b"not a directory").unwrap();
 
         let runtime = Arc::new(LifecycleRecordingRuntime {
@@ -1420,8 +1418,6 @@ mod tests {
         .unwrap();
         ractor::call!(root, RootMsg::StopSession).unwrap();
 
-        // Wait for the real post_stop ActorFailed supervision event and verify a fresh capture on
-        // a second session can start cleanly without masking the failed session's Inactive error.
         let next_session_id = format!("session-after-fail-{}", uuid::Uuid::new_v4());
         ractor::call!(
             root,
@@ -1537,10 +1533,6 @@ mod tests {
             .await
             .unwrap();
 
-        // 1. Previous finalizing supervisor reaches `Stopped` just before `StartSession(B)` runs.
-        // `StartSession(B)` defers via self-cast `CompleteDeferredStart`, which queues behind an
-        // already-queued `StopSession`. `StopSession` must cancel the pending start so
-        // `CompleteDeferredStart` never starts session B afterward.
         let (prev_probe, prev_task) = Actor::spawn(None, StoppedSupervisorProbe, ())
             .await
             .unwrap();
@@ -1613,8 +1605,6 @@ mod tests {
             "cancelled deferred session B must never start after StopSession"
         );
 
-        // 2. Targeted `StopSessionIfActive` cancels a matching deferred start and reports `true`,
-        // while leaving a deferred start with no intervening stop free to proceed cleanly.
         let (prev_probe_2, prev_task_2) = Actor::spawn(None, StoppedSupervisorProbe, ())
             .await
             .unwrap();
@@ -1723,5 +1713,72 @@ mod tests {
         .unwrap();
         root.stop(None);
         root_task.await.unwrap();
+    }
+
+    async fn end_linked_session(root: &ActorRef<RootMsg>) {
+        let (probe, probe_task) =
+            Actor::spawn_linked(None, StoppedSupervisorProbe, (), root.get_cell())
+                .await
+                .unwrap();
+        probe.stop(None);
+        probe_task.await.unwrap();
+    }
+
+    async fn cleanup_passes(root: &ActorRef<RootMsg>, runtime: &Runtime) -> usize {
+        ractor::call!(root, RootMsg::GetState).unwrap();
+        let events = runtime.1.lock().unwrap();
+        events.iter().filter(|(id, _)| id.is_empty()).count()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cleanup_retry_transition_table_keeps_one_timer_until_audio_is_clean() {
+        enum Step {
+            UnblockDeletion,
+            EndSession,
+            Wait(u64),
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let session = dir
+            .path()
+            .join("sessions")
+            .join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&session).unwrap();
+        std::fs::write(session.join(".delete-audio-on-stop"), b"").unwrap();
+        std::fs::write(session.join("audio-recovery"), b"blocked directory").unwrap();
+        let runtime = Arc::new(Runtime(dir.path().to_path_buf(), Default::default()));
+        let (root, task) = Actor::spawn(
+            None,
+            RootActor,
+            RootArgs {
+                runtime: runtime.clone(),
+                audio: runtime.clone(),
+            },
+        )
+        .await
+        .unwrap();
+
+        let table = [
+            (Step::Wait(31), 2),
+            (Step::UnblockDeletion, 2),
+            (Step::Wait(30), 3),
+            (Step::Wait(60), 3),
+            (Step::EndSession, 3),
+            (Step::Wait(15), 3),
+            (Step::EndSession, 3),
+            (Step::Wait(16), 4),
+            (Step::Wait(60), 4),
+        ];
+        for (row, (step, passes)) in table.into_iter().enumerate() {
+            match step {
+                Step::UnblockDeletion => {
+                    std::fs::remove_file(session.join("audio-recovery")).unwrap();
+                }
+                Step::EndSession => end_linked_session(&root).await,
+                Step::Wait(secs) => tokio::time::sleep(std::time::Duration::from_secs(secs)).await,
+            }
+            assert_eq!(cleanup_passes(&root, &runtime).await, passes, "row {row}");
+        }
+        root.stop(None);
+        task.await.unwrap();
     }
 }

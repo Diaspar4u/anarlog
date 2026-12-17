@@ -60,10 +60,6 @@ impl CaptureFrame {
     pub fn raw_dual(&self) -> (Arc<[f32]>, Arc<[f32]>) {
         (Arc::clone(&self.raw_mic), Arc::clone(&self.raw_speaker))
     }
-
-    pub fn aec_dual(&self) -> (Arc<[f32]>, Arc<[f32]>) {
-        (self.preferred_mic(), Arc::clone(&self.raw_speaker))
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,7 +70,6 @@ pub enum CaptureChannel {
 
 pub enum CaptureEvent {
     Frame(CaptureFrame),
-    // Clock padding preserves offsets without claiming that a device delivered audio.
     Gap(CaptureFrame),
     ChannelReady {
         channel: CaptureChannel,
@@ -180,32 +175,7 @@ pub trait AudioProvider: Send + Sync {
     fn probe_mic(&self, device: Option<String>) -> Result<(), Error>;
     fn probe_speaker(&self) -> Result<(), Error>;
 
-    /// The native meeting engine, where this provider has one. Callers still decide whether a
-    /// capture may use it; having one never changes what `open_capture` does.
     fn meeting_engine(&self) -> Option<Arc<dyn meeting::MeetingCaptureEngine>> {
         None
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn aec_dual_prefers_aec_mic_and_falls_back_to_raw_mic() {
-        let mut frame = CaptureFrame {
-            raw_mic: Arc::from([0.1_f32, 0.2]),
-            raw_speaker: Arc::from([0.3_f32, 0.4]),
-            aec_mic: Some(Arc::from([0.9_f32, 1.0])),
-        };
-
-        let (aec_mic, aec_speaker) = frame.aec_dual();
-        assert_eq!(&*aec_mic, &[0.9, 1.0]);
-        assert_eq!(&*aec_speaker, &[0.3, 0.4]);
-
-        frame.aec_mic = None;
-        let (fallback_mic, fallback_speaker) = frame.aec_dual();
-        assert_eq!(&*fallback_mic, &[0.1, 0.2]);
-        assert_eq!(&*fallback_speaker, &[0.3, 0.4]);
     }
 }

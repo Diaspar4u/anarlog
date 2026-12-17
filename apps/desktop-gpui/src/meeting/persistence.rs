@@ -1,6 +1,6 @@
-use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use anlg_listener_core::LiveTranscriptDelta;
@@ -14,8 +14,6 @@ use super::store;
 const BATCH_WINDOW: Duration = Duration::from_millis(250);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 pub const FLUSH_TIMEOUT: Duration = Duration::from_secs(20);
-/// A channel whose final words trail the furthest channel's by more than this has gone quiet
-/// rather than awaiting a response; capture treats 90 s without final words as a stall.
 const CHANNEL_LAG_MS: i64 = 90_000;
 
 type FinalEnds = Arc<Mutex<BTreeMap<i32, i64>>>;
@@ -30,18 +28,50 @@ enum Command {
     Flush(oneshot::Sender<Result<()>>),
 }
 
-struct Admission {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum Phase {
+    Accepting = 0,
+    Retired = 1,
+    Drained = 2,
+}
+
+pub(super) struct Admission {
     mutex: tokio::sync::Mutex<()>,
+    phase: AtomicU8,
     #[cfg(test)]
     on_worker_lock: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
 impl Admission {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             mutex: tokio::sync::Mutex::new(()),
+            phase: AtomicU8::new(Phase::Accepting as u8),
             #[cfg(test)]
             on_worker_lock: Mutex::new(None),
+        }
+    }
+
+    pub(super) fn phase(&self) -> Phase {
+        match self.phase.load(Ordering::Acquire) {
+            0 => Phase::Accepting,
+            1 => Phase::Retired,
+            _ => Phase::Drained,
+        }
+    }
+
+    pub(super) fn advance(&self, from: Phase, to: Phase) -> bool {
+        use Phase::{Accepting, Drained, Retired};
+        match (from, to) {
+            (Accepting, Retired) | (Retired, Drained) => self
+                .phase
+                .compare_exchange(from as u8, to as u8, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok(),
+            (Accepting | Retired | Drained, Accepting | Retired | Drained) => {
+                tracing::warn!(?from, ?to, "persistence phase only moves forward");
+                false
+            }
         }
     }
 
@@ -79,10 +109,8 @@ pub struct Persistence {
     replacements: Arc<Semaphore>,
     text: Arc<Semaphore>,
     pub error: watch::Receiver<Option<ServiceError>>,
-    retired: Arc<AtomicBool>,
     admission: Arc<Admission>,
     pending_entries: Arc<AtomicUsize>,
-    drained: Arc<AtomicBool>,
     final_ends: FinalEnds,
 }
 
@@ -92,20 +120,16 @@ impl Persistence {
             .submit(move |services| async move {
                 let (sender, receiver) = mpsc::channel(16);
                 let (error, state) = watch::channel(None);
-                let retired = Arc::new(AtomicBool::new(false));
                 let admission = Arc::new(Admission::new());
                 let pending_entries = Arc::new(AtomicUsize::new(0));
-                let drained = Arc::new(AtomicBool::new(false));
                 let final_ends = FinalEnds::default();
                 tokio::spawn(run(
                     services,
                     transcript,
                     receiver,
                     error,
-                    retired.clone(),
                     admission.clone(),
                     pending_entries.clone(),
-                    drained.clone(),
                     final_ends.clone(),
                 ));
                 Ok(Self {
@@ -114,10 +138,8 @@ impl Persistence {
                     replacements: Arc::new(Semaphore::new(MAX_WORDS)),
                     text: Arc::new(Semaphore::new(MAX_TEXT)),
                     error: state,
-                    retired,
                     admission,
                     pending_entries,
-                    drained,
                     final_ends,
                 })
             })?
@@ -138,11 +160,11 @@ impl Persistence {
     }
 
     pub async fn push(&self, mut delta: LiveTranscriptDelta) -> Result<()> {
-        if self.retired.load(Ordering::Acquire) {
+        if self.admission.phase() != Phase::Accepting {
             return Err(ServiceError::Closed);
         }
         let _admission = self.admission.lock().await;
-        if self.retired.load(Ordering::Acquire) {
+        if self.admission.phase() != Phase::Accepting {
             return Err(ServiceError::Closed);
         }
         validate_delta(&delta)?;
@@ -184,11 +206,11 @@ impl Persistence {
     }
 
     pub fn try_push(&self, mut delta: LiveTranscriptDelta) -> Result<()> {
-        if self.retired.load(Ordering::Acquire) {
+        if self.admission.phase() != Phase::Accepting {
             return Err(ServiceError::Closed);
         }
         let _admission = self.admission.try_lock().map_err(|_| ServiceError::Busy)?;
-        if self.retired.load(Ordering::Acquire) {
+        if self.admission.phase() != Phase::Accepting {
             return Err(ServiceError::Closed);
         }
         validate_delta(&delta)?;
@@ -227,9 +249,6 @@ impl Persistence {
         Ok(())
     }
 
-    /// Through when every channel's speech is durably journaled (shipping's
-    /// `persisted_through_ms`, per channel): final words arrive per channel, so audio a slower
-    /// channel hasn't finalized yet stays.
     pub fn persisted_through(&self) -> i64 {
         let ends = self
             .final_ends
@@ -247,7 +266,7 @@ impl Persistence {
 
     async fn close_admission(&self) {
         let _admission = self.admission.lock().await;
-        self.retired.store(true, Ordering::Release);
+        self.admission.advance(Phase::Accepting, Phase::Retired);
     }
 
     async fn retire_with_timeout(&self, timeout: Duration) -> Result<()> {
@@ -255,11 +274,11 @@ impl Persistence {
     }
 
     pub(crate) fn close_immediately(&self) {
-        self.retired.store(true, Ordering::Release);
+        self.admission.advance(Phase::Accepting, Phase::Retired);
     }
 
     fn is_drained(&self) -> bool {
-        self.drained.load(Ordering::Acquire)
+        self.admission.phase() == Phase::Drained
     }
 
     fn needs_drain(&self) -> bool {
@@ -304,10 +323,8 @@ impl Persistence {
             receive.await.map_err(|_| ServiceError::Closed)??;
             if !self.is_drained() {
                 let _admission = self.admission.lock().await;
-                if self.retired.load(Ordering::Acquire)
-                    && self.pending_entries.load(Ordering::Acquire) == 0
-                {
-                    self.drained.store(true, Ordering::Release);
+                if self.pending_entries.load(Ordering::Acquire) == 0 {
+                    self.admission.advance(Phase::Retired, Phase::Drained);
                 }
             }
             Ok(())
@@ -354,15 +371,6 @@ struct GroupMember {
     persistence: Persistence,
 }
 
-#[derive(Default)]
-struct GroupState {
-    active: Vec<GroupMember>,
-    draining: Vec<GroupMember>,
-}
-
-/// Owned membership lease in a [`PersistenceGroup`]. Dropping the lease closes admission and
-/// frees its active-capture slot immediately so failed or aborted starts never leak capacity,
-/// while preserving any still-undrained accepted writes in the group's bounded draining set.
 pub struct PersistenceLease {
     persistence: Persistence,
     group: PersistenceGroup,
@@ -397,10 +405,8 @@ impl PersistenceLease {
                 replacements: Arc::new(Semaphore::new(MAX_WORDS)),
                 text: Arc::new(Semaphore::new(MAX_TEXT)),
                 error,
-                retired: Arc::new(AtomicBool::new(false)),
                 admission: Arc::new(Admission::new()),
                 pending_entries: Arc::new(AtomicUsize::new(0)),
-                drained: Arc::new(AtomicBool::new(false)),
                 final_ends: FinalEnds::default(),
             },
             group: PersistenceGroup::default(),
@@ -420,7 +426,8 @@ impl std::ops::Deref for PersistenceLease {
 impl Drop for PersistenceLease {
     fn drop(&mut self) {
         self.persistence.close_immediately();
-        self.group.release_lease(self.id, &self.persistence);
+        let keep = self.persistence.needs_drain();
+        self.group.settle(self.id, &self.persistence, keep);
     }
 }
 
@@ -443,19 +450,14 @@ impl PersistenceRetirer {
 
     async fn retire_inner(&self, timeout: Duration) -> Result<()> {
         let result = self.persistence.retire_with_timeout(timeout).await;
-        match &result {
-            Ok(()) if self.persistence.is_drained() => self.group.finish_retired(self.id),
-            Ok(()) | Err(_) => self
-                .group
-                .move_to_draining(self.id, self.persistence.clone()),
-        }
+        self.group.settle(self.id, &self.persistence, true);
         result
     }
 }
 
 #[derive(Clone, Default)]
 pub struct PersistenceGroup {
-    state: Arc<Mutex<GroupState>>,
+    members: Arc<Mutex<Vec<GroupMember>>>,
     next_id: Arc<AtomicU64>,
 }
 
@@ -477,53 +479,24 @@ impl PersistenceGroup {
     }
 
     pub(crate) async fn flush_all_with_timeout(&self, timeout: Duration) -> Result<()> {
-        let (active, draining) = {
-            let mut state = self.state.lock().map_err(failure)?;
-            state
-                .active
-                .retain(|member| !member.persistence.is_drained());
-            state
-                .draining
-                .retain(|member| !member.persistence.is_drained());
-            let mut seen = HashSet::new();
-            let active: Vec<GroupMember> = state
-                .active
-                .iter()
-                .filter(|member| seen.insert(member.id))
-                .cloned()
-                .collect();
-            let draining: Vec<GroupMember> = state
-                .draining
-                .iter()
-                .filter(|member| seen.insert(member.id))
-                .cloned()
-                .collect();
-            (active, draining)
-        };
-        let active_results = futures::future::join_all(
-            active
-                .into_iter()
-                .map(|member| async move { member.persistence.flush_with_timeout(timeout).await }),
-        )
-        .await;
-        let draining_results = futures::future::join_all(draining.into_iter().map(|member| {
+        let members = self.prune().clone();
+        let results = futures::future::join_all(members.into_iter().map(|member| {
             let group = self.clone();
             async move {
-                let result = member.persistence.drain_with_timeout(timeout).await;
-                if result.is_ok() && member.persistence.is_drained() {
-                    group.prune_drained();
+                let mut live = Ok(());
+                if member.persistence.admission.phase() == Phase::Accepting {
+                    live = member.persistence.flush_with_timeout(timeout).await;
+                    if member.persistence.admission.phase() == Phase::Accepting {
+                        return live;
+                    }
                 }
-                result
+                let result = member.persistence.drain_with_timeout(timeout).await;
+                drop(group.prune());
+                live.and(result)
             }
         }))
         .await;
-        let mut result = Ok(());
-        for outcome in active_results.into_iter().chain(draining_results) {
-            if let Err(error) = outcome {
-                result = Err(error);
-            }
-        }
-        result
+        results.into_iter().rfind(Result::is_err).unwrap_or(Ok(()))
     }
 
     pub async fn transcript(
@@ -531,36 +504,17 @@ impl PersistenceGroup {
         runtime: &RuntimeHandle,
         transcript: Arc<str>,
     ) -> Result<PersistenceLease> {
-        {
-            let mut state = self.state.lock().map_err(failure)?;
-            state
-                .active
-                .retain(|member| !member.persistence.is_drained());
-            state
-                .draining
-                .retain(|member| !member.persistence.is_drained());
-            if state.active.len() >= MAX_PERSISTENCE_MEMBERS
-                || state.active.len() + state.draining.len() >= MAX_DRAINING_MEMBERS
-            {
-                return Err(ServiceError::Busy);
-            }
+        if !has_room(&self.prune()) {
+            return Err(ServiceError::Busy);
         }
         let handle = Persistence::spawn(runtime, transcript).await?;
-        let mut state = self.state.lock().map_err(failure)?;
-        state
-            .active
-            .retain(|member| !member.persistence.is_drained());
-        state
-            .draining
-            .retain(|member| !member.persistence.is_drained());
-        if state.active.len() >= MAX_PERSISTENCE_MEMBERS
-            || state.active.len() + state.draining.len() >= MAX_DRAINING_MEMBERS
-        {
+        let mut members = self.prune();
+        if !has_room(&members) {
             handle.close_immediately();
             return Err(ServiceError::Busy);
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        state.active.push(GroupMember {
+        members.push(GroupMember {
             id,
             persistence: handle.clone(),
         });
@@ -571,81 +525,41 @@ impl PersistenceGroup {
         })
     }
 
-    fn finish_retired(&self, id: u64) {
-        let mut state = self
-            .state
+    fn prune(&self) -> MutexGuard<'_, Vec<GroupMember>> {
+        let mut members = self
+            .members
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        state
-            .active
-            .retain(|member| member.id != id && !member.persistence.is_drained());
-        state
-            .draining
-            .retain(|member| member.id != id && !member.persistence.is_drained());
+        members.retain(|member| !member.persistence.is_drained());
+        members
     }
 
-    fn move_to_draining(&self, id: u64, persistence: Persistence) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        state
-            .active
-            .retain(|member| member.id != id && !member.persistence.is_drained());
-        state
-            .draining
-            .retain(|member| !member.persistence.is_drained());
-        if !persistence.is_drained()
-            && !state.draining.iter().any(|member| member.id == id)
-            && state.draining.len() < MAX_DRAINING_MEMBERS
-        {
-            state.draining.push(GroupMember { id, persistence });
-        }
-    }
-
-    fn release_lease(&self, id: u64, persistence: &Persistence) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        state
-            .active
-            .retain(|member| member.id != id && !member.persistence.is_drained());
-        state
-            .draining
-            .retain(|member| !member.persistence.is_drained());
-        if persistence.needs_drain()
-            && !state.draining.iter().any(|member| member.id == id)
-            && state.draining.len() < MAX_DRAINING_MEMBERS
-        {
-            state.draining.push(GroupMember {
+    fn settle(&self, id: u64, persistence: &Persistence, keep: bool) {
+        let mut members = self.prune();
+        members.retain(|member| member.id != id);
+        if keep && !persistence.is_drained() {
+            members.push(GroupMember {
                 id,
                 persistence: persistence.clone(),
             });
         }
     }
 
-    fn prune_drained(&self) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        state
-            .draining
-            .retain(|member| !member.persistence.is_drained());
-    }
-
     #[cfg(test)]
     pub(crate) fn draining_len(&self) -> usize {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        state
-            .draining
-            .retain(|member| !member.persistence.is_drained());
-        state.draining.len()
+        self.prune()
+            .iter()
+            .filter(|member| member.persistence.admission.phase() != Phase::Accepting)
+            .count()
     }
+}
+
+fn has_room(members: &[GroupMember]) -> bool {
+    let active = members
+        .iter()
+        .filter(|member| member.persistence.admission.phase() == Phase::Accepting)
+        .count();
+    active < MAX_PERSISTENCE_MEMBERS && members.len() < MAX_DRAINING_MEMBERS
 }
 
 pub fn coalesce(deltas: impl IntoIterator<Item = LiveTranscriptDelta>) -> LiveTranscriptDelta {
@@ -669,16 +583,13 @@ pub fn coalesce(deltas: impl IntoIterator<Item = LiveTranscriptDelta>) -> LiveTr
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn run(
     services: Services,
     transcript: Arc<str>,
     mut receiver: mpsc::Receiver<Command>,
     errors: watch::Sender<Option<ServiceError>>,
-    retired: Arc<AtomicBool>,
     admission: Arc<Admission>,
     pending_entries: Arc<AtomicUsize>,
-    drained: Arc<AtomicBool>,
     final_ends: FinalEnds,
 ) {
     while let Some(first) = receiver.recv().await {
@@ -760,11 +671,11 @@ async fn run(
             .await;
             if let Err(error) = &result {
                 errors.send_replace(Some(error.clone()));
-            } else if retired.load(Ordering::Acquire)
+            } else if admission.phase() == Phase::Retired
                 && let Ok(_admission) = admission.try_lock_worker()
                 && pending_entries.load(Ordering::Acquire) == 0
             {
-                drained.store(true, Ordering::Release);
+                admission.advance(Phase::Retired, Phase::Drained);
             }
             let _ = reply.send(result);
         }

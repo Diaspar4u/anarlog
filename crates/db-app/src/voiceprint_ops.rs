@@ -6,8 +6,6 @@ use crate::{
     VoiceprintCandidate, VoiceprintExemplar, VoiceprintExemplarError, VoiceprintSecretRef,
 };
 
-// `isolated_mic_capture`: the recording ran with headphone output, so the direct-mic channel
-// could only carry the local user. That is the one automatic signal strong enough to confirm.
 const CONFIRMATION_SOURCES: &[&str] = &["manual_speaker_assignment", "isolated_mic_capture"];
 
 pub async fn insert_voiceprint_exemplar(
@@ -108,16 +106,6 @@ pub async fn insert_voiceprint_exemplar(
     Ok(inserted)
 }
 
-pub async fn get_active_voiceprint_exemplar(
-    pool: &SqlitePool,
-    id: &str,
-) -> Result<Option<VoiceprintExemplar>, sqlx::Error> {
-    let mut transaction = pool.begin().await?;
-    let exemplar = get_active_voiceprint_exemplar_in_transaction(&mut transaction, id).await?;
-    transaction.commit().await?;
-    Ok(exemplar)
-}
-
 async fn get_active_voiceprint_exemplar_in_transaction(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     id: &str,
@@ -160,25 +148,6 @@ pub async fn list_active_voiceprint_exemplars_for_human(
     .await
 }
 
-pub async fn tombstone_voiceprint_exemplar(
-    pool: &SqlitePool,
-    workspace_id: &str,
-    id: &str,
-) -> Result<Option<VoiceprintSecretRef>, sqlx::Error> {
-    sqlx::query_as(
-        "UPDATE voiceprint_exemplars
-         SET
-           deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
-           updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-         WHERE id = ? AND workspace_id = ? AND deleted_at IS NULL
-         RETURNING keyring_scope, keyring_key",
-    )
-    .bind(id)
-    .bind(workspace_id)
-    .fetch_optional(pool)
-    .await
-}
-
 pub async fn tombstone_voiceprint_exemplars_for_human(
     pool: &SqlitePool,
     workspace_id: &str,
@@ -211,54 +180,6 @@ pub async fn tombstone_voiceprint_exemplars_for_human(
     Ok(secret_refs)
 }
 
-// Removes exemplars a re-assignment invalidated: the spans previously bound
-// to one human are being bound to a different one.
-pub async fn tombstone_voiceprint_exemplars_for_source_speaker(
-    pool: &SqlitePool,
-    workspace_id: &str,
-    source_transcript_id: &str,
-    source_speaker_label: &str,
-    keep_human_id: &str,
-) -> Result<Vec<VoiceprintSecretRef>, sqlx::Error> {
-    let mut transaction = pool.begin().await?;
-    let secret_refs = sqlx::query_as(
-        "SELECT keyring_scope, keyring_key
-         FROM voiceprint_exemplars
-         WHERE workspace_id = ?
-           AND source_transcript_id = ?
-           AND source_speaker_label = ?
-           AND human_id <> ?
-           AND deleted_at IS NULL
-         ORDER BY created_at, id",
-    )
-    .bind(workspace_id)
-    .bind(source_transcript_id)
-    .bind(source_speaker_label)
-    .bind(keep_human_id)
-    .fetch_all(&mut *transaction)
-    .await?;
-
-    sqlx::query(
-        "UPDATE voiceprint_exemplars
-         SET
-           deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
-           updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-         WHERE workspace_id = ?
-           AND source_transcript_id = ?
-           AND source_speaker_label = ?
-           AND human_id <> ?
-           AND deleted_at IS NULL",
-    )
-    .bind(workspace_id)
-    .bind(source_transcript_id)
-    .bind(source_speaker_label)
-    .bind(keep_human_id)
-    .execute(&mut *transaction)
-    .await?;
-    transaction.commit().await?;
-    Ok(secret_refs)
-}
-
 pub async fn purge_tombstoned_voiceprint_exemplar(
     pool: &SqlitePool,
     workspace_id: &str,
@@ -282,9 +203,6 @@ pub async fn insert_voiceprint_candidate(
     validate_candidate(&candidate)?;
     let mut transaction = pool.begin().await?;
 
-    // The attachment is validated against the session rather than through
-    // transcripts.audio_attachment_id — transcript rows do not reliably carry
-    // that link today.
     let source_exists: bool = sqlx::query_scalar(
         "SELECT EXISTS(
            SELECT 1
@@ -427,10 +345,6 @@ pub async fn list_active_voiceprint_candidates_for_speaker(
     .await
 }
 
-// The caller owns the keyring move: copy the candidate secret into the
-// exemplar scope BEFORE calling this, and delete the candidate secret only
-// after this commits. That ordering means a crash can leave an orphan secret
-// but never an exemplar row without its vector.
 pub async fn promote_voiceprint_candidate(
     pool: &SqlitePool,
     promotion: PromoteVoiceprintCandidate<'_>,
@@ -469,10 +383,6 @@ pub async fn promote_voiceprint_candidate(
         return Err(VoiceprintExemplarError::HumanNotFound);
     }
 
-    // Unlike insert_voiceprint_exemplar, no audio-attachment liveness check:
-    // promotion happens from the transcript editor, possibly long after
-    // audio retention deleted the recording. The source was validated when
-    // the candidate was captured.
     sqlx::query(
         "INSERT INTO voiceprint_exemplars (
            id, workspace_id, human_id, keyring_scope, keyring_key, sync_scope,
@@ -555,20 +465,6 @@ pub async fn tombstone_expired_voiceprint_candidates(
     .await?;
     transaction.commit().await?;
     Ok(secret_refs)
-}
-
-pub async fn purge_expired_tombstoned_voiceprint_candidates(
-    pool: &SqlitePool,
-    now_iso: &str,
-) -> Result<u64, sqlx::Error> {
-    let result = sqlx::query(
-        "DELETE FROM voiceprint_candidates
-         WHERE deleted_at IS NOT NULL AND expires_at <= ?",
-    )
-    .bind(now_iso)
-    .execute(pool)
-    .await?;
-    Ok(result.rows_affected())
 }
 
 pub async fn purge_tombstoned_voiceprint_candidate(

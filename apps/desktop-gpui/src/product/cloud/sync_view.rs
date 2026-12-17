@@ -1,7 +1,3 @@
-//! `settings/sync/{index,health,log}.tsx` and `settings/general/e2ee-setup.tsx` for a Pro
-//! account: the sync switch and status, Sync now, health counters, the sync log, devices and
-//! their slots, and the recovery-key setup dialog.
-
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use chrono::{DateTime, Utc};
@@ -22,6 +18,7 @@ use super::{
 use crate::ui::a11y::Accessible;
 use crate::{
     chat::state::distance_to_now,
+    i18n,
     product::controls,
     ui::{
         input::{InputEvent, TextInput},
@@ -53,8 +50,6 @@ pub struct StatusView {
     pub detail: Option<String>,
 }
 
-/// `statusView` from `settings/sync/index.tsx`, in its order of precedence. `approval` is the
-/// verification code this device shows while another device approves it.
 pub fn status_view(
     preferred: bool,
     block: Option<&SyncBlock>,
@@ -62,10 +57,12 @@ pub fn status_view(
     status: Option<&SyncStatus>,
     syncing_now: bool,
     now: DateTime<Utc>,
+    locale: &str,
 ) -> StatusView {
-    let view = |kind, label, description: &str| StatusView {
+    let t = |msgid: &'static str| i18n::t_static(locale, msgid);
+    let view = |kind, label: &'static str, description: &str| StatusView {
         kind,
-        label,
+        label: t(label),
         description: description.to_owned(),
         detail: None,
     };
@@ -73,7 +70,7 @@ pub fn status_view(
         return view(
             StatusKind::Paused,
             "Sync paused",
-            "Changes stay on this device until you resume sync.",
+            t("Changes stay on this device until you resume sync."),
         );
     }
     if let Some(block) = block {
@@ -82,59 +79,65 @@ pub fn status_view(
                 StatusKind::Local,
                 "Connecting this device",
                 &match approval {
-                    Some(approval) if approval.confirmed => format!(
-                        "You confirmed {}. Approve this device on your other device to finish.",
-                        grouped(&approval.code)
+                    Some(approval) if approval.confirmed => i18n::tf_for(
+                        locale,
+                        "You confirmed {0}. Approve this device on your other device to finish.",
+                        &[("0", &grouped(&approval.code))],
                     ),
-                    Some(approval) => format!(
-                        "Check that your other device shows {}, then approve it there.",
-                        grouped(&approval.code)
+                    Some(approval) => i18n::tf_for(
+                        locale,
+                        "Check that your other device shows {0}, then approve it there.",
+                        &[("0", &grouped(&approval.code))],
                     ),
-                    None => "Waiting for approval on a device that's already syncing.".into(),
+                    None => t("Waiting for approval on a device that's already syncing.").into(),
                 },
             ),
             SyncBlock::ApprovalDenied => view(
                 StatusKind::Error,
                 "Approval denied",
-                "Your other device denied this request.",
+                t("Your other device denied this request."),
             ),
             SyncBlock::ApprovalInterrupted => view(
                 StatusKind::Error,
                 "Approval was interrupted",
-                "Try again to get a new code.",
+                t("Try again to get a new code."),
             ),
             SyncBlock::ApprovalCancelled => view(
                 StatusKind::Local,
                 "Approval cancelled",
-                "Try again to get a new code.",
+                t("Try again to get a new code."),
             ),
             SyncBlock::DeviceLimit => view(
                 StatusKind::Error,
                 "Device limit reached",
-                "Disconnect another device below. This device will continue automatically.",
+                t("Disconnect another device below. This device will continue automatically."),
             ),
             SyncBlock::UpdateRequired => view(
                 StatusKind::Error,
                 "Update Anarlog to keep syncing",
-                "This version can no longer sync. Your notes stay on this device, and changes made here will sync after you update.",
+                t(
+                    "This version can no longer sync. Your notes stay on this device, and changes made here will sync after you update.",
+                ),
             ),
             SyncBlock::ActivationFailed(detail) => StatusView {
                 detail: Some(detail.clone()),
                 ..view(
                     StatusKind::Error,
                     "Sync needs attention",
-                    "Anarlog could not start cloud sync on this device. It will keep retrying.",
+                    t("Anarlog could not start cloud sync on this device. It will keep retrying."),
                 )
             },
             SyncBlock::SetupRequired => view(
                 StatusKind::Error,
                 "Sync needs attention",
-                "Set up your recovery key to start encrypted cloud sync.",
+                t("Set up your recovery key to start encrypted cloud sync."),
             ),
             SyncBlock::KeychainAccess => view(
                 StatusKind::Error,
                 "Sync needs attention",
-                "macOS could not access your recovery key. Repair Keychain access, then resume sync.",
+                t(
+                    "macOS could not access your recovery key. Repair Keychain access, then resume sync.",
+                ),
             ),
         };
     }
@@ -142,28 +145,28 @@ pub fn status_view(
         return view(
             StatusKind::Error,
             "Sync status unavailable",
-            "Your notes remain available locally. Try again in a moment.",
+            t("Your notes remain available locally. Try again in a moment."),
         );
     };
     if status.consecutive_failures > 0 {
         return view(
             StatusKind::Error,
             "Sync needs attention",
-            "Anarlog will keep retrying.",
+            t("Anarlog will keep retrying."),
         );
     }
     if status.activity_paused {
         return view(
             StatusKind::Local,
             "Saved locally",
-            "Cloud sync resumes when the current activity finishes.",
+            t("Cloud sync resumes when the current activity finishes."),
         );
     }
     if !status.configured || !status.running {
         return view(
             StatusKind::Syncing,
             "Connecting...",
-            "Setting up encrypted cloud sync.",
+            t("Setting up encrypted cloud sync."),
         );
     }
     match status.last_sync_at_ms {
@@ -172,18 +175,21 @@ pub fn status_view(
             view(
                 StatusKind::Synced,
                 "Synced",
-                &format!("Last synced {}", distance_to_now(at, now)),
+                &i18n::tf_for(
+                    locale,
+                    "Last synced {0}",
+                    &[("0", &distance_to_now(at, now))],
+                ),
             )
         }
         _ => view(
             StatusKind::Syncing,
             "Syncing...",
-            "Sending and receiving your latest changes.",
+            t("Sending and receiving your latest changes."),
         ),
     }
 }
 
-/// "042917" as "042 917".
 pub(super) fn grouped(code: &str) -> String {
     match (code.get(..3), code.get(3..)) {
         (Some(head), Some(tail)) => format!("{head} {tail}"),
@@ -252,7 +258,6 @@ impl Devices {
         })
     }
 
-    /// Devices and pending enrollments both keep a fingerprint entry.
     fn used(&self) -> usize {
         self.devices
             .iter()
@@ -300,7 +305,6 @@ pub struct SyncView {
     state: Load<SyncState>,
     devices: Load<Devices>,
     pending: Option<(Pending, Option<Arc<str>>)>,
-    /// The last switch or Sync now failure (`mutationError`).
     error: Option<String>,
     keychain_error: bool,
     repair_error: Option<String>,
@@ -320,8 +324,6 @@ impl SyncView {
                 cx.background_executor().timer(DEVICE_POLL).await;
                 ticks += 1;
                 let alive = this.update(cx, |this, cx| {
-                    // Status refreshes every 10 s, or every 5 s while this device waits for
-                    // approval; devices every 5 s while one is pending.
                     let approval = this
                         .state()
                         .and_then(|state| state.block.as_ref())
@@ -418,7 +420,6 @@ impl SyncView {
         self.state.as_ref().and_then(|state| state.as_ref().ok())
     }
 
-    /// Runs a sync command, then refreshes the status and devices.
     fn run(
         &mut self,
         pending: Pending,
@@ -458,7 +459,6 @@ impl SyncView {
             None,
             SyncCommand::SetEnabled(enabled),
             move |this, result, cx| match result {
-                // Enabling without a recovery key opens the setup dialog.
                 Ok(_) if enabled => {
                     this.open_setup_when_required(cx);
                 }
@@ -499,7 +499,6 @@ impl SyncView {
         );
     }
 
-    /// Opens the setup dialog once the refreshed state reports a missing recovery key.
     fn open_setup_when_required(&mut self, cx: &mut Context<Self>) {
         let state = self.calls.sync_state();
         cx.spawn(async move |this, cx| {
@@ -575,11 +574,9 @@ impl SyncView {
                 match result {
                     Ok(Some(key)) => setup.key = Some(key),
                     Ok(None) if ready => {
-                        // `onReady`: close, then turn sync on.
                         this.setup = None;
                         this.set_enabled(true, cx);
                     }
-                    // The Sync page shows the code; sync turns on once the approval completes.
                     Ok(None) if approval => {
                         this.setup = None;
                         this.load_state(cx);
@@ -609,7 +606,6 @@ impl SyncView {
         self.setup_command(SyncCommand::UseRecoveryKey(key), cx);
     }
 
-    /// Copies the key and clears the clipboard after 60 s if it still holds it.
     fn copy_key(&mut self, cx: &mut Context<Self>) {
         let Some(key) = self.setup.as_ref().and_then(|setup| setup.key.clone()) else {
             return;
@@ -630,7 +626,6 @@ impl SyncView {
         .detach();
     }
 
-    /// Confirms or cancels this device's approval, or asks for a new one.
     fn approval(&mut self, command: SyncCommand, cx: &mut Context<Self>) {
         self.error = None;
         self.run(
@@ -739,7 +734,6 @@ fn valid_device_name(name: &str) -> bool {
     !name.is_empty() && name.len() <= 128
 }
 
-/// `amber-500`; the design tokens have no amber.
 fn amber() -> gpui::Hsla {
     rgb(0xf59e0b).into()
 }
@@ -778,6 +772,7 @@ impl SyncView {
             status,
             syncing_now,
             Utc::now(),
+            i18n::current_locale(cx),
         );
         let icon = match view.kind {
             StatusKind::Syncing => {
@@ -793,7 +788,8 @@ impl SyncView {
         };
         let switch_checked = preferred && block != Some(&SyncBlock::SetupRequired);
         let toggling = matches!(self.pending, Some((Pending::Toggle(_), _)));
-        let switch_enabled = !toggling && state.is_some();
+        let managed = state.is_some_and(|state| state.managed);
+        let switch_enabled = !toggling && state.is_some() && !managed;
         let keychain = block == Some(&SyncBlock::KeychainAccess) || self.keychain_error;
         let sync_now_enabled = preferred
             && block.is_none()
@@ -818,7 +814,7 @@ impl SyncView {
                                variant: Variant,
                                command: SyncCommand,
                                cx: &mut Context<Self>| {
-            button(id, label, variant, true, None, idle, colors).when(idle, |view| {
+            button(id, i18n::t(label, cx), variant, true, None, idle, colors).when(idle, |view| {
                 view.on_click(cx.listener(move |this, _, _, cx| this.approval(command.clone(), cx)))
             })
         };
@@ -864,6 +860,19 @@ impl SyncView {
                                             .text_color(colors.muted_foreground)
                                             .child(view.description.clone()),
                                     )
+                                    .when(managed, |view| {
+                                        view.child(
+                                            controls::lock_note(
+                                                "lock:cloud-sync",
+                                                crate::i18n::t_resolved(
+                                                    "Set by your IT administrator",
+                                                    cx,
+                                                ),
+                                                colors,
+                                            )
+                                            .mt_1(),
+                                        )
+                                    })
                                     .children(view.detail.clone().map(|detail| {
                                         div()
                                             .mt_1()
@@ -926,7 +935,7 @@ impl SyncView {
                                                 .child(
                                                     button(
                                                         "use-recovery-key",
-                                                        "Use recovery key instead",
+                                                        i18n::t("Use recovery key instead", cx),
                                                         Variant::Outline,
                                                         true,
                                                         None,
@@ -951,7 +960,7 @@ impl SyncView {
                                 this.set_enabled(!switch_checked, cx)
                             }),
                         )
-                        .aria_label("Cloud sync"),
+                        .aria_label(i18n::t("Cloud sync", cx)),
                     ),
             )
             .children(
@@ -970,7 +979,7 @@ impl SyncView {
                         .child(
                             button(
                                 "repair-keychain",
-                                "Repair Keychain Access",
+                                i18n::t("Repair Keychain Access", cx),
                                 Variant::Outline,
                                 true,
                                 pending.then_some("product/LoaderCircleIcon.svg"),
@@ -995,13 +1004,13 @@ impl SyncView {
                     .justify_between()
                     .gap_4()
                     .child(small_text(
-                        "Keep notes current automatically.",
+                        i18n::t("Keep notes current automatically.", cx),
                         colors.muted_foreground,
                     ))
                     .child(
                         button(
                             "sync-now",
-                            "Sync now",
+                            i18n::t("Sync now", cx),
                             Variant::Outline,
                             true,
                             Some("product/RefreshIcon.svg"),
@@ -1050,7 +1059,7 @@ impl SyncView {
                         }),
                     ),
             )
-            .children(state.and_then(|state| health(state, colors)))
+            .children(state.and_then(|state| health(state, i18n::current_locale(cx), colors)))
             .child(self.log(colors, cx))
     }
 
@@ -1086,7 +1095,7 @@ impl SyncView {
                                     .text_xs()
                                     .line_height(px(16.))
                                     .font_weight(MEDIUM)
-                                    .child("Sync log"),
+                                    .child(i18n::t("Sync log", cx)),
                             )
                             .child(
                                 div()
@@ -1094,7 +1103,10 @@ impl SyncView {
                                     .text_size(px(11.))
                                     .line_height(px(16.))
                                     .text_color(colors.muted_foreground)
-                                    .child("Recent CloudSync entries from the app log."),
+                                    .child(i18n::t(
+                                        "Recent CloudSync entries from the app log.",
+                                        cx,
+                                    )),
                             ),
                     )
                     .child(
@@ -1121,7 +1133,7 @@ impl SyncView {
                             .text_center()
                             .text_xs()
                             .text_color(colors.muted_foreground)
-                            .child("No sync activity yet.")
+                            .child(i18n::t("No sync activity yet.", cx))
                             .into_any_element()
                     } else {
                         div()
@@ -1154,7 +1166,6 @@ impl SyncView {
             self.pending.as_ref() == Some(&(kind, Some(device.clone())))
         };
         let any_pending = self.pending.is_some();
-        // Only a device that syncs with the recovery key can approve another one.
         let can_review = self
             .state()
             .is_some_and(|state| state.block.is_none() && state.status.running);
@@ -1168,7 +1179,7 @@ impl SyncView {
                 div()
                     .flex()
                     .items_baseline()
-                    .child(controls::section_title("Devices"))
+                    .child(controls::section_title(i18n::t("Devices", cx)))
                     .children(loaded.map(|devices| {
                         div()
                             .ml_2()
@@ -1182,7 +1193,7 @@ impl SyncView {
                 div().flex().items_center().gap_2().child(
                     button(
                         "add-device",
-                        "Add device",
+                        i18n::t("Add device", cx),
                         Variant::Outline,
                         true,
                         Some("product/PlusIcon.svg"),
@@ -1210,7 +1221,11 @@ impl SyncView {
                         .text_sm()
                         .line_height(px(20.))
                         .font_weight(MEDIUM)
-                        .child(name.as_deref().unwrap_or("Unnamed device").to_owned()),
+                        .child(
+                            name.as_deref()
+                                .unwrap_or(i18n::t("Unnamed device", cx))
+                                .to_owned(),
+                        ),
                 )
                 .when(current, |view| {
                     view.child(
@@ -1224,7 +1239,7 @@ impl SyncView {
                             .text_xs()
                             .line_height(px(16.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("This device"),
+                            .child(i18n::t("This device", cx)),
                     )
                 })
                 .when_some(rename.filter(|_| current), |view, fingerprint| {
@@ -1255,7 +1270,7 @@ impl SyncView {
             let spinning = pending_device(Pending::Remove, &device);
             button(
                 SharedString::from(format!("disconnect-{device}")),
-                "Disconnect",
+                i18n::t("Disconnect", cx),
                 Variant::OutlineDestructive,
                 true,
                 Some(if spinning {
@@ -1297,11 +1312,14 @@ impl SyncView {
                     .items_center()
                     .justify_between()
                     .gap_3()
-                    .child(small_text("Could not load your devices.", red()))
+                    .child(small_text(
+                        i18n::t("Could not load your devices.", cx),
+                        red(),
+                    ))
                     .child(
                         button(
                             "devices-retry",
-                            "Retry",
+                            i18n::t("Retry", cx),
                             Variant::Outline,
                             true,
                             None,
@@ -1317,7 +1335,11 @@ impl SyncView {
                     let current = fingerprint.as_ref() == Some(&device.fingerprint);
                     let last_seen = device.last_seen.map_or_else(String::new, |at| {
                         let distance = distance_to_now(at, Utc::now());
-                        format!("Last seen {}", distance.trim_end_matches(" ago"))
+                        i18n::tf(
+                            "Last seen {0}",
+                            &[("0", distance.trim_end_matches(" ago"))],
+                            cx,
+                        )
                     });
                     let fp = device.fingerprint.clone();
                     rows.push(
@@ -1378,23 +1400,26 @@ impl SyncView {
                                             .text_size(px(11.))
                                             .line_height(px(16.))
                                             .text_color(colors.muted_foreground)
-                                            .child(if device.sealed {
-                                                "Connecting — waiting for this device to finish"
-                                            } else if current {
-                                                "Waiting for an existing device"
-                                            } else {
-                                                "Waiting for approval"
-                                            }),
+                                            .child(i18n::t(
+                                                if device.sealed {
+                                                    "Connecting — waiting for this device to finish"
+                                                } else if current {
+                                                    "Waiting for an existing device"
+                                                } else {
+                                                    "Waiting for approval"
+                                                },
+                                                cx,
+                                            )),
                                     ),
                             )
                             .when(!current && device.sealed, |view| {
-                                view.child(small_text("Connecting", emerald()))
+                                view.child(small_text(i18n::t("Connecting", cx), emerald()))
                             })
                             .when_some(review, |view, request| {
                                 view.child(
                                     button(
                                         SharedString::from(format!("review-{fp}")),
-                                        "Review",
+                                        i18n::t("Review", cx),
                                         Variant::Outline,
                                         true,
                                         None,
@@ -1421,7 +1446,7 @@ impl SyncView {
                             .text_xs()
                             .line_height(px(16.))
                             .text_color(colors.muted_foreground)
-                            .child("No devices registered yet.")
+                            .child(i18n::t("No devices registered yet.", cx))
                             .into_any_element(),
                     );
                 }
@@ -1458,8 +1483,11 @@ impl SyncView {
             let pending = matches!(self.pending, Some((Pending::Rename, _)));
             let valid = valid_device_name(&rename.input.read(cx).buffer.text);
             return Some(plain_dialog(
-                "Rename this device",
-                "This name is synced to your other devices signed in to this account.",
+                i18n::t("Rename this device", cx),
+                i18n::t(
+                    "This name is synced to your other devices signed in to this account.",
+                    cx,
+                ),
                 div()
                     .mt_4()
                     .child(field(&rename.input, colors).bg(colors.background))
@@ -1473,7 +1501,7 @@ impl SyncView {
                 vec![
                     button(
                         "rename-cancel",
-                        "Cancel",
+                        i18n::t("Cancel", cx),
                         Variant::Outline,
                         false,
                         None,
@@ -1489,7 +1517,7 @@ impl SyncView {
                     .into_any_element(),
                     button(
                         "rename-save",
-                        "Save",
+                        i18n::t("Save", cx),
                         Variant::Primary,
                         false,
                         pending.then_some("product/LoaderCircleIcon.svg"),
@@ -1507,15 +1535,15 @@ impl SyncView {
         }
         if self.add_device {
             return Some(plain_dialog(
-                "Add another device",
-                "Install Anarlog and sign in with this account on the new device. This device will ask you to approve it after you check that both show the same code.",
+                i18n::t("Add another device", cx),
+                i18n::t("Install Anarlog and sign in with this account on the new device. This device will ask you to approve it after you check that both show the same code.", cx),
                 div()
                     .text_xs()
                     .line_height(px(20.))
                     .text_color(colors.muted_foreground)
-                    .child("Keep your recovery key saved somewhere safe. You can still use it if another synced device is unavailable.")
+                    .child(i18n::t("Keep your recovery key saved somewhere safe. You can still use it if another synced device is unavailable.", cx))
                     .into_any_element(),
-                vec![button("add-device-done", "Done", Variant::Primary, false, None, true, colors)
+                vec![button("add-device-done", i18n::t("Done", cx), Variant::Primary, false, None, true, colors)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.add_device = false;
                         cx.notify();
@@ -1529,7 +1557,6 @@ impl SyncView {
         Some(self.setup_dialog(setup, window, colors, cx))
     }
 
-    /// `E2eeSetupDialog`.
     fn setup_dialog(
         &self,
         setup: &Setup,
@@ -1560,7 +1587,7 @@ impl SyncView {
                         .text_xs()
                         .line_height(px(20.))
                         .text_color(colors.muted_foreground)
-                        .child("Save this key in a password manager. New devices can usually be approved from another device; this key is your fallback and will not be shown again."),
+                        .child(i18n::t("Save this key in a password manager. New devices can usually be approved from another device; this key is your fallback and will not be shown again.", cx)),
                 )
                 .child(
                     div()
@@ -1574,15 +1601,14 @@ impl SyncView {
                         .child(key.to_string()),
                 )
                 .child(
-                    pill("copy-recovery-key", "Copy recovery key", Variant::Outline, Some("product/CopyIcon.svg"), true)
+                    pill("copy-recovery-key", i18n::t("Copy recovery key", cx), Variant::Outline, Some("product/CopyIcon.svg"), true)
                         .on_click(cx.listener(|this, _, _, cx| this.copy_key(cx))),
                 )
                 .child(
-                    pill("download-recovery-key", "Download recovery key (.txt)", Variant::Outline, Some(if pending { "product/LoaderCircleIcon.svg" } else { "product/Download01Icon.svg" }), !pending)
+                    pill("download-recovery-key", i18n::t("Download recovery key (.txt)", cx), Variant::Outline, Some(if pending { "product/LoaderCircleIcon.svg" } else { "product/Download01Icon.svg" }), !pending)
                         .when(!pending, |view| {
                             view.on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(key) = this.setup.as_ref().and_then(|setup| setup.key.clone()) {
-                                    // Downloading must not turn into "I saved it"; keep the key shown.
                                     let work = this.calls.sync(SyncCommand::DownloadRecoveryKey(key));
                                     cx.spawn(async move |this, cx| {
                                         let result = work.await;
@@ -1604,7 +1630,7 @@ impl SyncView {
                         .text_size(px(11.))
                         .line_height(px(16.))
                         .text_color(colors.muted_foreground)
-                        .child("Clipboard copies clear after 60 seconds when supported."),
+                        .child(i18n::t("Clipboard copies clear after 60 seconds when supported.", cx)),
                 )
         } else if setup.mode == SetupMode::Import {
             div()
@@ -1616,7 +1642,7 @@ impl SyncView {
                         .text_xs()
                         .line_height(px(20.))
                         .text_color(colors.muted_foreground)
-                        .child("Enter your saved recovery key when another approved device is unavailable."),
+                        .child(i18n::t("Enter your saved recovery key when another approved device is unavailable.", cx)),
                 )
                 .child(
                     field(&setup.input, colors)
@@ -1631,7 +1657,7 @@ impl SyncView {
                 .child(
                     pill(
                         "create-recovery-key",
-                        "Create a recovery key",
+                        i18n::t("Create a recovery key", cx),
                         Variant::Primary,
                         pending.then_some("product/LoaderCircleIcon.svg"),
                         !pending,
@@ -1645,7 +1671,7 @@ impl SyncView {
                 .child(
                     pill(
                         "approve-from-another-device",
-                        "Approve from another device",
+                        i18n::t("Approve from another device", cx),
                         Variant::Outline,
                         None,
                         !pending,
@@ -1659,7 +1685,7 @@ impl SyncView {
                 .child(
                     pill(
                         "use-existing-key",
-                        "Use an existing key",
+                        i18n::t("Use an existing key", cx),
                         Variant::Outline,
                         None,
                         !pending,
@@ -1677,7 +1703,7 @@ impl SyncView {
                     div().flex().justify_center().child(
                         div()
                             .id("setup-cancel")
-                            .a11y_button("Cancel")
+                            .a11y_button(i18n::t("Cancel", cx))
                             .h(px(24.))
                             .px_3()
                             .flex()
@@ -1686,7 +1712,7 @@ impl SyncView {
                             .text_color(colors.muted_foreground)
                             .cursor_pointer()
                             .hover(|style| style.text_color(colors.foreground))
-                            .child("Cancel")
+                            .child(i18n::t("Cancel", cx))
                             .on_click(cx.listener(|this, _, _, cx| this.close_setup(cx))),
                     ),
                 )
@@ -1703,7 +1729,7 @@ impl SyncView {
                 .child(
                     pill(
                         "setup-back",
-                        if importing { "Back" } else { "Cancel" },
+                        i18n::t(if importing { "Back" } else { "Cancel" }, cx),
                         Variant::Ghost,
                         None,
                         !pending,
@@ -1726,11 +1752,14 @@ impl SyncView {
                 .child(
                     pill(
                         "setup-confirm",
-                        if importing {
-                            "Unlock sync"
-                        } else {
-                            "I saved it"
-                        },
+                        i18n::t(
+                            if importing {
+                                "Unlock sync"
+                            } else {
+                                "I saved it"
+                            },
+                            cx,
+                        ),
                         Variant::Primary,
                         pending.then_some("product/LoaderCircleIcon.svg"),
                         confirm_enabled,
@@ -1782,14 +1811,14 @@ impl SyncView {
                                 .text_size(px(13.))
                                 .line_height(px(20.))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child("Protect cloud sync"),
+                                .child(i18n::t("Protect cloud sync", cx)),
                         )
                         .child(
                             div()
                                 .max_w(px(260.))
                                 .text_size(px(13.))
                                 .line_height(px(17.7))
-                                .child("Your recovery key encrypts synced notes before they leave this device. Anarlog cannot read or recover it."),
+                                .child(i18n::t("Your recovery key encrypts synced notes before they leave this device. Anarlog cannot read or recover it.", cx)),
                         ),
                 )
                 .child(
@@ -1813,40 +1842,31 @@ impl SyncView {
     }
 }
 
-/// `SyncHealthSection`: shown only when something needs attention.
-fn health(state: &SyncState, colors: &Theme) -> Option<Div> {
+fn health(state: &SyncState, locale: &'static str, colors: &Theme) -> Option<Div> {
     let health = &state.health;
-    if health.conflicted_notes == 0 && health.pending_update == 0 && health.too_large == 0 {
+    if health.pending_update == 0 && health.too_large == 0 {
         return None;
     }
-    let plural =
-        |count: u32, one: &str, many: String| if count == 1 { one.to_owned() } else { many };
+    let plural = |count: u32, one: &'static str, many: &str| {
+        if count == 1 {
+            i18n::t_static(locale, one).to_owned()
+        } else {
+            i18n::tf_for(locale, many, &[("0", &count.to_string())])
+        }
+    };
     let mut lines = Vec::new();
-    if health.conflicted_notes > 0 {
-        lines.push(plural(
-            health.conflicted_notes,
-            "1 note has a version from another device",
-            format!(
-                "{} notes have a version from another device",
-                health.conflicted_notes
-            ),
-        ));
-    }
     if health.pending_update > 0 {
         lines.push(plural(
             health.pending_update,
             "1 record is waiting for an app update",
-            format!(
-                "{} records are waiting for an app update",
-                health.pending_update
-            ),
+            "{0} records are waiting for an app update",
         ));
     }
     if health.too_large > 0 {
         lines.push(plural(
             health.too_large,
             "1 record is too large to apply",
-            format!("{} records are too large to apply", health.too_large),
+            "{0} records are too large to apply",
         ));
     }
     let amber = amber();
@@ -1881,7 +1901,7 @@ fn health(state: &SyncState, colors: &Theme) -> Option<Div> {
                                     .text_sm()
                                     .line_height(px(20.))
                                     .font_weight(MEDIUM)
-                                    .child("Sync health"),
+                                    .child(i18n::t_static(locale, "Sync health")),
                             )
                             .child(
                                 div()
@@ -1899,7 +1919,6 @@ fn health(state: &SyncState, colors: &Theme) -> Option<Div> {
     )
 }
 
-/// `Dialog` with `DialogContent className="max-w-sm"`: title, description, body and footer.
 fn plain_dialog(
     title: &'static str,
     description: &'static str,
@@ -1952,12 +1971,7 @@ fn plain_dialog(
 impl Render for SyncView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = theme(window);
-        let title = crate::i18n::t_resolved("Notes and sync", cx);
-        let page = div()
-            .flex()
-            .flex_col()
-            .gap_8()
-            .child(controls::page_title(title.text).a11y_language(title.locale));
+        let page = div().flex().flex_col().gap_8();
         if self.state.is_none() {
             return page
                 .child(
@@ -1970,10 +1984,18 @@ impl Render for SyncView {
                 )
                 .into_any_element();
         }
+        let managed = self.state().is_some_and(|state| state.managed).then(|| {
+            let text = crate::i18n::t_resolved(
+                "Some settings on this page are set by your IT administrator.",
+                cx,
+            );
+            controls::lock_banner(text.text, &colors).a11y_language(text.locale)
+        });
         let status = self.status_section(&colors, cx);
         let devices = self.devices_section(&colors, cx);
         let dialog = self.dialogs(window, &colors, cx);
-        page.child(status)
+        page.children(managed)
+            .child(status)
             .child(devices)
             .children(dialog)
             .into_any_element()
@@ -1994,9 +2016,8 @@ mod tests {
             ..SyncStatus::default()
         };
         let label = |preferred, block: Option<SyncBlock>, status: Option<&SyncStatus>, syncing| {
-            status_view(preferred, block.as_ref(), None, status, syncing, now).label
+            status_view(preferred, block.as_ref(), None, status, syncing, now, "en").label
         };
-        // A paused switch wins over any block; a block wins over the engine's status.
         assert_eq!(
             label(false, Some(SyncBlock::DeviceLimit), Some(&running), false),
             "Sync paused"
@@ -2007,7 +2028,7 @@ mod tests {
         );
         assert_eq!(label(true, None, None, false), "Sync status unavailable");
         assert_eq!(
-            status_view(true, None, None, Some(&running), false, now).description,
+            status_view(true, None, None, Some(&running), false, now, "en").description,
             "Last synced 5 minutes ago"
         );
         assert_eq!(label(true, None, Some(&running), true), "Syncing...");

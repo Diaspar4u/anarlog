@@ -1,6 +1,3 @@
-//! Periodic background cloud account refresh with bounded exponential backoff,
-//! consecutive-error deduplication, and immediate reset on sign-in or manual refresh.
-
 use std::{pin::pin, time::Duration};
 
 use desktop_runtime::ServiceError;
@@ -56,7 +53,9 @@ impl AccountRefreshState {
     }
 
     pub(crate) fn record_success(&mut self) -> RefreshOutcome {
-        self.reset();
+        self.consecutive_failures = 0;
+        self.next_delay = BASE_INTERVAL;
+        self.needs_reauth = false;
         RefreshOutcome {
             next_delay: self.next_delay,
             surface_error: None,
@@ -89,12 +88,10 @@ impl AccountRefreshState {
                 }
                 self.needs_reauth = true;
                 let message = error.to_string();
-                let surface_error = (self.last_surfaced_error.as_deref() != Some(message.as_str()))
-                    .then(|| message.clone());
-                self.last_surfaced_error = Some(message);
+                self.last_surfaced_error = Some(message.clone());
                 RefreshOutcome {
                     next_delay: self.next_delay,
-                    surface_error,
+                    surface_error: Some(message),
                 }
             }
             RefreshErrorKind::Transient => {
@@ -137,8 +134,6 @@ pub(crate) fn should_publish_account(
     }
 }
 
-/// Shipping's session-expired toast: it stays, even after its action starts sign-in, until the
-/// session renews or the account changes, because every cloud feature fails until then.
 fn show_session_expired(cloud: CloudServices, cx: &mut App) {
     let message =
         crate::i18n::t_resolved("Your session has expired. Sign in again to reconnect.", cx);
@@ -181,7 +176,6 @@ pub(super) fn watch(cloud: CloudServices, cx: &mut Context<ApplicationView>) {
         let mut run_now = true;
         let mut was_signed_in = identities.borrow().account_id.is_some();
         let mut had_failure = false;
-        // The identity generation whose session-expired toast is showing.
         let mut expired_generation = None;
         loop {
             let paused = this
@@ -206,9 +200,6 @@ pub(super) fn watch(cloud: CloudServices, cx: &mut Context<ApplicationView>) {
                     let result = cloud.refresh(false).await;
                     let identity_changed = identities.has_changed().unwrap_or(false)
                         || cloud.identity().generation != identity.generation;
-                    // Publish account claims even when CloudSync resumption fails (for example,
-                    // after Pro lapses or replica credentials return 502) so plan-gated screens
-                    // stay aligned with the renewed token.
                     let recovered = result.is_ok() && had_failure;
                     if should_publish_account(&result, identity_changed) {
                         let _ = this.update(cx, |this, cx| {
@@ -390,7 +381,6 @@ mod tests {
             );
         }
 
-        // A meaningfully different error surfaces once, then deduplicates again while staying capped.
         let offline = failed("Cloud request failed; retry when online");
         let changed = state.record_failure(&offline);
         assert_eq!(
@@ -408,7 +398,6 @@ mod tests {
             }
         );
 
-        // Success resets delay immediately to 60s and re-arms identical errors.
         assert_eq!(
             state.record_success(),
             RefreshOutcome {
@@ -420,11 +409,10 @@ mod tests {
             state.record_failure(&offline),
             RefreshOutcome {
                 next_delay: Duration::from_secs(120),
-                surface_error: Some("Cloud request failed; retry when online".into()),
+                surface_error: None,
             }
         );
 
-        // Fresh sign-in / manual refresh resets delay immediately to 60s and re-arms reporting.
         state.reset();
         assert_eq!(state.next_delay(), BASE_INTERVAL);
         assert_eq!(
@@ -437,10 +425,41 @@ mod tests {
     }
 
     #[test]
+    fn a_failure_that_recurs_between_successful_refreshes_surfaces_once() {
+        let mut state = AccountRefreshState::new();
+        let malformed = failed("Malformed cloud response");
+        assert_eq!(
+            state.record_failure(&malformed).surface_error.as_deref(),
+            Some("Malformed cloud response")
+        );
+
+        for _ in 0..5 {
+            assert_eq!(state.record_success().next_delay, BASE_INTERVAL);
+            assert_eq!(
+                state.record_failure(&malformed),
+                RefreshOutcome {
+                    next_delay: Duration::from_secs(120),
+                    surface_error: None,
+                }
+            );
+        }
+
+        state.record_success();
+        assert_eq!(
+            state.record_failure(&failed(SESSION_EXPIRED)).surface_error,
+            Some(SESSION_EXPIRED.into())
+        );
+        state.record_success();
+        assert_eq!(
+            state.record_failure(&failed(SESSION_EXPIRED)).surface_error,
+            Some(SESSION_EXPIRED.into())
+        );
+    }
+
+    #[test]
     fn background_refresh_surfaces_auth_expiry_once_and_ignores_signed_out_or_cancelled() {
         let mut state = AccountRefreshState::new();
 
-        // Signed-out and cancellation errors never surface toasts or escalate backoff.
         assert_eq!(
             state.record_failure(&failed(SIGN_IN_TO_CONTINUE)),
             RefreshOutcome {
@@ -463,7 +482,6 @@ mod tests {
             }
         );
 
-        // Session expiry surfaces once and jumps directly to the max backoff cap.
         let expired = failed(SESSION_EXPIRED);
         assert_eq!(
             state.record_failure(&expired),
@@ -473,8 +491,6 @@ mod tests {
             }
         );
 
-        // Repeated auth expiry (even via alternate expiry messages) or transient errors
-        // while needing re-auth do not re-emit toasts.
         for error in [
             expired.clone(),
             failed("Cloud request failed; retry when online"),
@@ -491,7 +507,6 @@ mod tests {
             );
         }
 
-        // Fresh sign-in / manual refresh re-arms notifications and restores the 60s interval.
         state.reset();
         assert_eq!(
             state.record_failure(&expired),
@@ -507,15 +522,12 @@ mod tests {
         assert!(should_publish_account(&Ok(()), false));
         assert!(!should_publish_account(&Ok(()), true));
 
-        // CloudSync permission rejection (e.g. lapsed Pro) and gateway 502 still publish
-        // renewed account claims for the unchanged identity.
         let lapsed_pro_sync = Err(failed("This account does not have permission"));
         let gateway_502 = Err(failed("Cloud service returned HTTP 502 Bad Gateway"));
         assert!(should_publish_account(&lapsed_pro_sync, false));
         assert!(should_publish_account(&gateway_502, false));
         assert!(!should_publish_account(&lapsed_pro_sync, true));
 
-        // Cancelled, closed, signed-out, and expired-session errors skip publication.
         assert!(!should_publish_account(
             &Err(ServiceError::Cancelled),
             false
@@ -546,7 +558,7 @@ mod tests {
         use serde_json::json;
         use wiremock::{
             Mock, MockServer, ResponseTemplate,
-            matchers::{method, path, query_param},
+            matchers::{body_json, method, path, query_param},
         };
         use zeroize::Zeroizing;
 
@@ -713,7 +725,7 @@ mod tests {
                     device_fingerprint: "fixture-device".into(),
                     device_name: "Fixture device".into(),
                 },
-                store,
+                store.clone(),
                 host,
             ))
             .unwrap();
@@ -770,10 +782,18 @@ mod tests {
         );
 
         drop(revoked);
+        let mut renewed = session(now.saturating_sub(300));
+        renewed["refresh_token"] = json!("renewed-refresh");
+        rt.block_on(store.write(
+            "expired-session:session".into(),
+            Zeroizing::new(renewed.to_string()),
+        ))
+        .unwrap();
         rt.block_on(
             Mock::given(method("POST"))
                 .and(path("/auth/v1/token"))
                 .and(query_param("grant_type", "refresh_token"))
+                .and(body_json(json!({"refresh_token": "renewed-refresh"})))
                 .respond_with(ResponseTemplate::new(200).set_body_json(session(now + 3600)))
                 .mount(&server),
         );

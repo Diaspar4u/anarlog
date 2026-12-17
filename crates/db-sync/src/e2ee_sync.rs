@@ -85,8 +85,6 @@ fn ordered_witness_workspace_ids(
     Ok(workspace_ids)
 }
 
-// Keys, witnesses, and transport are replaced together under one lock so a
-// sync operation can never observe a mixed-generation configuration.
 #[derive(Clone, Default)]
 struct E2eeRuntimeConfig {
     keys: HashMap<String, anlg_e2ee::WorkspaceKeyring>,
@@ -111,14 +109,10 @@ impl ReplicaSyncTrigger {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReplicaSyncEvent {
-    /// `duration_ms` is the time spent syncing across the trigger's passes, excluding waits
-    /// between them.
     Completed {
         trigger: ReplicaSyncTrigger,
         duration_ms: u64,
     },
-    /// `message` is the sync error text, for classifying the failure; never send it as is.
-    /// Background failures are emitted only when `first_in_streak`; manual ones always are.
     Failed {
         trigger: ReplicaSyncTrigger,
         message: String,
@@ -240,13 +234,6 @@ impl E2eeSyncHook {
             .load(std::sync::atomic::Ordering::Acquire);
         self.reconciliation_completed_epoch
             .fetch_max(requested, std::sync::atomic::Ordering::AcqRel);
-    }
-
-    pub fn clear_activities(&self) {
-        let mut activities = self.activities.write().unwrap();
-        activities.clear();
-        drop(activities);
-        self.activity_changed.notify_waiters();
     }
 
     pub fn snapshot(&self) -> HashMap<String, anlg_e2ee::WorkspaceKeyring> {
@@ -419,15 +406,6 @@ impl E2eeSyncHook {
             .flatten()
     }
 
-    pub fn witness_for_workspace(&self, workspace_id: &str) -> Option<E2eeWitnessClient> {
-        self.config
-            .read()
-            .unwrap()
-            .witnesses
-            .get(workspace_id)
-            .cloned()
-    }
-
     pub fn witnesses(&self) -> HashMap<String, E2eeWitnessClient> {
         self.config.read().unwrap().witnesses.clone()
     }
@@ -458,29 +436,6 @@ impl E2eeSyncHook {
         !self.activities.read().unwrap().is_empty()
     }
 
-    pub fn activity_epoch(&self) -> u64 {
-        self.activity_epoch
-            .load(std::sync::atomic::Ordering::Acquire)
-    }
-
-    pub fn has_activity_lease(&self, activity: &str, key: &str) -> bool {
-        self.activities
-            .read()
-            .unwrap()
-            .contains(&CloudsyncActivity {
-                activity: activity.to_string(),
-                key: key.to_string(),
-            })
-    }
-
-    pub fn has_activity(&self, activity: &str) -> bool {
-        self.activities
-            .read()
-            .unwrap()
-            .iter()
-            .any(|lease| lease.activity == activity)
-    }
-
     pub async fn wait_until_activity_resumed(&self) {
         loop {
             let resumed = self.activity_changed.notified();
@@ -503,10 +458,6 @@ impl E2eeSyncHook {
             }
             paused.await;
         }
-    }
-
-    pub fn notify_activity_changed(&self) {
-        self.activity_changed.notify_waiters();
     }
 
     fn begin_sync(&self) -> ActiveE2eeSync<'_> {
@@ -644,7 +595,6 @@ impl E2eeSyncHook {
             if hydrated_transferred {
                 transferred.store(true, std::sync::atomic::Ordering::Relaxed);
             }
-            // A partial transcript contains placeholder arrays, not edits to publish.
             if hydrated.incomplete_chunk_columns > 0 {
                 return Ok((
                     ReplicaSyncOutcome::WaitingForRemote,
@@ -807,7 +757,6 @@ impl E2eeSyncHook {
             cancellation.check()?;
             transferred |= replica_stats_transferred(&stats);
             warn_parked_records(&stats);
-            // Drain ready records before yielding stalled records to later pages or local encryption.
             if !stats.remaining_replica_changes
                 || (stats.skipped_local_changes > 0 && stats.applied_fields == 0)
             {
@@ -1092,9 +1041,6 @@ mod tests {
         assert!(!hook.reconciliation_requested());
     }
 
-    // Under the previous layout witnesses and transport lived in separate
-    // primitives, so a reader could observe a fresh witness map with a stale
-    // transport flag. One lock makes that unrepresentable.
     #[test]
     fn reconfiguration_keeps_witnesses_and_transport_coherent() {
         let hook = std::sync::Arc::new(E2eeSyncHook::default());

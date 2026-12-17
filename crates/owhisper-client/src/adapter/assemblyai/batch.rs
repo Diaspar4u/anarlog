@@ -10,7 +10,7 @@ use owhisper_interface::batch::{
 use serde::{Deserialize, Serialize};
 
 use super::AssemblyAIAdapter;
-use super::language::BATCH_LANGUAGES;
+use super::language;
 use crate::adapter::http::ensure_success;
 use crate::adapter::{
     BatchFuture, BatchSttAdapter, ClientWithMiddleware, MIXED_CAPTURE_CHANNEL,
@@ -19,11 +19,6 @@ use crate::adapter::{
 use crate::error::Error;
 use crate::polling::{PollingConfig, PollingResult, poll_until};
 
-// API
-// https://www.assemblyai.com/docs/api-reference/transcripts/submit.md
-// https://www.assemblyai.com/docs/api-reference/transcripts/get.md
-// Model & Language
-// https://www.assemblyai.com/docs/pre-recorded-audio/select-the-speech-model.md
 impl BatchSttAdapter for AssemblyAIAdapter {
     fn provider_name(&self) -> &'static str {
         "assemblyai"
@@ -32,10 +27,11 @@ impl BatchSttAdapter for AssemblyAIAdapter {
     fn is_supported_languages(
         &self,
         languages: &[anlg_language::Language],
-        _model: Option<&str>,
+        model: Option<&str>,
     ) -> bool {
-        let primary_lang = languages.first().map(|l| l.iso639().code()).unwrap_or("en");
-        BATCH_LANGUAGES.contains(&primary_lang)
+        languages.first().is_none_or(|primary| {
+            language::single_language_support_batch(primary, model).is_supported()
+        })
     }
 
     fn transcribe_file<'a, P: AsRef<Path> + Send + 'a>(
@@ -71,6 +67,7 @@ struct TranscriptRequest {
     multichannel: Option<bool>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     keyterms_prompt: Vec<String>,
+    disfluencies: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -137,29 +134,26 @@ struct Utterance {
 }
 
 impl AssemblyAIAdapter {
-    fn resolve_batch_speech_models(params: &ListenParams) -> Vec<String> {
-        match params.model.as_deref() {
-            Some("assemblyai-stt-3-7" | "assemblyai-stt-3-7-realtime") => {
-                vec!["assemblyai-stt-3-7".to_string(), "universal-2".to_string()]
-            }
-            // universal-3-pro was removed from the API on 2026-09-02; u3-rt-pro
-            // is redirected to universal-3-5-pro and rejected from late September.
-            Some(
-                "u3-rt-pro"
-                | "universal-3-pro"
-                | "universal-3-5-pro"
-                | "universal-3-5-pro-realtime"
-                // AssemblyAI's direct API serves 3.6 Pro only for streaming.
-                | "universal-3-6-pro-realtime",
-            ) => {
+    pub(super) fn resolve_batch_speech_models(model: Option<&str>) -> Vec<String> {
+        let current = || vec!["assemblyai-stt-3-7".to_string(), "universal-2".to_string()];
+        match model {
+            Some("universal-3-5-pro" | "universal-3-5-pro-realtime") => {
                 vec!["universal-3-5-pro".to_string(), "universal-2".to_string()]
             }
+            Some("universal-3-pro") => {
+                vec!["universal-3-pro".to_string(), "universal-2".to_string()]
+            }
+            Some(
+                "assemblyai-stt-3-7"
+                | "assemblyai-stt-3-7-realtime"
+                | "u3-rt-pro"
+                | "universal-3-6-pro"
+                | "universal-3-6-pro-realtime",
+            ) => current(),
             Some(m) if !m.is_empty() && !crate::providers::is_meta_model(m) => {
                 vec![m.to_string()]
             }
-            _ => {
-                vec!["universal-3-5-pro".to_string(), "universal-2".to_string()]
-            }
+            _ => current(),
         }
     }
 
@@ -234,7 +228,7 @@ impl AssemblyAIAdapter {
             None
         };
 
-        let speech_models = Self::resolve_batch_speech_models(params);
+        let speech_models = Self::resolve_batch_speech_models(params.model.as_deref());
         let speaker_options = match (
             Self::assemblyai_speaker_range_option(
                 params,
@@ -264,6 +258,7 @@ impl AssemblyAIAdapter {
             speaker_options,
             multichannel: Some(params.channels > 1),
             keyterms_prompt: params.keywords.clone(),
+            disfluencies: false,
         };
 
         let mut transcript_url = base_url.clone();
@@ -360,11 +355,6 @@ impl AssemblyAIAdapter {
                 .into_iter()
                 .map(|word| Self::convert_word(word, &mut speaker_ids, &mut next_speaker_id))
                 .collect();
-            // Channel 0 (DirectMic) renders as exactly one speaker, the local
-            // user. Keep solo recordings there, but move a mixed single-track
-            // upload with several voices to the mixed-capture channel so their
-            // speaker labels survive. Unlabeled words move too, like the Mistral
-            // adapter, so they render as unknown speech instead of the user.
             if speaker_ids.len() > 1 {
                 for word in &mut words {
                     word.channel = MIXED_CAPTURE_CHANNEL;
@@ -426,11 +416,81 @@ impl AssemblyAIAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn recorded_meetings_use_stt_3_7_without_fillers_in_zulu() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v2/upload"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "upload_url": "https://cdn.test/audio" })),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v2/transcript"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "id": "t1", "status": "queued" })),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v2/transcript/t1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "t1",
+                "status": "completed",
+                "text": "Sawubona.",
+                "words": []
+            })))
+            .mount(&server)
+            .await;
+        let languages = vec![anlg_language::ISO639::Zu.into()];
+        assert!(AssemblyAIAdapter::is_supported_languages_batch(
+            &languages, None
+        ));
+        assert!(!AssemblyAIAdapter::is_supported_languages_batch(
+            &languages,
+            Some("universal-2")
+        ));
+        let params = ListenParams {
+            languages,
+            ..Default::default()
+        };
+
+        AssemblyAIAdapter
+            .transcribe_file(
+                &crate::http_client::create_client(),
+                &server.uri(),
+                "test-key",
+                &params,
+                anlg_data::english_1::AUDIO_PATH,
+            )
+            .await
+            .unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        let create = requests
+            .iter()
+            .find(|request| request.url.path() == "/v2/transcript")
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&create.body).unwrap();
+        assert_eq!(
+            body["speech_models"],
+            serde_json::json!(["assemblyai-stt-3-7", "universal-2"])
+        );
+        assert_eq!(body["language_code"], "zu");
+        assert_eq!(body["disfluencies"], false);
+    }
 
     #[test]
     fn batch_speech_models_resolve_to_current_stack() {
-        let cases: [(Option<&str>, Vec<&str>); 9] = [
-            (None, vec!["universal-3-5-pro", "universal-2"]),
+        let cases: [(Option<&str>, Vec<&str>); 11] = [
+            (None, vec!["assemblyai-stt-3-7", "universal-2"]),
+            (Some("cloud"), vec!["assemblyai-stt-3-7", "universal-2"]),
             (
                 Some("assemblyai-stt-3-7"),
                 vec!["assemblyai-stt-3-7", "universal-2"],
@@ -439,10 +499,14 @@ mod tests {
                 Some("assemblyai-stt-3-7-realtime"),
                 vec!["assemblyai-stt-3-7", "universal-2"],
             ),
-            (Some("u3-rt-pro"), vec!["universal-3-5-pro", "universal-2"]),
+            (Some("u3-rt-pro"), vec!["assemblyai-stt-3-7", "universal-2"]),
             (
                 Some("universal-3-pro"),
-                vec!["universal-3-5-pro", "universal-2"],
+                vec!["universal-3-pro", "universal-2"],
+            ),
+            (
+                Some("universal-3-6-pro"),
+                vec!["assemblyai-stt-3-7", "universal-2"],
             ),
             (
                 Some("universal-3-5-pro"),
@@ -454,19 +518,14 @@ mod tests {
             ),
             (
                 Some("universal-3-6-pro-realtime"),
-                vec!["universal-3-5-pro", "universal-2"],
+                vec!["assemblyai-stt-3-7", "universal-2"],
             ),
             (Some("universal-2"), vec!["universal-2"]),
         ];
 
         for (model, expected) in cases {
-            let params = ListenParams {
-                model: model.map(str::to_string),
-                ..Default::default()
-            };
-
             assert_eq!(
-                AssemblyAIAdapter::resolve_batch_speech_models(&params),
+                AssemblyAIAdapter::resolve_batch_speech_models(model),
                 expected.into_iter().map(str::to_string).collect::<Vec<_>>(),
                 "model: {model:?}"
             );
@@ -539,12 +598,8 @@ mod tests {
         let words = &result.results.channels[0].alternatives[0].words;
         assert_eq!(words[0].speaker, Some(0));
         assert_eq!(words[1].speaker, Some(1));
-        // Must land on the mixed-capture channel, not channel 0 (DirectMic) —
-        // the render pipeline treats DirectMic as always exactly one speaker
-        // and collapses every diarized label back into one there.
         assert_eq!(words[0].channel, MIXED_CAPTURE_CHANNEL);
         assert_eq!(words[1].channel, MIXED_CAPTURE_CHANNEL);
-        // Unlabeled speech in a mixed recording must not render as the local user.
         assert_eq!(words[2].channel, MIXED_CAPTURE_CHANNEL);
         assert_eq!(words[2].speaker, None);
     }
@@ -573,7 +628,6 @@ mod tests {
 
         let result = AssemblyAIAdapter::convert_to_batch_response(response);
 
-        // A solo recording keeps DirectMic so it still renders as the local user.
         let words = &result.results.channels[0].alternatives[0].words;
         assert!(words.iter().all(|word| word.channel == 0));
         assert!(words.iter().all(|word| word.speaker == Some(0)));

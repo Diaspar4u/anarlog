@@ -1,4 +1,3 @@
-// Release builds run without a console; debug builds keep one for logs.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 use std::path::PathBuf;
@@ -12,13 +11,14 @@ use desktop_gpui::{
         package::{self, AppIds},
         windows::WindowIdentity,
     },
-    ui::theme::UiFonts,
+    ui::theme::{UiFonts, radius},
 };
 use desktop_runtime::{Profile, RuntimeHandle, Startup};
 use gpui::AppContext;
 use tracing_subscriber::prelude::*;
 
 fn main() -> anyhow::Result<()> {
+    desktop_gpui::startup_timing::mark("main");
     desktop_gpui::telemetry::mark_process_start();
     let (mode, urls) = match launch::parse(
         std::env::args_os().skip(1),
@@ -41,7 +41,6 @@ fn main() -> anyhow::Result<()> {
         }
         Launch::Run { mode, urls } => (mode, urls),
     };
-    // Before an update can replace it: a deb update leaves `/proc/self/exe` deleted.
     desktop_gpui::platform::windows::remember_launch(
         package::launch_executable().ok(),
         launch::relaunch_args(std::env::args_os().skip(1)),
@@ -98,7 +97,6 @@ fn main() -> anyhow::Result<()> {
         )
         .init();
     let events = NativeEvents::default();
-    // Before the runtime takes the profile, which the running instance holds.
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     let Some(instance) = desktop_gpui::platform::single_instance::claim(&storage.root, &urls, {
         let events = events.clone();
@@ -113,10 +111,6 @@ fn main() -> anyhow::Result<()> {
         desktop_gpui::platform::updater::cleanup_stale_installers();
     }
     let managed_settings = database.with_file_name("managed_settings.json");
-    // An update an earlier run downloaded but didn't install as it quit installs now, before the
-    // library opens or any window shows, and the new version starts instead. A launch that
-    // carries links opens them first; the next launch installs it. macOS hands links over only
-    // once the app runs, so there it waits for them (below).
     #[cfg(not(target_os = "macos"))]
     if urls.is_empty()
         && let Some(restart) = desktop_gpui::platform::updater::install_pending(
@@ -146,6 +140,7 @@ fn main() -> anyhow::Result<()> {
         None => Startup::default(),
     };
     let (runtime, ready) = RuntimeHandle::start_with(Profile { database }, startup)?;
+    let lock = desktop_gpui::application::lock::StartupLock::request(&runtime);
     let note_list = desktop_gpui::workspace::StartupNoteList::request(&runtime);
     let shipping_zoom = storage
         .shipping_webview()
@@ -159,13 +154,10 @@ fn main() -> anyhow::Result<()> {
     desktop_gpui::product::catalog_remote::init(storage.root.join("model-catalog"));
     let application = zoom.application().with_assets(Assets);
     events.install(&application);
-    // A `--profile` run of a channel build leaves the installed app's link handler alone.
     if let Some(channel) = storage.channel {
         desktop_gpui::platform::deeplinks::register_handler(channel);
     }
     application.run(move |cx| {
-        // AppKit delivers the links that launched the app before this runs, so here, before any
-        // window opens, a pending update installs only when none came.
         #[cfg(target_os = "macos")]
         if !events.has_links()
             && let Some(restart) = desktop_gpui::platform::updater::install_pending(
@@ -185,11 +177,13 @@ fn main() -> anyhow::Result<()> {
             cx.quit();
             return;
         }
+        desktop_gpui::telemetry::start_hang_detection(cx);
         let ids = AppIds::current();
         cx.set_app_identity(ids.app_user_model_id, ids.name);
         cx.set_global(zoom);
         cx.set_global(desktop_gpui::i18n::LocaleState::default());
         UiFonts::init(cx);
+        cx.set_corner_smoothing(radius::SMOOTHING);
         use desktop_gpui::platform::system_settings::{Installed, NativeSettings};
         match NativeSettings::for_profile(storage.channel, &login_profile) {
             Ok(native) => cx.set_global(Installed(std::sync::Arc::new(native))),
@@ -209,6 +203,7 @@ fn main() -> anyhow::Result<()> {
         for error in errors {
             tracing::warn!("{error}");
         }
+        cx.set_global(lock);
         cx.set_global(note_list);
         let result = cx.open_window(
             WindowIdentity::Main
@@ -218,7 +213,6 @@ fn main() -> anyhow::Result<()> {
                 let root =
                     cx.new(|cx| ApplicationView::new(runtime.clone(), ready, storage, window, cx));
                 let root_weak = root.downgrade();
-                // Like shipping, closing the main window hides it; the app keeps running.
                 window.on_window_should_close(cx, move |window, cx| {
                     let _ = root_weak.update(cx, |root, cx| root.close_main(window, cx));
                     false
@@ -228,8 +222,17 @@ fn main() -> anyhow::Result<()> {
         );
         match result {
             Ok(main) => {
+                desktop_gpui::startup_timing::mark("window_opened");
+                events.route_quits(cx, move |cx| {
+                    let _ = main.update(cx, |view, window, cx| {
+                        view.native_event(
+                            desktop_gpui::native_events::NativeEvent::Quit,
+                            window,
+                            cx,
+                        )
+                    });
+                });
                 let mut dock = desktop_gpui::platform::dock::DockIndicator::default();
-                // The tray also follows the app lock at once instead of on the next tick.
                 let (lock_changed, mut lock_changes) = futures::channel::mpsc::unbounded();
                 let mut gated = None;
                 cx.observe_global::<desktop_gpui::application::lock::AppLock>(move |cx| {
@@ -291,12 +294,14 @@ fn main() -> anyhow::Result<()> {
             }
             Err(error) => {
                 tracing::error!(%error, "native window could not open");
+                std::thread::spawn(|| {
+                    desktop_gpui::telemetry::close_sentry(std::time::Duration::from_secs(2))
+                });
                 cx.quit();
             }
         }
         cx.activate(true);
     });
-    // The replacement serves this profile's launches next.
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     drop(instance);
     #[cfg(target_os = "windows")]

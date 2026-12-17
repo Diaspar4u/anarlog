@@ -1,9 +1,3 @@
-//! System-wide dictation, ported from shipping's `apps/desktop/src/dictation`: while dictation
-//! is enabled for a Pro account and no meeting is recording, the global shortcut records the
-//! microphone, transcribes it with the selected provider (plus dictionary terms) and inserts
-//! the text into the field that was focused when it started. The floating panel shows the
-//! level, the live preview and Done; Escape cancels.
-
 pub mod controller;
 pub mod insertion;
 pub mod overlay;
@@ -13,19 +7,22 @@ pub mod shortcut;
 pub(crate) mod transcribe;
 mod window;
 
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use anlg_audio::AudioProvider;
 use desktop_runtime::{CancellationToken, Result, RuntimeHandle, ServiceError};
 use futures::{StreamExt, channel::mpsc::UnboundedReceiver, future::BoxFuture};
 use gpui::{
-    App, AppContext, Context, Entity, EventEmitter, Global, SharedString, Subscription, Task,
-    WindowHandle,
+    AnyWindowHandle, App, AppContext, Context, Entity, EventEmitter, Global, SharedString,
+    Subscription, Task, WeakFocusHandle, WindowHandle,
 };
 
 use crate::{
     meeting::config::ProviderServices, meeting::live::LiveState,
-    platform::shortcuts::PortalBindingOutcome, product::settings,
+    platform::shortcuts::PortalBindingOutcome, product::settings, ui::input::TypeDictation,
 };
 use controller::{Controller, Effect, MAX_RECORDING, Phase};
 use insertion::Insertion;
@@ -35,19 +32,13 @@ use shortcut::{ConfigureOutcome, ShortcutEvent, Shortcuts};
 
 const MISSING_PORTAL_TRIGGER_ERROR: &str = "Your desktop did not assign a key for the dictation shortcut. Retry setup and approve it in the system prompt.";
 
-/// What the Dictation settings page reads, and its requests (shipping's `useDictationStatus`).
 #[derive(Default)]
 pub struct DictationStatus {
     pub phase: Phase,
-    /// The shortcut is registered and waiting for a press.
     pub ready: bool,
-    /// The trigger actually assigned by the Wayland portal, when confirmed asynchronously.
     pub assigned_shortcut: Option<SharedString>,
-    /// True on Wayland when the primary dictation trigger is bound but `dictation-cancel` was not
-    /// assigned by the desktop portal (the visible Cancel button remains available).
     pub cancel_shortcut_unavailable: bool,
     pub error: Option<SharedString>,
-    /// Kept in memory only until dictation is disabled or the app quits.
     pub last_transcript: SharedString,
     pub capturing_shortcut: bool,
 }
@@ -68,14 +59,12 @@ impl DictationStatus {
             .map(|global| global.0.clone())
     }
 
-    /// Makes a fresh status the one dictation and the settings page share.
     pub fn install(cx: &mut App) -> Entity<Self> {
         let status = cx.new(|_| Self::default());
         cx.set_global(StatusGlobal(status.clone()));
         status
     }
 
-    /// The shortcut recorder pauses dictation while it listens for keys.
     pub fn set_capturing_shortcut(&mut self, capturing: bool, cx: &mut Context<Self>) {
         if self.capturing_shortcut != capturing {
             self.capturing_shortcut = capturing;
@@ -83,7 +72,6 @@ impl DictationStatus {
         }
     }
 
-    /// Registers the shortcut again after a setup error.
     pub fn retry(&mut self, cx: &mut Context<Self>) {
         cx.emit(StatusRequest::Retry);
     }
@@ -93,10 +81,8 @@ impl DictationStatus {
     }
 }
 
-/// A dictation error the application shows as a toast.
 pub struct DictationFailed(pub SharedString);
 
-/// Shipping's `DictationLifecycle` condition for listening to the shortcut.
 pub fn armed(pro: bool, enabled: bool, meeting: bool, capturing_shortcut: bool) -> bool {
     pro && enabled && !meeting && !capturing_shortcut
 }
@@ -120,8 +106,6 @@ type OverlayOpener = Box<
 struct Services {
     runtime: tokio::runtime::Runtime,
     recorder: Arc<Recorder>,
-    /// In-flight microphone releases (from abandoned dictation runs, `finish()` stops, or dropped
-    /// chat recordings); the next capture waits for them so the device is never contended.
     releasing: Arc<tokio::sync::watch::Sender<usize>>,
     audio: Arc<dyn AudioProvider>,
     insertion: Arc<dyn Insertion>,
@@ -199,9 +183,6 @@ enum BindingState {
     Failed,
 }
 
-/// Whether dictation is currently enabled for a Pro account, fenced by a monotonic epoch that
-/// increments whenever dictation is disabled or Pro expires so late completions from prior epochs
-/// cannot write `last_transcript` or paste output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DictationAccess {
     Disabled { next_epoch: u64 },
@@ -264,8 +245,18 @@ enum OverlayState {
     },
 }
 
+#[derive(Clone)]
+enum Target {
+    Platform(String),
+    InApp {
+        window: AnyWindowHandle,
+        focus: WeakFocusHandle,
+        left: Arc<AtomicBool>,
+    },
+}
+
 struct Started {
-    target: String,
+    target: Target,
     request: Arc<transcribe::Request>,
     preview: bool,
 }
@@ -279,6 +270,7 @@ struct Run {
     starting: Option<tokio::sync::oneshot::Receiver<bool>>,
     _start: Task<()>,
     _updates: Task<()>,
+    _focus_watch: Option<Subscription>,
 }
 
 pub struct Dictation {
@@ -316,8 +308,6 @@ fn message(error: &ServiceError) -> SharedString {
 }
 
 impl Dictation {
-    /// Installs dictation with the platform's microphone, insertion and the shortcut handle
-    /// `native_events` registered; without one, the shortcut reports itself unavailable.
     pub fn install(runtime: RuntimeHandle, cx: &mut App) -> Result<Entity<Self>> {
         let (shortcuts, events, portal_outcomes): (Box<dyn Shortcuts>, _, _) =
             match cx.has_global::<shortcut::NativeHotkeys>() {
@@ -567,7 +557,6 @@ impl Dictation {
             && !self.controller.cancelled()
     }
 
-    /// Arms or disarms the shortcut when the account, settings or meeting state change.
     fn sync(&mut self, cx: &mut Context<Self>) {
         if self.preferences.is_none() {
             return;
@@ -885,9 +874,6 @@ impl Dictation {
         }
     }
 
-    /// Clears portal readiness and trigger gates when the primary Wayland binding is lost.
-    /// Stops an unfinished push-to-talk run whose key release can no longer arrive while
-    /// preserving hands-free and already-transcribing runs.
     fn invalidate_portal_binding(
         &mut self,
         next: BindingState,
@@ -944,7 +930,6 @@ impl Dictation {
         self.after(effect, cx);
     }
 
-    /// Escape or the settings page's Cancel while dictation remains armed.
     fn cancel(&mut self, cx: &mut Context<Self>) {
         if let Some(run) = &self.run {
             run.cancellation.cancel();
@@ -953,8 +938,6 @@ impl Dictation {
         self.after(effect, cx);
     }
 
-    /// Tears down any in-flight dictation run and synchronously resets `Controller`, `Run`,
-    /// `OverlayState`, `timer`, and `DictationStatus.phase` to `Phase::Idle` in lockstep.
     fn abort_active_run(&mut self, cx: &mut Context<Self>) {
         let phase = self.controller.phase();
         let releasing = self.controller.is_releasing();
@@ -972,7 +955,6 @@ impl Dictation {
         self.sync_phase(cx);
     }
 
-    /// The panel's Done button and the five-minute limit.
     fn finish_now(&mut self, cx: &mut Context<Self>) {
         let effect = self.controller.release(true);
         self.after(effect, cx);
@@ -988,8 +970,6 @@ impl Dictation {
         self.sync_phase(cx);
     }
 
-    /// Single synchronization point keeping `DictationStatus.phase`, shortcut cancel keys,
-    /// active run resources, and the floating overlay strictly aligned with `self.controller`.
     fn sync_phase(&mut self, cx: &mut Context<Self>) {
         let phase = self.controller.phase();
         if self.status.read(cx).phase != phase {
@@ -1033,9 +1013,17 @@ impl Dictation {
             ..Panel::default()
         };
         self.update_status(cx, |status| status.error = None);
+        let (in_app, focus_watch) = match in_app_target(cx) {
+            InApp::Other => (None, None),
+            InApp::Field(target, watch) => (Some(target), Some(watch)),
+            InApp::NoField => {
+                self.fail(&failed(NO_FIELD_ERROR), cx);
+                let effect = self.controller.started(false);
+                debug_assert!(effect.is_none());
+                return;
+            }
+        };
 
-        // Shipping waits for its panel before opening the microphone. If the overlay cannot open,
-        // abort the start immediately in the controller and never spawn capture work.
         if !self.open_overlay(panel, cx) {
             self.fail(
                 &failed("Could not open the dictation panel. Please try again."),
@@ -1082,10 +1070,17 @@ impl Dictation {
                 if cancellation.is_cancelled() {
                     return Err(ServiceError::Cancelled);
                 }
-                let insertion = services.insertion.clone();
-                let target = tokio::task::spawn_blocking(move || insertion.capture())
-                    .await
-                    .map_err(|error| failed(error.to_string()))??;
+                let target = match in_app {
+                    Some(target) => target,
+                    None => {
+                        let insertion = services.insertion.clone();
+                        Target::Platform(
+                            tokio::task::spawn_blocking(move || insertion.capture())
+                                .await
+                                .map_err(|error| failed(error.to_string()))??,
+                        )
+                    }
+                };
                 if cancellation.is_cancelled() {
                     return Err(ServiceError::Cancelled);
                 }
@@ -1159,6 +1154,7 @@ impl Dictation {
             starting: Some(start_done_rx),
             _start: start_task,
             _updates: updates_task,
+            _focus_watch: focus_watch,
         });
     }
 
@@ -1243,13 +1239,10 @@ impl Dictation {
         });
     }
 
-    /// Releases a recording that opened after its dictation was abandoned.
     fn release(&self, owner: String, cx: &mut Context<Self>) {
         self.release_when(owner, None, cx);
     }
 
-    /// Registers a `Services::releasing` fence before returning so a resumed start waits for any
-    /// in-flight `start()` / `recorder.cancel()` cleanup to finish before opening the microphone.
     fn release_when(
         &self,
         owner: String,
@@ -1396,20 +1389,34 @@ impl Dictation {
             let (inserted, completed_metrics) = match result {
                 Ok(Some((text, source, stop_to_text_ms, transcript_ms))) => {
                     let insert = this.update(cx, |this, cx| {
-                        // Only a live, non-cancelled run from the current enabled epoch may
-                        // publish `last_transcript` or paste output.
                         if !this.can_deliver_run(&run_owner, run_epoch, cx) {
                             return None;
                         }
                         this.update_status(cx, |status| {
                             status.last_transcript = text.clone().into();
                         });
-                        let insertion = this.services.insertion.clone();
-                        Some(
-                            this.services
-                                .runtime
-                                .spawn_blocking(move || insertion.insert(&target, &text)),
-                        )
+                        Some(match target {
+                            Target::Platform(target) => {
+                                let insertion = this.services.insertion.clone();
+                                this.services
+                                    .runtime
+                                    .spawn_blocking(move || insertion.insert(&target, &text))
+                            }
+                            Target::InApp {
+                                window,
+                                focus,
+                                left,
+                                ..
+                            } => {
+                                let overlay = match &this.overlay {
+                                    OverlayState::Open { window, .. } => Some((*window).into()),
+                                    OverlayState::Closed => None,
+                                };
+                                let inserted =
+                                    insert_in_app(window, &focus, &left, overlay, &text, cx);
+                                this.services.runtime.spawn(async move { inserted })
+                            }
+                        })
                     });
                     match insert {
                         Ok(Some(task)) => {
@@ -1520,7 +1527,6 @@ impl Dictation {
 }
 
 impl Dictation {
-    /// The chat composer's voice input over this recorder.
     pub fn voice(&self, providers: ProviderServices) -> crate::chat::voice::Voice {
         crate::chat::voice::Voice(Arc::new(ChatVoice {
             services: self.services.clone(),
@@ -1529,8 +1535,6 @@ impl Dictation {
     }
 }
 
-/// Shipping's chat `useDictation`: the dictation recorder under an owner of its own for each
-/// recording, transcribed in one batch by the selected provider when it stops.
 struct ChatVoice {
     services: Arc<Services>,
     providers: ProviderServices,
@@ -1600,14 +1604,11 @@ impl crate::chat::voice::VoiceInput for ChatVoice {
     }
 }
 
-/// One chat recording. Dropped before it stops, it waits for its start and then closes the
-/// microphone and deletes the audio.
 struct ChatRecording {
     services: Arc<Services>,
     providers: ProviderServices,
     owner: String,
     cancellation: CancellationToken,
-    /// The start, until the recording stops.
     opening: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -1663,6 +1664,82 @@ impl Drop for ChatRecording {
                 tracing::warn!(%error, "chat voice recording could not be released");
             }
         });
+    }
+}
+
+const NO_FIELD_ERROR: &str = "Click into a text field, then start dictation again.";
+
+enum InApp {
+    Other,
+    Field(Target, Subscription),
+    NoField,
+}
+
+fn in_app_target(cx: &mut App) -> InApp {
+    let Some(handle) = cx.active_window() else {
+        return InApp::Other;
+    };
+    let target = handle.update(cx, |_, window, cx| {
+        window.is_window_active().then(|| {
+            let focus = window
+                .focused(cx)
+                .filter(|focus| TypeDictation::send(None, focus, window, cx))?;
+            let left = Arc::new(AtomicBool::new(false));
+            let watch = window.on_focus_out(&focus, cx, {
+                let left = left.clone();
+                move |_, window, _| {
+                    if window.is_window_active() {
+                        left.store(true, Ordering::SeqCst)
+                    }
+                }
+            });
+            Some((
+                Target::InApp {
+                    window: handle,
+                    focus: focus.downgrade(),
+                    left,
+                },
+                watch,
+            ))
+        })
+    });
+    match target {
+        Ok(Some(Some((target, watch)))) => InApp::Field(target, watch),
+        Ok(Some(None)) => InApp::NoField,
+        _ => InApp::Other,
+    }
+}
+
+fn insert_in_app(
+    window: AnyWindowHandle,
+    focus: &WeakFocusHandle,
+    left: &AtomicBool,
+    overlay: Option<AnyWindowHandle>,
+    text: &str,
+    cx: &mut App,
+) -> Result<()> {
+    insertion::validate(text)?;
+    let typed = window.update(cx, |_, window, cx| {
+        let active = window.is_window_active()
+            || overlay.is_some_and(|overlay| cx.active_window() == Some(overlay));
+        let focus = focus
+            .upgrade()
+            .filter(|focus| !left.load(Ordering::SeqCst) && active && focus.is_focused(window))?;
+        Some(TypeDictation::send(
+            Some(text.to_owned()),
+            &focus,
+            window,
+            cx,
+        ))
+    });
+    match typed {
+        Ok(Some(true)) => Ok(()),
+        Ok(Some(false)) => Err(failed(
+            "This field can't take dictation right now. Copy your last dictation from Settings > Dictation.",
+        )),
+        _ => Err(failed(
+            "The focused field changed. Copy your last dictation from Settings > Dictation.",
+        )),
     }
 }
 
@@ -1739,10 +1816,8 @@ mod tests {
         };
         let default_microphone =
             || -> BoxFuture<'static, Result<Option<String>>> { Box::pin(async { Ok(None) }) };
-        // Closed while its microphone opens, like a note window shut mid-start.
         let (recording, _) = voice.record(default_microphone());
         drop(recording);
-        // Closed while recording; the next one waits for the microphone instead of failing.
         let (recording, started) = voice.record(default_microphone());
         futures::executor::block_on(started).unwrap();
         drop(recording);
@@ -1877,8 +1952,6 @@ mod tests {
             );
             DictationStatus::install(cx)
         });
-        // Persist dictation_enabled + Control+Alt+Space so `watch_preferences` arms dictation
-        // through the real runtime pipeline, staying pending until the portal confirms.
         let initial = futures::executor::block_on(async {
             let watch = settings::watch(&runtime).unwrap().receive().await.unwrap();
             let snapshot = settings::decode(&watch.snapshots.borrow().rows).unwrap();
@@ -1936,7 +2009,6 @@ mod tests {
             assert_eq!(status.error, None);
         });
 
-        // Portal responds with only `record` bound -> dictation surfaces error, still not ready.
         outcome_tx
             .unbounded_send(PortalBindingOutcome::Bound {
                 request_id: 1,
@@ -1953,9 +2025,6 @@ mod tests {
             assert_eq!(status.assigned_shortcut, None);
         });
 
-        // User clicks Retry -> portal confirms primary trigger WITHOUT `dictation-cancel`:
-        // dictation becomes usable while surfacing cancel shortcut unavailability and keeping
-        // keyboard cancellation disabled.
         status.update(cx, |status, cx| status.retry(cx));
         cx.run_until_parked();
         let binding_id = shortcut::portal_dictation_id("Control+Alt+Space").unwrap();
@@ -1980,7 +2049,6 @@ mod tests {
         });
         assert_eq!(spy.cancel_confirmed.lock().unwrap().last(), Some(&false));
 
-        // Portal later binds `dictation-cancel` via ShortcutsChanged -> cancel becomes available.
         outcome_tx
             .unbounded_send(PortalBindingOutcome::Changed {
                 shortcuts: vec![
@@ -2002,8 +2070,6 @@ mod tests {
         });
         assert_eq!(spy.cancel_confirmed.lock().unwrap().last(), Some(&true));
 
-        // Portal removes `dictation-cancel` while keeping dictation trigger -> stays usable without
-        // keyboard cancel.
         outcome_tx
             .unbounded_send(PortalBindingOutcome::Changed {
                 shortcuts: vec![BoundShortcut {
@@ -2019,7 +2085,6 @@ mod tests {
         });
         assert_eq!(spy.cancel_confirmed.lock().unwrap().last(), Some(&false));
 
-        // Temporary disarm (capturing shortcut / meeting) must NOT call configure(None).
         let calls_before = spy.configure_calls.lock().unwrap().len();
         status.update(cx, |status, cx| status.set_capturing_shortcut(true, cx));
         cx.run_until_parked();
@@ -2033,7 +2098,6 @@ mod tests {
             "temporary disarm must keep approved Wayland portal bindings"
         );
 
-        // A declined peer update that keeps the shared session open leaves dictation ready.
         outcome_tx
             .unbounded_send(PortalBindingOutcome::Declined {
                 request_id: 9,
@@ -2047,8 +2111,6 @@ mod tests {
             assert_eq!(status.error, None);
         });
 
-        // A declined peer removal that had to close the shared session invalidates dictation
-        // with an explicit setup error and recovers when the user clicks Retry setup.
         outcome_tx
             .unbounded_send(PortalBindingOutcome::Declined {
                 request_id: 10,
@@ -2236,7 +2298,6 @@ mod tests {
             assert!(status.error.is_some());
         });
 
-        // Suspending and resuming retries registration once and still settles if it fails again.
         status.update(cx, |status, cx| status.set_capturing_shortcut(true, cx));
         cx.run_until_parked();
         status.update(cx, |status, cx| status.set_capturing_shortcut(false, cx));
@@ -2247,7 +2308,6 @@ mod tests {
             assert!(status.error.is_some());
         });
 
-        // Once the other app releases the key, resuming succeeds on the next attempt.
         spy.should_fail.store(false, Ordering::SeqCst);
         status.update(cx, |status, cx| status.set_capturing_shortcut(true, cx));
         cx.run_until_parked();
@@ -2434,7 +2494,6 @@ mod tests {
             status.read_with(cx, |status, _| status.ready)
         });
 
-        // Overlay open fails: controller and status stay Idle, no capture or recorder work runs.
         dictation.update(cx, |this, cx| this.shortcut(ShortcutEvent::Pressed, cx));
         cx.run_until_parked();
         dictation.read_with(cx, |this, cx| {
@@ -2452,7 +2511,6 @@ mod tests {
         });
         assert_eq!(captures.load(Ordering::SeqCst), 0);
 
-        // Once the overlay can open again, the next shortcut press starts recording normally.
         allow_open.store(true, Ordering::SeqCst);
         dictation.update(cx, |this, cx| this.shortcut(ShortcutEvent::Pressed, cx));
         settle_until(
@@ -2660,9 +2718,6 @@ mod tests {
             status.read_with(cx, |status, _| status.ready)
         });
 
-        // 1. Suspend while Starting (mid-`Recorder::start`) resets Controller and Status in
-        // lockstep and fences an immediate resumed press behind `Services::releasing` until the
-        // abandoned microphone owner finishes cleanup.
         dictation.update(cx, |this, cx| this.shortcut(ShortcutEvent::Pressed, cx));
         captured_rx
             .recv_timeout(std::time::Duration::from_secs(5))
@@ -2687,8 +2742,6 @@ mod tests {
             status.read_with(cx, |status, _| status.ready)
         });
 
-        // Press the shortcut again BEFORE the abandoned `open_mic_capture` returns: the new run
-        // must wait on the releasing fence instead of colliding in `Recorder::start`.
         dictation.update(cx, |this, cx| this.shortcut(ShortcutEvent::Pressed, cx));
         captured_rx
             .recv_timeout(std::time::Duration::from_secs(5))
@@ -2707,7 +2760,6 @@ mod tests {
         );
         status.read_with(cx, |status, _| assert_eq!(status.error, None));
 
-        // 2. Suspend while Transcribing resets Controller and Status in lockstep.
         dictation.update(cx, |this, cx| this.shortcut(ShortcutEvent::Pressed, cx));
         futures::executor::block_on(tx1_entered_rx).unwrap();
         cx.run_until_parked();
@@ -2734,7 +2786,6 @@ mod tests {
             "fresh run after Transcribing suspend did not record",
             |cx| status.read_with(cx, |status, _| status.phase == Phase::Recording),
         );
-        // Completing the suspended run's stale transcription must not disrupt the live recording.
         let _ = tx1_release_tx.send("stale suspended transcript".into());
         cx.run_until_parked();
         dictation.read_with(cx, |this, cx| {
@@ -2743,7 +2794,6 @@ mod tests {
             assert!(status.read(cx).last_transcript.is_empty());
         });
 
-        // 3. Disarm (Pro expiry) while Transcribing resets Controller and Status in lockstep.
         dictation.update(cx, |this, cx| this.shortcut(ShortcutEvent::Pressed, cx));
         futures::executor::block_on(tx2_entered_rx).unwrap();
         cx.run_until_parked();
@@ -2777,6 +2827,257 @@ mod tests {
         });
         drop(dictation);
         futures::executor::block_on(runtime.shutdown()).unwrap();
+    }
+
+    fn dictate_into_anarlog_field(
+        cx: &mut gpui::TestAppContext,
+        field: impl FnOnce(&mut Context<crate::ui::input::TextInput>) -> crate::ui::input::TextInput
+        + 'static,
+        while_held: impl FnOnce(
+            &mut gpui::TestAppContext,
+            AnyWindowHandle,
+            &gpui::FocusHandle,
+            Option<AnyWindowHandle>,
+        ),
+    ) -> (String, Option<SharedString>, usize) {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct PlatformInsertion {
+            calls: Arc<AtomicUsize>,
+        }
+
+        impl Insertion for PlatformInsertion {
+            fn capture(&self) -> Result<String> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok("field".into())
+            }
+
+            fn insert(&self, _: &str, _: &str) -> Result<()> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        cx.executor().allow_parking();
+        cx.update(crate::ui::theme::UiFonts::init);
+        let directory = tempfile::tempdir().unwrap();
+        let (runtime, ready) = RuntimeHandle::start(desktop_runtime::Profile {
+            database: directory.path().join("library.sqlite"),
+        })
+        .unwrap();
+        futures::executor::block_on(ready.receive()).unwrap();
+        save_setting(&runtime, "dictation_enabled", serde_json::json!(true));
+        save_setting(
+            &runtime,
+            "dictation_shortcut",
+            serde_json::json!("Control+Alt+Space"),
+        );
+
+        let platform_calls = Arc::new(AtomicUsize::new(0));
+        let tokio = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let services = Arc::new(Services {
+            recorder: Arc::new(Recorder::new(tokio.handle().clone())),
+            releasing: Arc::new(tokio::sync::watch::channel(0).0),
+            runtime: tokio,
+            audio: Arc::new(anlg_audio_mock::MockAudio::new(1)),
+            insertion: Arc::new(PlatformInsertion {
+                calls: platform_calls.clone(),
+            }),
+            authorize_microphone: Arc::new(|| Ok(())),
+            transcribe: Arc::new(|_, _, _, _, _| {
+                Box::pin(async { Ok("Hello from dictation".to_owned()) })
+            }),
+        });
+
+        let status = cx.update(|cx| {
+            crate::product::account::set(pro_account(), cx);
+            cx.set_global(test_providers(runtime.clone()));
+            DictationStatus::install(cx)
+        });
+        let dictation = cx.new(|cx| {
+            Dictation::new_with_overlay(
+                runtime.clone(),
+                services,
+                Box::new(ReadyShortcuts),
+                test_overlay_opener(Arc::new(AtomicBool::new(true))),
+                None,
+                None,
+                status.clone(),
+                cx,
+            )
+        });
+        settle_until(cx, "dictation did not become ready", |cx| {
+            status.read_with(cx, |status, _| status.ready)
+        });
+
+        let field = cx.add_window(|_, cx| field(cx));
+        let input = field.root(cx).unwrap();
+        let focus = cx.read(|cx| gpui::Focusable::focus_handle(input.read(cx), cx));
+        cx.update(|cx| {
+            cx.update_window(field.into(), |_, window, cx| {
+                window.activate_window();
+                focus.focus(window, cx);
+            })
+            .unwrap()
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            cx.update_window(field.into(), |_, window, cx| window.draw(cx).clear(cx))
+                .unwrap()
+        });
+
+        dictation.update(cx, |this, cx| this.shortcut(ShortcutEvent::Pressed, cx));
+        settle_until(cx, "dictation did not reach Recording or fail", |cx| {
+            status.read_with(cx, |status, _| {
+                status.phase == Phase::Recording || status.error.is_some()
+            })
+        });
+        let overlay = dictation.read_with(cx, |this, _| match &this.overlay {
+            OverlayState::Open { window, .. } => Some((*window).into()),
+            OverlayState::Closed => None,
+        });
+        while_held(cx, field.into(), &focus, overlay);
+        cx.run_until_parked();
+        dictation.update(cx, |this, cx| this.shortcut(ShortcutEvent::Released, cx));
+        settle_until(cx, "dictation did not settle back to Idle", |cx| {
+            status.read_with(cx, |status, _| status.phase == Phase::Idle)
+        });
+
+        let typed = cx.read(|cx| input.read(cx).buffer.text.clone());
+        let error = status.read_with(cx, |status, _| status.error.clone());
+        drop(dictation);
+        futures::executor::block_on(runtime.shutdown()).unwrap();
+        (typed, error, platform_calls.load(Ordering::SeqCst))
+    }
+
+    #[gpui::test]
+    fn dictating_into_a_focused_anarlog_field_types_there_without_the_platform_capture(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (typed, error, platform_calls) = dictate_into_anarlog_field(
+            cx,
+            |cx| crate::ui::input::TextInput::new("", cx),
+            |_, _, _, _| {},
+        );
+        assert_eq!(typed, "Hello from dictation");
+        assert_eq!(error, None);
+        assert_eq!(platform_calls, 0);
+    }
+
+    #[gpui::test]
+    fn a_focused_secret_anarlog_field_is_never_dictated_into(cx: &mut gpui::TestAppContext) {
+        let (typed, error, platform_calls) = dictate_into_anarlog_field(
+            cx,
+            |cx| crate::ui::input::TextInput::new("", cx).secret(),
+            |_, _, _, _| {},
+        );
+        assert_eq!(typed, "");
+        assert_eq!(error.as_deref(), Some(NO_FIELD_ERROR));
+        assert_eq!(platform_calls, 0);
+    }
+
+    #[gpui::test]
+    fn a_field_focus_left_during_dictation_is_not_typed_into_when_it_comes_back(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (typed, error, _) = dictate_into_anarlog_field(
+            cx,
+            |cx| crate::ui::input::TextInput::new("", cx),
+            |cx, window, focus, _| {
+                cx.update(|cx| {
+                    cx.update_window(window, |_, window, cx| window.blur(cx))
+                        .unwrap()
+                });
+                cx.run_until_parked();
+                cx.update(|cx| {
+                    cx.update_window(window, |_, window, cx| focus.focus(window, cx))
+                        .unwrap()
+                });
+            },
+        );
+        assert_eq!(typed, "");
+        assert!(error.is_some_and(|error| error.contains("focused field changed")));
+    }
+
+    #[gpui::test]
+    fn a_field_whose_window_was_inactive_for_a_while_during_dictation_is_still_typed_into(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (typed, error, _) = dictate_into_anarlog_field(
+            cx,
+            |cx| crate::ui::input::TextInput::new("", cx),
+            |cx, window, _, _| {
+                let other = cx.add_window(|_, cx| crate::ui::input::TextInput::new("", cx));
+                cx.update(|cx| {
+                    cx.update_window(other.into(), |_, window, _| window.activate_window())
+                        .unwrap()
+                });
+                cx.run_until_parked();
+                cx.update(|cx| {
+                    cx.update_window(window, |_, window, _| window.activate_window())
+                        .unwrap()
+                });
+            },
+        );
+        assert_eq!(error, None);
+        assert_eq!(typed, "Hello from dictation");
+    }
+
+    #[gpui::test]
+    fn a_field_is_typed_into_when_the_compositor_activates_the_dictation_panel(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (typed, error, _) = dictate_into_anarlog_field(
+            cx,
+            |cx| crate::ui::input::TextInput::new("", cx),
+            |cx, _, _, overlay| {
+                let overlay = overlay.expect("the dictation panel is open while recording");
+                cx.update(|cx| {
+                    cx.update_window(overlay, |_, window, _| window.activate_window())
+                        .unwrap()
+                });
+            },
+        );
+        assert_eq!(error, None);
+        assert_eq!(typed, "Hello from dictation");
+    }
+
+    #[gpui::test]
+    fn a_field_that_rejects_the_transcript_reports_it_was_not_typed(cx: &mut gpui::TestAppContext) {
+        let full = "x".repeat(4096);
+        let (typed, error, _) = dictate_into_anarlog_field(
+            cx,
+            {
+                let full = full.clone();
+                move |cx| {
+                    let mut input = crate::ui::input::TextInput::new("", cx);
+                    input.set_text(full, cx);
+                    input
+                }
+            },
+            |_, _, _, _| {},
+        );
+        assert_eq!(typed, full);
+        assert!(error.is_some_and(|error| error.contains("can't take dictation")));
+    }
+
+    #[gpui::test]
+    fn a_field_whose_window_stops_taking_input_during_dictation_is_not_typed_into(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (typed, error, _) = dictate_into_anarlog_field(
+            cx,
+            |cx| crate::ui::input::TextInput::new("", cx),
+            |cx, window, _, _| {
+                cx.update(|cx| crate::ui::a11y::set_window_input_blocked(window, true, cx))
+            },
+        );
+        assert_eq!(typed, "");
+        assert!(error.is_some_and(|error| error.contains("can't take dictation")));
     }
 
     #[gpui::test]
@@ -2871,8 +3172,6 @@ mod tests {
             status.read_with(cx, |status, _| status.ready)
         });
 
-        // Case 1: Pro expires after the worker produces a non-empty transcript on Tokio but before
-        // GPUI delivers it, exercising `can_deliver_run` rather than early cancellation.
         dictation.update(cx, |this, cx| this.shortcut(ShortcutEvent::Pressed, cx));
         settle_until(cx, "dictation did not reach Recording", |cx| {
             status.read_with(cx, |status, _| status.phase == Phase::Recording)
@@ -2906,8 +3205,6 @@ mod tests {
         });
         assert!(inserted.lock().unwrap().is_empty());
 
-        // Case 2: Dictation is disabled AND immediately re-enabled (advancing the epoch) before
-        // GPUI delivers the prior epoch's finished non-empty transcript.
         *next_transcript.lock().unwrap() = "pre-disable secret".into();
         cx.update(|cx| crate::product::account::set(pro_account(), cx));
         settle_until(cx, "dictation did not re-arm", |cx| {
@@ -2930,7 +3227,6 @@ mod tests {
                 .unwrap(),
             "finish worker must produce a non-empty transcript before disable/re-enable"
         );
-        // Disable then immediately re-enable dictation without letting the late finish deliver.
         let disabled_snapshot = {
             let mut snapshot =
                 dictation.read_with(cx, |this, _| (**this.preferences.as_ref().unwrap()).clone());
@@ -3122,7 +3418,6 @@ mod tests {
             status.read_with(cx, |status, _| status.ready)
         });
 
-        // Start hands-free dictation and release the key (recording continues hands-free).
         dictation.update(cx, |this, cx| this.shortcut(ShortcutEvent::Pressed, cx));
         settle_until(cx, "hands-free dictation did not reach Recording", |cx| {
             status.read_with(cx, |status, _| status.phase == Phase::Recording)
@@ -3133,8 +3428,6 @@ mod tests {
             assert_eq!(status.phase, Phase::Recording);
         });
 
-        // Declining a peer shortcut replacement that closes the shared portal session clears
-        // shortcut readiness and both trigger gates without discarding the active dictation run.
         outcome_tx
             .unbounded_send(PortalBindingOutcome::Declined {
                 request_id: 2,
@@ -3153,7 +3446,6 @@ mod tests {
         assert_eq!(spy.confirmed.lock().unwrap().last(), Some(&false));
         assert_eq!(spy.cancel_confirmed.lock().unwrap().last(), Some(&false));
 
-        // Finishing via Done completes transcription and delivers the transcript normally.
         dictation.update(cx, |this, cx| this.finish_now(cx));
         settle_until(cx, "hands-free dictation did not finish", |cx| {
             status.read_with(cx, |status, _| status.phase == Phase::Idle)
@@ -3167,16 +3459,12 @@ mod tests {
             &["hands free survived".to_owned()]
         );
 
-        // New shortcut presses remain blocked until the portal session is re-established.
         dictation.update(cx, |this, cx| this.shortcut(ShortcutEvent::Pressed, cx));
         cx.run_until_parked();
         status.read_with(cx, |status, _| {
             assert_eq!(status.phase, Phase::Idle);
         });
 
-        // Push-to-talk (using the mode captured when the run started, even if the hands-free
-        // preference is flipped mid-run) stops capturing immediately when the portal removes its
-        // primary binding instead of continuing to record past key release.
         save_setting(&runtime, "dictation_hands_free", serde_json::json!(false));
         settle_until(cx, "dictation_hands_free=false did not propagate", |cx| {
             dictation.read_with(cx, |this, _| !this.flag("dictation_hands_free"))

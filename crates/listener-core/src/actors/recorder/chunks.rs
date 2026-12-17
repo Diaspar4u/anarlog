@@ -40,8 +40,6 @@ pub struct RecoveryAudioChunk {
     pub end_ms: u64,
 }
 
-/// Encoding stays on the writer thread; encoded segments are handed to the
-/// persistence thread, which owns every audio file.
 struct Encoder {
     encoder: StereoStreamEncoder,
 }
@@ -123,10 +121,6 @@ enum PersistOp {
     Barrier(Sender<()>),
 }
 
-/// One audio file plus the bytes that are not durable yet. `unsynced` holds
-/// everything received since the last successful sync, `written` how much of it
-/// reached the file descriptor, and `dirty` that the file content cannot be
-/// trusted and has to be rewritten from memory before the next sync.
 struct TargetState {
     path: PathBuf,
     append: bool,
@@ -226,9 +220,12 @@ struct PendingChunk {
     ready: Option<PathBuf>,
 }
 
-/// Owns every audio file. Keeps encoded bytes in memory while storage is
-/// unhealthy and writes them in order once it recovers, so a slow or full disk
-/// delays saving instead of losing audio.
+#[derive(Clone, Copy)]
+enum Health {
+    Healthy { last_write: Instant },
+    Delayed { last_retry: Instant },
+}
+
 struct Persister {
     session_dir: PathBuf,
     config: PersistConfig,
@@ -236,12 +233,10 @@ struct Persister {
     aborted: Arc<OnceLock<String>>,
     archive: Option<TargetState>,
     chunks: VecDeque<PendingChunk>,
-    healthy: bool,
+    health: Health,
     disk_space: DiskSpace,
     finishing: bool,
     last_check: Option<Instant>,
-    last_write: Instant,
-    last_retry: Instant,
 }
 
 impl Persister {
@@ -260,18 +255,18 @@ impl Persister {
             aborted,
             archive,
             chunks: VecDeque::new(),
-            healthy: true,
+            health: Health::Healthy {
+                last_write: Instant::now() - WRITE_INTERVAL,
+            },
             disk_space: DiskSpace::Ample,
             finishing: false,
             last_check: None,
-            last_write: Instant::now() - WRITE_INTERVAL,
-            last_retry: Instant::now(),
         }
     }
 
     fn run(mut self, ops: Receiver<PersistOp>) -> Result<(), String> {
         loop {
-            if let Some(error) = self.abort_message().map(str::to_owned) {
+            if let Some(error) = self.aborted.get().cloned() {
                 match ops.recv_timeout(self.config.retry_interval) {
                     Ok(PersistOp::Append { bytes, .. }) => {
                         self.buffered.fetch_sub(bytes.len(), Ordering::Relaxed);
@@ -288,10 +283,9 @@ impl Persister {
                 }
                 continue;
             }
-            let timeout = if self.healthy {
-                WRITE_INTERVAL
-            } else {
-                self.config.retry_interval
+            let timeout = match self.health {
+                Health::Healthy { .. } => WRITE_INTERVAL,
+                Health::Delayed { .. } => self.config.retry_interval,
             };
             match ops.recv_timeout(timeout) {
                 Ok(PersistOp::OpenChunk { partial }) => {
@@ -318,7 +312,7 @@ impl Persister {
                 }
                 #[cfg(test)]
                 Ok(PersistOp::Barrier(reply)) => loop {
-                    if self.abort_message().is_some() {
+                    if self.aborted.get().is_some() {
                         let _ = reply.send(());
                         break;
                     }
@@ -328,7 +322,7 @@ impl Persister {
                                 let _ = reply.send(());
                                 break;
                             }
-                            Err(error) => self.handle_error(&error),
+                            Err(error) => self.record(Err(error)),
                         }
                     }
                     std::thread::sleep(self.config.retry_interval);
@@ -355,70 +349,64 @@ impl Persister {
         state.unsynced.extend_from_slice(&bytes);
     }
 
-    /// Writes and publishes what it can, and returns whether everything
-    /// received so far is on disk.
     fn pump(&mut self, force: bool) -> bool {
-        if self.abort_message().is_some() {
+        if self.aborted.get().is_some() {
             return false;
         }
-        if !self.healthy {
-            if !force && self.last_retry.elapsed() < self.config.retry_interval {
-                return false;
+        let waiting = match self.health {
+            Health::Healthy { last_write } => {
+                last_write.elapsed() < WRITE_INTERVAL && !self.has_ready_chunk()
             }
-            self.last_retry = Instant::now();
-        } else if !force && self.last_write.elapsed() < WRITE_INTERVAL && !self.has_ready_chunk() {
+            Health::Delayed { last_retry } => last_retry.elapsed() < self.config.retry_interval,
+        };
+        if !force && waiting {
             return self.persisted();
         }
-        match self.attempt() {
-            Ok(()) => {
-                self.last_write = Instant::now();
-                if !self.healthy {
-                    self.healthy = true;
-                    (self.config.on_health)(StorageHealth::Resumed);
+        let written = self.attempt();
+        let saved = written.is_ok();
+        self.record(written);
+        saved && self.persisted()
+    }
+
+    fn record(&mut self, write: std::io::Result<()>) {
+        let now = Instant::now();
+        let (health, event) = match (self.health, write) {
+            (_, Err(error))
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+                ) =>
+            {
+                self.aborted.get_or_init(|| DISK_FULL_ERROR.to_owned());
+                let mut released = self
+                    .chunks
+                    .iter()
+                    .map(|chunk| chunk.state.unsynced.len())
+                    .sum::<usize>();
+                self.chunks.clear();
+                if let Some(archive) = self.archive.take() {
+                    released += archive.unsynced.len();
                 }
-                self.persisted()
+                if released > 0 {
+                    self.buffered.fetch_sub(released, Ordering::Relaxed);
+                }
+                return;
             }
-            Err(error) => {
-                self.handle_error(&error);
-                false
-            }
+            (Health::Healthy { .. }, Ok(())) => (Health::Healthy { last_write: now }, None),
+            (Health::Delayed { .. }, Ok(())) => (
+                Health::Healthy { last_write: now },
+                Some(StorageHealth::Resumed),
+            ),
+            (Health::Healthy { .. }, Err(error)) => (
+                Health::Delayed { last_retry: now },
+                Some(StorageHealth::Delayed(error.to_string())),
+            ),
+            (Health::Delayed { .. }, Err(_)) => (Health::Delayed { last_retry: now }, None),
+        };
+        self.health = health;
+        if let Some(event) = event {
+            (self.config.on_health)(event);
         }
-    }
-
-    fn abort_message(&self) -> Option<&str> {
-        self.aborted.get().map(String::as_str)
-    }
-
-    fn handle_error(&mut self, error: &std::io::Error) {
-        if matches!(
-            error.kind(),
-            std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
-        ) {
-            self.aborted.get_or_init(|| DISK_FULL_ERROR.to_owned());
-            let mut released = self
-                .chunks
-                .iter()
-                .map(|chunk| chunk.state.unsynced.len())
-                .sum::<usize>();
-            self.chunks.clear();
-            if let Some(archive) = self.archive.take() {
-                released += archive.unsynced.len();
-            }
-            if released > 0 {
-                self.buffered.fetch_sub(released, Ordering::Relaxed);
-            }
-            self.healthy = false;
-        } else {
-            self.mark_unhealthy(error);
-        }
-    }
-
-    fn mark_unhealthy(&mut self, error: &std::io::Error) {
-        if self.healthy {
-            self.healthy = false;
-            (self.config.on_health)(StorageHealth::Delayed(error.to_string()));
-        }
-        self.last_retry = Instant::now();
     }
 
     #[cfg(test)]
@@ -466,7 +454,7 @@ impl Persister {
     }
 
     fn check(&mut self) -> std::io::Result<DiskSpace> {
-        if self.healthy
+        if matches!(self.health, Health::Healthy { .. })
             && self
                 .last_check
                 .is_some_and(|checked| checked.elapsed() < STORAGE_CHECK_INTERVAL)
@@ -486,8 +474,6 @@ impl Persister {
         Ok(disk_space)
     }
 
-    /// The archive is durable before the chunk that covers the same audio, so a
-    /// published chunk never describes audio the archive is missing.
     fn publish_front(&mut self) -> std::io::Result<()> {
         self.sync_archive()?;
         let sync = self.config.sync;
@@ -524,7 +510,7 @@ impl Persister {
     }
 
     fn persisted(&self) -> bool {
-        self.healthy
+        matches!(self.health, Health::Healthy { .. })
             && !self.has_ready_chunk()
             && self.chunks.iter().all(|chunk| chunk.state.clean())
             && self.archive.as_ref().is_none_or(TargetState::clean)
@@ -539,15 +525,12 @@ impl Persister {
     }
 
     fn finish(mut self) -> Result<(), String> {
-        if let Some(error) = self.abort_message() {
-            return Err(error.to_owned());
-        }
         self.finishing = true;
         let deadline = Instant::now() + self.config.finish_deadline;
         loop {
             self.pump(true);
-            if let Some(error) = self.abort_message() {
-                return Err(error.to_owned());
+            if let Some(error) = self.aborted.get() {
+                return Err(error.clone());
             }
             if self.saved() {
                 return Ok(());
@@ -592,11 +575,8 @@ impl ChunkedSink {
         let stop_marker = session_dir.join(DELETE_ON_STOP);
         if stop_marker.exists() {
             if preserve_existing_archive {
-                // An earlier retained recording owns the shared archive; clear any stale stop
-                // marker without unlinking the archive so startup cleanup cannot delete it.
                 std::fs::remove_file(&stop_marker)?;
             } else if retain_audio {
-                // Earlier zero-retention audio stays until its transcript is recovered.
                 if has_pending_recovery_audio(session_dir)? {
                     std::fs::remove_file(&stop_marker)?;
                 } else {
@@ -608,7 +588,6 @@ impl ChunkedSink {
             File::create(&stop_marker)?.sync_all()?;
         }
         let mut recovered_audio = false;
-        // Keep the existing interrupted-WAV recovery path for older recordings.
         if retain_audio
             && !session_dir.join("audio.mp3").exists()
             && (session_dir.join("audio.wav").exists() || session_dir.join("audio.ogg").exists())
@@ -670,8 +649,6 @@ impl ChunkedSink {
         Ok(())
     }
 
-    /// Encoded audio waits in memory until the persistence thread saves it.
-    /// Only a full buffer loses audio; flush tails at close are always kept.
     fn push(
         &self,
         target: Target,
@@ -724,7 +701,6 @@ impl ChunkedSink {
                 self.push(Target::Chunk, bytes, true)?;
             }
         }
-        // Frame-sized input and encoded output are the only in-memory audio.
         if let Some(archive) = &mut self.archive {
             let bytes = archive.encode(mic, speaker)?;
             self.push(Target::Archive, bytes, true)?;
@@ -748,9 +724,6 @@ impl ChunkedSink {
         Ok(())
     }
 
-    // A chunk is published (renamed from .part) only after it is durable. The
-    // persistence thread syncs and renames, so a slow disk never stalls
-    // encoding, and an unpublished .part is recovered at the next startup.
     fn close_chunk(&mut self) -> Result<(), ActorProcessingErr> {
         let Some(chunk) = self.chunk.take() else {
             return Ok(());
@@ -836,9 +809,6 @@ pub fn list_recovery_chunks(session_dir: &Path) -> std::io::Result<Vec<RecoveryA
     list_recovery_chunks_after(session_dir, None)
 }
 
-/// The oldest page of recovery chunks strictly after `after` (a `(capture_started_at, start_ms)`
-/// cursor), or the oldest page overall when `after` is `None`. Callers advance the cursor past
-/// entries they have examined so a full page of unreadable chunks cannot block later ones.
 pub fn list_recovery_chunks_after(
     session_dir: &Path,
     after: Option<(u64, u64)>,
@@ -879,13 +849,11 @@ pub fn list_recovery_chunks_after(
             end_ms,
             audio_start_ms,
         });
-        // Keep metadata memory bounded while scanning large recovery directories.
         if chunks.len() >= 256 {
             chunks.sort_unstable_by_key(|chunk| (chunk.capture_started_at, chunk.start_ms));
             chunks.truncate(128);
         }
     }
-    // A caller fetches only a bounded page of metadata, never the audio.
     chunks.sort_unstable_by_key(|chunk| (chunk.capture_started_at, chunk.start_ms));
     chunks.truncate(128);
     Ok(chunks)
@@ -932,15 +900,10 @@ pub fn delete_capture_audio(session_dir: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Deletes zero-retention audio only after every recovery chunk was acknowledged.
-/// Returns `false` while chunks still wait for transcription.
-/// Call only after the session's writer has stopped.
 pub fn delete_transcribed_capture_audio(session_dir: &Path) -> std::io::Result<bool> {
     delete_transcribed_capture_audio_with(session_dir, delete_capture_audio)
 }
 
-/// Variant of [`delete_transcribed_capture_audio`] that delegates the final unlink to `delete`
-/// once recovery chunks are confirmed empty.
 pub fn delete_transcribed_capture_audio_with(
     session_dir: &Path,
     delete: impl FnOnce(&Path) -> std::io::Result<()>,
@@ -953,7 +916,6 @@ pub fn delete_transcribed_capture_audio_with(
     Ok(true)
 }
 
-/// Published chunks or unfinished audio that could not be decoded yet.
 fn has_pending_recovery_audio(session_dir: &Path) -> std::io::Result<bool> {
     if !list_recovery_chunks(session_dir)?.is_empty() {
         return Ok(true);
@@ -987,8 +949,6 @@ fn partial_is_unreadable(path: &Path) -> bool {
     anlg_audio_utils::source_from_path(path).is_err()
 }
 
-// Call only before a writer starts or during application startup. Active .part
-// files must stay invisible to recovery workers until their writer closes them.
 fn recover_partial_chunks(session_dir: &Path) -> std::io::Result<()> {
     let dir = session_dir.join(RECOVERY_DIR);
     let entries = match std::fs::read_dir(&dir) {
@@ -1026,7 +986,6 @@ fn recover_partial_chunks(session_dir: &Path) -> std::io::Result<()> {
         };
         let rate = u32::from(source.sample_rate()) as u64;
         let channels = u16::from(source.channels()) as u64;
-        // Decode a stream to measure its playable tail without loading it into RAM.
         let end = audio_start.saturating_add(source.count() as u64 * 1000 / rate / channels);
         if end <= start {
             continue;
@@ -1043,9 +1002,6 @@ pub fn recover_interrupted_captures(sessions_dir: &Path) -> std::io::Result<()> 
     recover_interrupted_captures_protected(sessions_dir, &HashSet::new())
 }
 
-/// Like [`recover_interrupted_captures`], but never unlinks playback audio for session directories
-/// listed in `protected_sessions`: clears any stale `.delete-audio-on-stop` marker and recovers
-/// partial chunks instead.
 pub fn recover_interrupted_captures_protected(
     sessions_dir: &Path,
     protected_sessions: &HashSet<String>,
@@ -1129,12 +1085,17 @@ pub(crate) fn recover_interrupted_captures_except(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{
+        Condvar, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
 
     static RETAINED_SYNCS: AtomicUsize = AtomicUsize::new(0);
     static BARRIER_SYNCS: AtomicUsize = AtomicUsize::new(0);
     static OUTAGE: AtomicBool = AtomicBool::new(false);
     static FAILED_SYNCS: AtomicUsize = AtomicUsize::new(0);
+    static SYNC_GATE: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+    const HELD_SYNC: Duration = Duration::from_secs(30);
 
     fn check_ok(_: &Path) -> std::io::Result<DiskSpace> {
         Ok(DiskSpace::Ample)
@@ -1168,8 +1129,13 @@ mod tests {
         Ok(())
     }
 
-    fn slow_sync(file: &File) -> std::io::Result<()> {
-        std::thread::sleep(Duration::from_millis(500));
+    fn held_sync(file: &File) -> std::io::Result<()> {
+        let (open, opened) = &SYNC_GATE;
+        drop(
+            opened
+                .wait_timeout_while(open.lock().unwrap(), HELD_SYNC, |open| !*open)
+                .unwrap(),
+        );
         file.sync_all()
     }
 
@@ -1266,14 +1232,17 @@ mod tests {
     fn slow_chunk_sync_neither_blocks_the_writer_nor_publishes_early() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = test_config();
-        config.sync = slow_sync;
+        config.sync = held_sync;
         config.finish_deadline = Duration::from_secs(2);
         let mut sink = ChunkedSink::new(dir.path(), 123, 0, false, false, config).unwrap();
         let started = Instant::now();
         write_one_chunk(&mut sink);
-        assert!(started.elapsed() < Duration::from_millis(500));
+        assert!(started.elapsed() < HELD_SYNC);
         assert!(list_recovery_chunks(dir.path()).unwrap().is_empty());
         sink.write(&[0.1; 160], &[0.1; 160]).unwrap();
+        let (open, opened) = &SYNC_GATE;
+        *open.lock().unwrap() = true;
+        opened.notify_all();
         sink.finish().unwrap();
         let chunks = list_recovery_chunks(dir.path()).unwrap();
         assert_eq!(chunks.len(), 2);
@@ -1444,6 +1413,46 @@ mod tests {
     }
 
     #[test]
+    fn storage_delay_and_recovery_are_each_reported_once() {
+        let health = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut config = test_config();
+        let reported = Arc::clone(&health);
+        config.on_health = Arc::new(move |event| {
+            reported.lock().unwrap().push(match event {
+                StorageHealth::Delayed(_) => "Delayed",
+                StorageHealth::Resumed => "Resumed",
+                StorageHealth::DiskLow => "DiskLow",
+                StorageHealth::DiskOk => "DiskOk",
+            });
+        });
+        let aborted = Arc::new(OnceLock::new());
+        let mut persister = Persister::new(
+            PathBuf::new(),
+            false,
+            config,
+            Arc::default(),
+            Arc::clone(&aborted),
+        );
+        let unavailable = || Err(std::io::Error::other("storage unavailable"));
+        for (write, healthy, events) in [
+            (Ok(()), true, &[][..]),
+            (unavailable(), false, &["Delayed"][..]),
+            (unavailable(), false, &[][..]),
+            (Ok(()), true, &["Resumed"][..]),
+            (Ok(()), true, &[][..]),
+            (unavailable(), false, &["Delayed"][..]),
+        ] {
+            persister.record(write);
+            assert_eq!(matches!(persister.health, Health::Healthy { .. }), healthy);
+            assert_eq!(health.lock().unwrap().drain(..).collect::<Vec<_>>(), events);
+        }
+
+        persister.record(Err(std::io::ErrorKind::StorageFull.into()));
+        assert!(health.lock().unwrap().is_empty());
+        assert_eq!(aborted.get().map(String::as_str), Some(DISK_FULL_ERROR));
+    }
+
+    #[test]
     fn zero_retention_removes_unacknowledged_chunks_and_old_audio() {
         let dir = tempfile::tempdir().unwrap();
         let mut sink = new_sink(dir.path(), 123, 0, false).unwrap();
@@ -1543,7 +1552,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let recovery = dir.path().join(RECOVERY_DIR);
         std::fs::create_dir_all(&recovery).unwrap();
-        // 130 chunks sharing one capture start, ordered by start_ms.
         for index in 0..130 {
             let start = index * 1_000;
             std::fs::write(

@@ -95,7 +95,7 @@ That design is now in court. [Chamberlain v. Granola](https://storage.courtliste
 
 Reddit comments in the same cluster are simpler. People in Europe call the hidden transcript a GDPR problem. Others just find it weird that nobody else in the meeting knows. Granola's position is that it transcribes and deletes audio rather than storing a recording. That is a real technical difference. It does not answer the social one.
 
-Model training sits next to that argument. On Free and Business, [anonymized data may be used to improve Granola's models](https://docs.granola.ai/help-center/consent-security-privacy/security-privacy-data-faqs) unless you turn the setting off. Third-party providers are covered by enterprise agreements that bar training. Org-wide opt-out is an Enterprise control. Granola is also explicit that it is not HIPAA compliant, cannot sign a BAA, and should not be used for PHI. Data residency is US AWS.
+Model training sits next to that argument. On Free and Business, [anonymized data may be used to improve Granola's models](https://docs.granola.ai/help-center/consent-security-privacy/security-privacy-data-faqs) unless you turn the setting off. Third-party providers are covered by enterprise agreements that bar training. Org-wide opt-out is an Enterprise control. Granola documents [HIPAA for Enterprise after HIPAA is enabled and a BAA is signed](https://docs.granola.ai/help-center/consent-security-privacy/is-granola-hipaa-compliant). Basic and Business are not covered and should not be used for PHI. Data residency is US AWS.
 
 None of that makes Granola reckless. It does mean "no bot" is not the same as "no cloud," "no training," or "no consent work."
 
@@ -114,7 +114,7 @@ Look elsewhere when the recurring complaints match your actual meetings:
 - you need notes older than 30 days without paying to unlock them
 - legal, health, or residency rules rule out Granola's current cloud path
 
-If the issue is the notepad versus a meeting bot, read the [bot-free AI meeting assistant guide](/blog/bot-free-ai-meeting-assistants/). If the issue is ownership after the call, [local AI meeting notes](/blog/local-ai-meeting-notes/) is the better comparison. If you already know you want a different product, the [Granola alternatives](/blog/granola-ai-alternatives/) piece is the workflow-by-workflow map.
+If the issue is the notepad versus a meeting bot, read the [bot-free AI meeting assistant guide](/blog/bot-free-ai-meeting-assistants/). If the issue is ownership after the call, [local AI meeting notes](/blog/local-ai-meeting-notes/) is the better comparison. If you already know you want a different product, the [Granola alternatives](/blog/granola-ai-alternatives/) piece is the workflow-by-workflow map. If you work on Linux, see [how to transcribe work calls offline and store notes locally on Linux](/blog/linux-offline-ai-meeting-notetaker/).
 
 Anarlog is the open-source option we built for the last group: bot-free capture, local SQLite as the meeting record, transcription and AI you can point at a local model or your own keys, and language coverage that follows your chosen provider or model. It will not attend a meeting when your computer is closed, and you are responsible for backups. That is the trade.
 

@@ -131,6 +131,7 @@
   ],
   "free-transcription-software-windows": [],
   "gdpr-compliant-ai-notetaker": [],
+  "gdpr-compliant-transcription-on-device": [],
   "google-gemini-data-retention-policy": [],
   "google-gemini-meeting-notes": [
     {
@@ -192,6 +193,7 @@
   "is-granola-ai-safe": [],
   "is-otter-ai-safe": [],
   "is-read-ai-safe": [],
+  "is-microsoft-copilot-safe": [],
   "does-otter-use-recordings-to-train-ai": [],
   "jamie-ai-alternatives": [],
   "linux-offline-ai-meeting-notetaker": [],
@@ -340,5 +342,6 @@
       "width": 1000
     }
   ],
-  "zoom-ai-companion-review": []
+  "zoom-ai-companion-review": [],
+  "zoom-rtms-meeting-bots": []
 }

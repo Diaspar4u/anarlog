@@ -32,6 +32,7 @@ pub(crate) const GENERAL_SETTINGS_KEYS: &[&str] = &[
     "automatic_updates",
     "auto_join_scheduled_meetings",
     "auto_start_scheduled_meetings",
+    "auto_pre_meeting_brief",
     "auto_stop_meetings",
     "floating_bar_enabled",
     "show_app_in_dock",
@@ -77,9 +78,6 @@ pub(super) enum ShortcutCapture {
     Recording,
 }
 
-/// The curated settings pages backed by `app_settings`/`synced_preferences`.
-/// Controls write immediately, like shipping's `setSettingValues`; writes to one key are
-/// serialized so each compare-and-swap uses the revision the previous write produced.
 pub struct PreferencesView {
     pub(super) runtime: RuntimeHandle,
     pub(super) storage_locations: Option<super::services::StorageLocations>,
@@ -87,7 +85,6 @@ pub struct PreferencesView {
     snapshot: Option<Arc<Snapshot>>,
     desired: BTreeMap<String, Value>,
     saving: BTreeSet<String>,
-    /// Saves confirmed after the watch took the rows it is decoding, which those rows predate.
     confirmed: BTreeMap<String, Setting>,
     pub(super) menu: Option<&'static str>,
     pub(super) menu_search: Entity<TextInput>,
@@ -98,6 +95,7 @@ pub struct PreferencesView {
     status: Option<String>,
     active: bool,
     pub(super) lock_available: bool,
+    pub(super) dictation_access_missing: Vec<crate::platform::permissions::Permission>,
     pub(super) authenticating: bool,
     pub(super) microphones: Vec<String>,
     pub(super) shortcut_capture: Option<ShortcutCapture>,
@@ -106,15 +104,12 @@ pub struct PreferencesView {
     pub(super) dictation_shortcut_focus: gpui::FocusHandle,
     pub(super) recording_shortcut_focus: gpui::FocusHandle,
     pub(super) dictation_try: Entity<TextInput>,
-    /// The transcript last copied from "Last dictation", for its Copied label.
     pub(super) dictation_copied: Option<SharedString>,
     pub(super) ticket: super::ticket::Ticket,
     camera_state: Option<CameraWatermarkState>,
-    /// Bumped by each camera state load, so a refresh from a superseded load is dropped.
     camera_load: u64,
     camera_adding: bool,
     camera_error: Option<String>,
-    /// Sections whose Advanced group is expanded.
     advanced: BTreeSet<&'static str>,
     _subscriptions: Vec<Subscription>,
 }
@@ -192,7 +187,6 @@ impl PreferencesView {
         if let Some(status) = crate::recording_shortcut::RecordingShortcutStatus::global(cx) {
             subscriptions.push(cx.observe(&status, |_, _, cx| cx.notify()));
         }
-        // Leaving settings while listening for a shortcut must not leave global shortcuts paused.
         cx.on_release(|this: &mut Self, cx| {
             if this.shortcut_capture.is_some() {
                 this.set_shortcut_capture(None, cx);
@@ -217,6 +211,7 @@ impl PreferencesView {
             status: None,
             active: true,
             lock_available: false,
+            dictation_access_missing: Vec::new(),
             authenticating: false,
             microphones: Vec::new(),
             shortcut_capture: None,
@@ -319,7 +314,6 @@ impl PreferencesView {
         self.snapshot.is_some()
     }
 
-    /// The value shown for `key`: an unconfirmed write, else the stored or default value.
     pub fn value(&self, key: &str) -> Value {
         self.desired
             .get(key)
@@ -353,6 +347,37 @@ impl PreferencesView {
                     .get(key)
                     .is_none_or(|setting| setting.source != "Managed")
             })
+    }
+
+    pub fn managed(&self, key: &str) -> bool {
+        self.snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.get(key))
+            .is_some_and(|setting| setting.source == "Managed")
+    }
+
+    pub(super) fn lock_note(
+        &self,
+        key: &str,
+        cx: &gpui::App,
+    ) -> Option<crate::i18n::LocalizedText> {
+        self.managed(key)
+            .then(|| crate::i18n::t_resolved("Set by your IT administrator", cx))
+    }
+
+    pub(super) fn lock_banner(
+        &self,
+        keys: &[&str],
+        colors: &Theme,
+        cx: &gpui::App,
+    ) -> Option<gpui::Stateful<gpui::Div>> {
+        keys.iter().any(|key| self.managed(key)).then(|| {
+            let text = crate::i18n::t_resolved(
+                "Some settings on this page are set by your IT administrator.",
+                cx,
+            );
+            controls::lock_banner(text.text, colors).a11y_language(text.locale)
+        })
     }
 
     pub fn set(&mut self, key: &str, value: Value, cx: &mut Context<Self>) {
@@ -491,7 +516,6 @@ impl PreferencesView {
         .detach();
     }
 
-    /// Expands `section`'s Advanced group, as a settings search naming a row in it does.
     pub fn open_advanced(&mut self, section: &'static str, cx: &mut Context<Self>) {
         if self.advanced.insert(section) {
             cx.notify();
@@ -502,7 +526,6 @@ impl PreferencesView {
         self.advanced.contains(self.section)
     }
 
-    /// The toggle for the current section's collapsed Advanced group.
     pub(super) fn advanced_toggle(&self, colors: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let section = self.section;
         let label = crate::i18n::t_resolved("Advanced", cx);
@@ -534,6 +557,9 @@ impl PreferencesView {
         if section == "privacy" {
             self.lock_available = crate::platform::device_auth::available(cx);
         }
+        if section == "dictation" {
+            self.dictation_access_missing = missing_dictation_access();
+        }
         if section == "todo" {
             self.load_ticket(cx);
         }
@@ -547,7 +573,6 @@ impl PreferencesView {
         cx.notify();
     }
 
-    /// `applyAppIconPreference`: the Dock shows the chosen icon in the app's appearance.
     fn apply_dock_icon(&mut self, cx: &mut Context<Self>) {
         if !cfg!(target_os = "macos") {
             return;
@@ -562,7 +587,6 @@ impl PreferencesView {
         }
     }
 
-    /// `listMicrophoneDevices`, through the capture service when it is running.
     fn load_microphones(&mut self, cx: &mut Context<Self>) {
         let Some(request) = cx
             .try_global::<crate::meeting::MeetingServices>()
@@ -710,9 +734,11 @@ impl PreferencesView {
             .is_some_and(|state| matches!(state.availability, CameraAvailability::Available))
     }
 
-    /// Shipping's `CameraWatermarkSettings` (`apps/desktop/src/settings/general/camera-watermark.tsx`),
-    /// shown beneath Audio in Meetings settings when Anarlog Camera is bundled on macOS.
-    fn camera_section(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn camera_section(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         if !self.camera_section_visible() {
             return None;
         }
@@ -938,7 +964,6 @@ impl PreferencesView {
         )
     }
 
-    /// `SettingsPrivacy`: changing the app lock needs device authentication first.
     pub(super) fn toggle_lock(&mut self, next: bool, cx: &mut Context<Self>) {
         use crate::platform::device_auth;
         self.lock_available = crate::application::lock::refresh_availability(cx);
@@ -954,7 +979,6 @@ impl PreferencesView {
                 this.authenticating = false;
                 if authenticated {
                     this.set("lock_app", Value::Bool(next), cx);
-                    // Shipping locks as soon as the lock is turned on.
                     if next {
                         crate::application::lock::turn_on(cx);
                     } else {
@@ -982,8 +1006,6 @@ impl PreferencesView {
         }
     }
 
-    /// Global dictation and recording shortcuts pause while any shortcut recorder listens for a
-    /// new key combination.
     pub(super) fn set_shortcut_capture(
         &mut self,
         capture: Option<ShortcutCapture>,
@@ -1019,8 +1041,6 @@ impl PreferencesView {
         self.gated_switch_row(key, title, detail, true, enabled, colors, cx)
     }
 
-    /// A switch row whose value only shows as on when `allowed` (shipping renders Pro-only
-    /// switches as off for other plans).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn gated_switch_row(
         &self,
@@ -1033,9 +1053,10 @@ impl PreferencesView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let checked = self.flag(key);
-        controls::setting_row(
+        controls::locked_setting_row(
             title.text,
             detail.map(Into::into),
+            self.lock_note(key, cx),
             false,
             controls::switch(
                 SharedString::from(format!("switch-{key}")),
@@ -1051,9 +1072,50 @@ impl PreferencesView {
         .into_any_element()
     }
 
-    /// A select, or with `searchable` a `SearchableSelect`. Searchable menus are `width` wide
-    /// (shipping's trigger width, or `w-72`); others fit their items and are at least as wide
-    /// as the trigger.
+    pub(super) fn inverted_switch_row(
+        &self,
+        key: &'static str,
+        title: crate::i18n::LocalizedText,
+        colors: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let on = !self.flag(key);
+        controls::locked_setting_row(
+            title.text,
+            None,
+            self.lock_note(key, cx),
+            false,
+            controls::switch(
+                SharedString::from(format!("switch-{key}")),
+                on,
+                self.writable(key),
+                colors,
+                cx.listener(move |this, _, _, cx| this.set(key, Value::Bool(on), cx)),
+            )
+            .aria_label(title.text),
+            colors,
+        )
+        .a11y_language(title.locale)
+        .into_any_element()
+    }
+
+    pub(super) fn close_disabled_menu(
+        &self,
+        id: &'static str,
+        enabled: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !enabled && self.menu == Some(id) {
+            cx.defer_in(window, move |this, _, cx| {
+                if this.menu == Some(id) {
+                    this.menu = None;
+                    cx.notify();
+                }
+            });
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn dropdown_select(
         &self,
@@ -1081,7 +1143,8 @@ impl PreferencesView {
             Some(detail) if searchable => format!("{} ({detail})", option.label).into(),
             _ => option.label.clone(),
         });
-        let open = self.menu == Some(id);
+        self.close_disabled_menu(id, enabled, window, cx);
+        let open = enabled && self.menu == Some(id);
         let trigger = controls::select_trigger(id, label, placeholder.text, enabled, &colors)
             .aria_label(if placeholder.text.is_empty() {
                 "Select"
@@ -1126,6 +1189,7 @@ impl PreferencesView {
                 .collect::<Vec<_>>();
             let empty = visible.is_empty();
             controls::menu_panel(&colors)
+                .debug_selector(move || format!("{id}-menu"))
                 .when(searchable, |view| view.w(px(width)))
                 .when(searchable, |view| {
                     view.child(
@@ -1249,6 +1313,21 @@ fn camera_background_from_value(value: &str) -> CameraBackground {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn missing_dictation_access() -> Vec<crate::platform::permissions::Permission> {
+    use crate::platform::permissions::{NativePermissions, Permission, Status};
+    let permissions = NativePermissions::new(std::sync::Arc::new(anlg_audio_actual::ActualAudio));
+    [Permission::Microphone, Permission::Accessibility]
+        .into_iter()
+        .filter(|permission| matches!(permissions.check(*permission), Status::Denied(_)))
+        .collect()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn missing_dictation_access() -> Vec<crate::platform::permissions::Permission> {
+    Vec::new()
+}
+
 impl Drop for PreferencesView {
     fn drop(&mut self) {
         self.cancellation.cancel();
@@ -1261,16 +1340,11 @@ impl Render for PreferencesView {
         let page = match self.section {
             "app" => self.general(window, cx),
             "notifications" => self.notifications(window, cx),
-            "meetings" => div()
-                .flex()
-                .flex_col()
-                .gap(px(32.))
-                .child(self.meetings(window, cx))
-                .children(self.camera_section(window, cx))
-                .into_any_element(),
+            "shortcuts" => self.shortcuts(window, cx),
+            "meetings" => self.meetings(window, cx),
             "privacy" => self.privacy(window, cx),
             "dictation" => self.dictation(window, cx),
-            "dictionary" => self.dictionary(window, cx),
+            "transcription" => self.vocabulary(window, cx),
             "todo" => self.ticket(window, cx),
             _ => div().into_any_element(),
         };
@@ -1300,7 +1374,6 @@ mod tests {
 
     use super::*;
 
-    /// Runs foreground work until `done`, letting replies from the runtime's threads land.
     fn settle(cx: &mut TestAppContext, done: impl Fn(&mut TestAppContext) -> bool) {
         for _ in 0..400 {
             cx.run_until_parked();
@@ -1347,6 +1420,129 @@ mod tests {
         futures::executor::block_on(runtime.shutdown()).unwrap();
     }
 
+    #[cfg(not(target_os = "windows"))]
+    #[gpui::test]
+    fn turning_microphone_detection_off_closes_its_open_delay_menu(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(crate::ui::theme::UiFonts::init);
+        let directory = tempfile::tempdir().unwrap();
+        let (runtime, ready) = RuntimeHandle::start(Profile {
+            database: directory.path().join("library.sqlite"),
+        })
+        .unwrap();
+        futures::executor::block_on(ready.receive()).unwrap();
+        let (view, cx) =
+            cx.add_window_view(|_, cx| PreferencesView::new(runtime.clone(), None, cx));
+        settle(cx, |cx| view.read_with(cx, |view, _| view.loaded()));
+        cx.simulate_resize(gpui::size(px(900.), px(4000.)));
+        view.update(cx, |view, cx| {
+            view.select("meetings", cx);
+            view.open_advanced("meetings", cx);
+            view.menu = Some("mic_active_threshold");
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("mic_active_threshold-menu").is_some());
+
+        view.update(cx, |view, cx| {
+            view.set("notification_detect", Value::Bool(false), cx)
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("mic_active_threshold-menu").is_none());
+        assert_eq!(view.read_with(cx, |view, _| view.menu), None);
+
+        view.update(cx, |view, cx| {
+            view.set("notification_detect", Value::Bool(true), cx)
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("mic_active_threshold-menu").is_none());
+
+        drop(view);
+        futures::executor::block_on(runtime.shutdown()).unwrap();
+    }
+
+    #[gpui::test]
+    fn typed_language_sits_on_the_chips_line_not_below_it(cx: &mut TestAppContext) {
+        use gpui::EntityInputHandler;
+
+        cx.executor().allow_parking();
+        cx.update(crate::ui::theme::UiFonts::init);
+        let directory = tempfile::tempdir().unwrap();
+        let (runtime, ready) = RuntimeHandle::start(Profile {
+            database: directory.path().join("library.sqlite"),
+        })
+        .unwrap();
+        futures::executor::block_on(ready.receive()).unwrap();
+        let (view, cx) =
+            cx.add_window_view(|_, cx| PreferencesView::new(runtime.clone(), None, cx));
+        settle(cx, |cx| view.read_with(cx, |view, _| view.loaded()));
+        cx.simulate_resize(gpui::size(px(900.), px(4000.)));
+        view.update(cx, |view, cx| {
+            view.select("app", cx);
+            view.set("spoken_languages", Value::String(r#"["ko"]"#.into()), cx);
+            view.spoken_input
+                .update(cx, |input, cx| input.set_text("x".into(), cx));
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+
+        let chip = cx.debug_bounds("spoken-language-ko").unwrap();
+        let input = view.read_with(cx, |view, _| view.spoken_input.clone());
+        let line = input
+            .update_in(cx, |input, window, cx| {
+                input.bounds_for_range(0..1, chip, window, cx)
+            })
+            .unwrap();
+        assert!(
+            (line.center().y - chip.center().y).abs() < px(0.5),
+            "typed text {line:?} is off the chip's centre {chip:?}"
+        );
+        assert_eq!(line.size.height, chip.size.height);
+
+        drop(view);
+        futures::executor::block_on(runtime.shutdown()).unwrap();
+    }
+
+    #[gpui::test]
+    fn managed_setting_is_locked_and_labelled(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let directory = tempfile::tempdir().unwrap();
+        let (runtime, ready) = RuntimeHandle::start(Profile {
+            database: directory.path().join("library.sqlite"),
+        })
+        .unwrap();
+        futures::executor::block_on(ready.receive()).unwrap();
+        let reply = runtime
+            .submit(|services| async move {
+                for table in ["app_settings", "managed_app_settings"] {
+                    services
+                        .executor
+                        .execute(
+                            format!("INSERT OR REPLACE INTO {table} (id, value_json) VALUES ('automatic_updates', 'false')"),
+                            vec![],
+                        )
+                        .await
+                        .map_err(|error| ServiceError::Failed(error.to_string().into()))?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        futures::executor::block_on(reply.receive()).unwrap();
+        let view = cx.new(|cx| PreferencesView::new(runtime.clone(), None, cx));
+        settle(cx, |cx| view.read_with(cx, |view, _| view.loaded()));
+
+        view.read_with(cx, |view, cx| {
+            assert!(!view.writable("automatic_updates"));
+            assert!(view.lock_note("automatic_updates", cx).is_some());
+            assert!(view.writable("autostart"));
+            assert!(view.lock_note("autostart", cx).is_none());
+        });
+        drop(view);
+        futures::executor::block_on(runtime.shutdown()).unwrap();
+    }
+
     #[gpui::test]
     fn leaving_settings_while_recording_a_shortcut_resumes_global_shortcuts(
         cx: &mut TestAppContext,
@@ -1367,7 +1563,6 @@ mod tests {
         });
         assert!(dictation_status.read_with(cx, |status, _| status.capturing_shortcut));
         assert!(recording_status.read_with(cx, |status, _| status.capturing_shortcut));
-        // Dropped entities are released when the app next flushes its effects.
         cx.update(|_| drop(view));
         assert!(!dictation_status.read_with(cx, |status, _| status.capturing_shortcut));
         assert!(!recording_status.read_with(cx, |status, _| status.capturing_shortcut));
@@ -1392,7 +1587,6 @@ mod tests {
             assert_eq!(view.text("recording_shortcut"), "")
         });
 
-        // Rebind to a valid shortcut and persist.
         view.update(cx, |view, cx| {
             view.save_recording_shortcut("Control+Alt+KeyR".into(), cx)
         });
@@ -1404,7 +1598,6 @@ mod tests {
             assert_eq!(view.recording_shortcut_error, None);
         });
 
-        // Unmodified key is rejected without overwriting the saved shortcut.
         view.update(cx, |view, cx| {
             view.save_recording_shortcut("KeyR".into(), cx)
         });
@@ -1414,7 +1607,6 @@ mod tests {
             assert!(view.recording_shortcut_error.is_some());
         });
 
-        // Clearing resets to empty and clears the inline error.
         view.update(cx, |view, cx| view.clear_recording_shortcut(cx));
         settle(cx, |cx| {
             view.read_with(cx, |view, cx| !view.has_unsaved(cx))
@@ -1424,8 +1616,6 @@ mod tests {
             assert_eq!(view.recording_shortcut_error, None);
         });
 
-        // Stale dictation_enabled on a non-Pro account does not block choosing the same key,
-        // while an active Pro dictation binding rejects the conflict.
         view.update(cx, |view, cx| {
             view.set("dictation_enabled", Value::Bool(true), cx);
             view.set(
@@ -1541,7 +1731,6 @@ mod tests {
         .unwrap();
         futures::executor::block_on(ready.receive()).unwrap();
 
-        // Unavailable camera (no bundled helper) stays hidden.
         let unavailable = CameraWatermark::new(
             Some(directory.path().join("camera-unavailable.json")),
             None,
@@ -1562,7 +1751,6 @@ mod tests {
             assert!(!view.camera_section_visible());
         });
 
-        // Bundled helper on macOS becomes available and persists toggle + background changes.
         #[cfg(target_os = "macos")]
         {
             let prefs_path = directory.path().join("camera-available.json");

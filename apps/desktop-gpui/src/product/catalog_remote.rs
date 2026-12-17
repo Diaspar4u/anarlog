@@ -12,9 +12,9 @@ use std::{
 use desktop_runtime::CancellationToken;
 use serde::{Deserialize, Serialize};
 
+use super::settings::Snapshot;
+
 const MANIFEST_URL: &str = "https://fastrepl.github.io/model-catalog/v1/manifest.json";
-/// Hosts the manifest may redirect to, once. A new host is listed here a release before the
-/// catalog moves to it, so installed versions follow the move.
 const REDIRECT_HOSTS: &[&str] = &["fastrepl.github.io"];
 const MAX_BYTES: usize = 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -26,8 +26,6 @@ const META_FILE: &str = "meta.json";
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static REMOTE: OnceLock<Remote> = OnceLock::new();
 
-/// The provider/model manifest shared with Char. Only model ids and labels are read from it;
-/// where a request or an API key goes always comes from the app's own provider catalog.
 #[derive(Debug, Deserialize)]
 pub struct Catalog {
     schema_version: u32,
@@ -82,7 +80,6 @@ struct ProviderDefaults {
 }
 
 impl Catalog {
-    /// Whether `provider` serves `id` only as a retired model.
     pub fn is_retired(&self, kind: Kind, provider: &str, id: &str) -> bool {
         let routed: Vec<&Model> = self
             .models
@@ -98,8 +95,6 @@ impl Catalog {
         !routed.is_empty() && routed.iter().all(|model| model.retired.is_some())
     }
 
-    /// `provider`'s models of `kind` listed for Anarlog and not retired, as `(native id, label)`:
-    /// the one preselected for the provider first, the rest in catalog order.
     pub fn models(&self, kind: Kind, provider: &str) -> Vec<(&str, &str)> {
         let mut models: Vec<(&str, &str)> = self
             .models
@@ -117,8 +112,6 @@ impl Catalog {
         models
     }
 
-    /// The label of the model `provider` serves as `id`, even when it is no longer listed or is
-    /// retired, so a saved choice still shows by name.
     pub fn label(&self, kind: Kind, provider: &str, id: &str) -> Option<&str> {
         self.models
             .iter()
@@ -151,26 +144,26 @@ impl Catalog {
     }
 }
 
-/// Keeps downloaded catalogs in `dir`. Until this is called only the bundled snapshot is used.
 pub fn init(dir: PathBuf) {
     let _ = REMOTE.set(Remote::new(MANIFEST_URL.into(), dir, TIMEOUT));
 }
 
-/// "Update model lists", which managed settings can lock off. Off, nothing is requested and the
-/// bundled snapshot is used.
-pub fn set_enabled(enabled: bool) {
-    ENABLED.store(enabled, Ordering::SeqCst);
+pub fn apply_settings(snapshot: &Snapshot) {
+    ENABLED.store(enabled(snapshot), Ordering::SeqCst);
 }
 
-/// The downloaded catalog when updates are on and one is stored, else the bundled snapshot.
+fn enabled(snapshot: &Snapshot) -> bool {
+    !snapshot
+        .get("model_catalog_updates")
+        .is_some_and(|setting| setting.source == "Managed")
+}
+
 pub fn effective() -> Arc<Catalog> {
     REMOTE.get().map_or_else(bundled, |remote| {
         remote.effective(ENABLED.load(Ordering::SeqCst))
     })
 }
 
-/// Checks for a newer catalog unless one was checked in the last day or `open`, the lifetime of
-/// the page showing model lists, has ended; true when one was stored.
 pub async fn refresh_if_due(open: &CancellationToken) -> bool {
     match REMOTE.get() {
         Some(remote) => {
@@ -255,8 +248,6 @@ impl Remote {
         open: &CancellationToken,
         now: SystemTime,
     ) -> bool {
-        // Nothing awaits between here and the request, so a check queued behind other work and
-        // started after the page closed sends nothing.
         if !enabled || open.is_cancelled() {
             return false;
         }
@@ -269,8 +260,6 @@ impl Remote {
         let checked = meta
             .as_ref()
             .map(|meta| UNIX_EPOCH + Duration::from_secs(meta.checked_at));
-        // A check stamped in the future, after the clock moved back, still counts unless it is
-        // more than a day ahead and so can't be trusted.
         if checked.is_some_and(|checked| match now.duration_since(checked) {
             Ok(age) => age < CHECK_INTERVAL,
             Err(ahead) => ahead.duration() < CHECK_INTERVAL,
@@ -284,12 +273,9 @@ impl Remote {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |since| since.as_secs());
         let attempt = async {
-            // Every attempt counts toward the daily check, so a failing catalog is retried tomorrow.
             write_meta(&self.dir, etag.clone(), checked_at).ok()?;
             self.fetch(etag.as_deref(), open).await
         };
-        // The page can close while the cache is read above; cancellation is polled first, so the
-        // attempt then never starts, and closing it later abandons the request.
         let fetched = tokio::select! {
             biased;
             _ = open.cancelled() => None,
@@ -309,8 +295,6 @@ impl Remote {
         true
     }
 
-    /// A plain GET: no user agent, cookies, or other identifiers; only `If-None-Match` when a
-    /// stored catalog has an ETag. A 304, like any failure, keeps what is stored.
     async fn fetch(
         &self,
         etag: Option<&str>,
@@ -358,7 +342,6 @@ impl Remote {
     }
 }
 
-/// `previous` counts the requested URL, so 1 is the first redirect.
 fn follows_redirect(next: &reqwest::Url, previous: usize) -> bool {
     previous <= 1
         && next.scheme() == "https"
@@ -658,6 +641,37 @@ mod tests {
         assert!(Arc::ptr_eq(&remote.effective(false), &bundled()));
     }
 
+    #[test]
+    fn a_stored_off_from_the_removed_toggle_no_longer_stops_updates_but_a_managed_lock_does() {
+        let stored_off =
+            json!({ "id": "model_catalog_updates", "value_json": "false", "source_rank": 0 });
+        let managed =
+            json!({ "id": "model_catalog_updates", "value_json": null, "source_rank": 2 });
+        let decode = |rows: &[Value]| crate::product::settings::decode(rows).unwrap();
+
+        assert!(enabled(&decode(&[])));
+        assert!(enabled(&decode(std::slice::from_ref(&stored_off))));
+        assert!(!enabled(&decode(&[stored_off, managed])));
+    }
+
+    #[tokio::test]
+    async fn a_blocked_catalog_host_silently_keeps_the_built_in_lists() {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = Remote::new(
+            "http://127.0.0.1:1/manifest.json".into(),
+            dir.path().to_path_buf(),
+            Duration::from_secs(5),
+        );
+
+        assert!(
+            !remote
+                .refresh_if_due(true, &CancellationToken::new(), at(Duration::ZERO))
+                .await
+        );
+        assert!(Arc::ptr_eq(&remote.effective(true), &bundled()));
+        assert!(!dir.path().join(MANIFEST_FILE).exists());
+    }
+
     #[tokio::test]
     async fn checks_at_most_once_a_day_even_after_a_failed_attempt() {
         let server = MockServer::start().await;
@@ -733,7 +747,6 @@ mod tests {
         assert!(!remote.refresh_if_due(true, &closed, at(DAY)).await);
         assert_eq!(requests(&server).await, 0);
 
-        // The skipped check doesn't count as today's.
         assert!(
             !remote
                 .refresh_if_due(true, &CancellationToken::new(), at(DAY))

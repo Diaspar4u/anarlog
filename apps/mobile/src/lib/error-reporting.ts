@@ -29,8 +29,8 @@ import {
 
 type ErrorContextValue = null | boolean | number | string;
 const capturedErrors = new WeakSet<object>();
-// Each capture carries the analytics identity generation it was made under in
-// its own hint. A report without one gets no user.
+const REPEAT_REPORT_INTERVAL_MS = 10 * 60_000;
+const lastReportedAt = new Map<string, number>();
 const IDENTITY_GENERATION = "anarlogIdentityGeneration";
 let globalHandlerWrapped = false;
 
@@ -46,11 +46,6 @@ async function withErrorReportingUser(event: ErrorEvent, generation: unknown) {
   return event;
 }
 
-// React Native's global handler builds its own hint and awaits before it
-// captures. Its synchronous eventFromException call for the raised error object
-// gets the generation in that hint; a handler that builds the event later sends
-// it without one. Every captureException hint has a syntheticException, so a
-// capture nested in the handler stays unmarked.
 function recordGlobalErrors() {
   if (globalHandlerWrapped || typeof ErrorUtils === "undefined") return;
   globalHandlerWrapped = true;
@@ -116,8 +111,6 @@ function startErrorReporting() {
           ),
     beforeBreadcrumb: (breadcrumb) =>
       sanitizeBreadcrumb(breadcrumb as Breadcrumb),
-    // The native SDKs send their own reports without beforeSend, so those
-    // would reach Sentry without sanitizeErrorEvent.
     enableNative: false,
     enableAutoSessionTracking: false,
     initialScope: {
@@ -136,8 +129,6 @@ function startErrorReporting() {
 
 let initialized = false;
 export async function initializeErrorReporting() {
-  // An unreadable saved choice keeps reporting off; the listener below
-  // starts it once a later read succeeds.
   await loadPrivacyPreferences().catch(() => {});
   if (initialized || !env.sentryDsn || __DEV__) return;
   initialized = true;
@@ -182,6 +173,12 @@ export function captureOperationalError(
   }
 
   const metadata = operationalErrorMetadata(error);
+  const repeatKey = `${operation}:${metadata.type}:${metadata.code ?? ""}`;
+  const now = Date.now();
+  const lastAt = lastReportedAt.get(repeatKey);
+  if (lastAt !== undefined && now - lastAt < REPEAT_REPORT_INTERVAL_MS) return;
+  lastReportedAt.set(repeatKey, now);
+
   const exception = normalizeOperationalError(error, operation);
   const generation = analyticsIdentityGeneration();
 

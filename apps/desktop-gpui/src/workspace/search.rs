@@ -1,7 +1,3 @@
-//! What shipping's open-note dialog lists (`apps/desktop/src/shared/open-note-dialog.tsx`):
-//! "Go to" pages, recently opened notes and all notes, filtered by title, with the same group
-//! order, separators and spacing, and cmdk's keyboard movement between the items.
-
 use std::sync::Arc;
 
 use desktop_runtime::SessionId;
@@ -9,11 +5,10 @@ use desktop_runtime::SessionId;
 use super::navigation::Route;
 use crate::product::navigation::{PAGES, Page, available, former_labels, opens_workspace};
 
-/// Recently opened notes kept (and persisted), newest first; the dialog shows the first five.
 pub const MAX_RECENT: usize = 10;
 const MAX_RECENT_DISPLAY: usize = 5;
+const MAX_ENTITIES: usize = 5;
 
-/// Shipping appends this entry to the settings navigation in its page results.
 const SETTINGS: Page = Page {
     id: "settings",
     group: "Go to",
@@ -25,14 +20,151 @@ const SETTINGS: Page = Page {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Note {
-    /// A local session or a shared note.
     pub route: Route,
     pub title: Arc<str>,
+    pub participants: Arc<str>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kind {
+    Folder,
+    Person,
+    Organization,
+}
+
+impl Kind {
+    const ALL: [Self; 3] = [Self::Folder, Self::Person, Self::Organization];
+
+    fn heading(self) -> &'static str {
+        match self {
+            Self::Folder => "Folders",
+            Self::Person => "People",
+            Self::Organization => "Organizations",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Folder => "folder",
+            Self::Person => "human",
+            Self::Organization => "organization",
+        }
+    }
+
+    pub fn icon(self) -> &'static str {
+        match self {
+            Self::Folder => "workspace/Folder01Icon.svg",
+            Self::Person => "product/UserIcon.svg",
+            Self::Organization => "contacts/Building03Icon.svg",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Entity {
+    pub kind: Kind,
+    pub id: Arc<str>,
+    pub label: Arc<str>,
+    pub hint: Arc<str>,
+    pub words: Arc<str>,
+}
+
+impl Entity {
+    pub fn spoken_label(&self) -> String {
+        if self.hint.is_empty() {
+            self.label.to_string()
+        } else {
+            format!("{}, {}", self.label, self.hint)
+        }
+    }
+}
+
+pub fn participant_words(people: &str) -> Arc<str> {
+    let people = people.to_lowercase();
+    let mut words = String::with_capacity(people.len() * 2);
+    let separator = |c: char| !c.is_alphanumeric();
+    for word in people.split_whitespace() {
+        push_typed(&mut words, word);
+        words.push(' ');
+        let local = word.split_once('@').map_or(word, |(local, _)| local);
+        if local.contains(separator) {
+            for part in local.split(separator).filter(|part| !part.is_empty()) {
+                push_typed(&mut words, part);
+                words.push(' ');
+            }
+        }
+    }
+    words.pop();
+    words.into()
+}
+
+const INITIALS: [char; 19] = [
+    'ㄱ', 'ㄲ', 'ㄴ', 'ㄷ', 'ㄸ', 'ㄹ', 'ㅁ', 'ㅂ', 'ㅃ', 'ㅅ', 'ㅆ', 'ㅇ', 'ㅈ', 'ㅉ', 'ㅊ', 'ㅋ',
+    'ㅌ', 'ㅍ', 'ㅎ',
+];
+const VOWELS: [char; 21] = [
+    'ㅏ', 'ㅐ', 'ㅑ', 'ㅒ', 'ㅓ', 'ㅔ', 'ㅕ', 'ㅖ', 'ㅗ', 'ㅘ', 'ㅙ', 'ㅚ', 'ㅛ', 'ㅜ', 'ㅝ', 'ㅞ',
+    'ㅟ', 'ㅠ', 'ㅡ', 'ㅢ', 'ㅣ',
+];
+const FINALS: [char; 27] = [
+    'ㄱ', 'ㄲ', 'ㄳ', 'ㄴ', 'ㄵ', 'ㄶ', 'ㄷ', 'ㄹ', 'ㄺ', 'ㄻ', 'ㄼ', 'ㄽ', 'ㄾ', 'ㄿ', 'ㅀ', 'ㅁ',
+    'ㅂ', 'ㅄ', 'ㅅ', 'ㅆ', 'ㅇ', 'ㅈ', 'ㅊ', 'ㅋ', 'ㅌ', 'ㅍ', 'ㅎ',
+];
+
+fn push_typed(out: &mut String, text: &str) {
+    if text.is_ascii() {
+        out.push_str(text);
+        return;
+    }
+    for c in text.chars() {
+        let code = u32::from(c) as usize;
+        match code {
+            0xAC00..=0xD7A3 => {
+                let syllable = code - 0xAC00;
+                out.push(INITIALS[syllable / 588]);
+                push_jamo(out, VOWELS[syllable % 588 / 28]);
+                if !syllable.is_multiple_of(28) {
+                    push_jamo(out, FINALS[syllable % 28 - 1]);
+                }
+            }
+            0x1100..=0x1112 => out.push(INITIALS[code - 0x1100]),
+            0x1161..=0x1175 => push_jamo(out, VOWELS[code - 0x1161]),
+            0x11A8..=0x11C2 => push_jamo(out, FINALS[code - 0x11A8]),
+            _ => push_jamo(out, c),
+        }
+    }
+}
+
+fn push_jamo(out: &mut String, c: char) {
+    let keys = match c {
+        'ㄳ' => "ㄱㅅ",
+        'ㄵ' => "ㄴㅈ",
+        'ㄶ' => "ㄴㅎ",
+        'ㄺ' => "ㄹㄱ",
+        'ㄻ' => "ㄹㅁ",
+        'ㄼ' => "ㄹㅂ",
+        'ㄽ' => "ㄹㅅ",
+        'ㄾ' => "ㄹㅌ",
+        'ㄿ' => "ㄹㅍ",
+        'ㅀ' => "ㄹㅎ",
+        'ㅄ' => "ㅂㅅ",
+        'ㅘ' => "ㅗㅏ",
+        'ㅙ' => "ㅗㅐ",
+        'ㅚ' => "ㅗㅣ",
+        'ㅝ' => "ㅜㅓ",
+        'ㅞ' => "ㅜㅔ",
+        'ㅟ' => "ㅜㅣ",
+        'ㅢ' => "ㅡㅣ",
+        _ => {
+            out.push(c);
+            return;
+        }
+    };
+    out.push_str(keys);
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Row {
-    /// A group heading, with the separator line above it when another group precedes it.
     Heading {
         label: &'static str,
         separator: bool,
@@ -42,16 +174,15 @@ pub enum Row {
         note: Note,
         recent: bool,
     },
-    /// The `pb-1.5` closing a group that another group follows.
+    Entity(Entity),
     Gap,
 }
 
 impl Row {
     pub fn selectable(&self) -> bool {
-        matches!(self, Self::Page(_) | Self::Note { .. })
+        matches!(self, Self::Page(_) | Self::Note { .. } | Self::Entity(_))
     }
 
-    /// cmdk's item value, so a selection survives a reload of the same results.
     pub fn key(&self) -> Option<String> {
         Some(match self {
             Self::Page(page) => format!("page-{}", page.id),
@@ -61,22 +192,29 @@ impl Row {
                 Route::SharedSession(id) => format!("shared_session-{id}"),
                 _ => return None,
             },
+            Self::Entity(entity) => format!("{}-{}", entity.kind.key(), entity.id),
             Self::Heading { .. } | Self::Gap => return None,
         })
     }
 
-    /// Where choosing the row goes, and whether it opens in a new tab: pages open a new tab,
-    /// notes replace the current one.
     pub fn destination(&self) -> Option<(Route, bool)> {
         match self {
             Self::Page(page) => Some((page_route(*page), true)),
             Self::Note { note, .. } => Some((note.route.clone(), false)),
+            Self::Entity(entity) => {
+                let id = entity.id.clone();
+                let route = match entity.kind {
+                    Kind::Folder => Route::Folder(id),
+                    Kind::Person => Route::Human(id),
+                    Kind::Organization => Route::Organization(id),
+                };
+                Some((route, false))
+            }
             Self::Heading { .. } | Self::Gap => None,
         }
     }
 }
 
-/// Settings pages carry a "Settings" hint; pages that open a workspace view do not.
 pub fn hint(page: Page) -> Option<&'static str> {
     (page.id != SETTINGS.id && !opens_workspace(page)).then_some("Settings")
 }
@@ -94,14 +232,14 @@ fn page_route(page: Page) -> Route {
     }
 }
 
-/// The dialog's rows for `query`. `notes` are newest first; `recent` is newest first.
 #[cfg(test)]
 pub fn rows(notes: &[Note], recent: &[SessionId], query: &str) -> Vec<Row> {
-    rows_for_locale(notes, recent, query, crate::i18n::SOURCE_LOCALE)
+    rows_for_locale(notes, &[], recent, query, crate::i18n::SOURCE_LOCALE)
 }
 
 pub fn rows_for_locale(
     notes: &[Note],
+    entities: &[Entity],
     recent: &[SessionId],
     query: &str,
     locale: &str,
@@ -131,8 +269,28 @@ pub fn rows_for_locale(
             }
         })
         .collect::<Vec<_>>();
-    // Shipping matches note titles against the untrimmed query.
     let lower = query.to_lowercase();
+    let query_words = lower
+        .split_whitespace()
+        .map(|word| {
+            let mut typed = String::new();
+            push_typed(&mut typed, word);
+            let hangul = typed.chars().any(|c| ('ㄱ'..='ㅣ').contains(&c));
+            (typed, hangul)
+        })
+        .collect::<Vec<_>>();
+    let words_match = |words: &str| {
+        query_words.iter().all(|(query, hangul)| {
+            words.split(' ').any(|word| {
+                word.starts_with(query.as_str())
+                    || (*hangul
+                        && word
+                            .split_once('@')
+                            .map_or(word, |(local, _)| local)
+                            .contains(query.as_str()))
+            })
+        })
+    };
     let untitled = crate::i18n::t_static(locale, "Untitled").to_lowercase();
     let matches = |note: &&Note| {
         empty
@@ -141,6 +299,7 @@ pub fn rows_for_locale(
             } else {
                 note.title.to_lowercase().contains(&lower)
             }
+            || words_match(&note.participants)
     };
     let recent = recent
         .iter()
@@ -156,50 +315,48 @@ pub fn rows_for_locale(
         .filter(matches)
         .collect::<Vec<_>>();
     let recent = recent.into_iter().filter(matches).collect::<Vec<_>>();
+    let entities = Kind::ALL.map(|kind| {
+        entities
+            .iter()
+            .filter(|entity| !empty && entity.kind == kind && words_match(&entity.words))
+            .take(MAX_ENTITIES)
+            .map(|entity| Row::Entity(entity.clone()))
+            .collect::<Vec<_>>()
+    });
+    let go_to = || pages.iter().copied().map(Row::Page).collect::<Vec<_>>();
+    let note_rows = |notes: Vec<&Note>, recent: bool| {
+        notes
+            .into_iter()
+            .map(|note| Row::Note {
+                note: note.clone(),
+                recent,
+            })
+            .collect::<Vec<_>>()
+    };
 
     let mut rows = Vec::new();
-    let go_to = |rows: &mut Vec<Row>, separator: bool, gap: bool| {
-        if pages.is_empty() {
+    let mut group = |label: &'static str, items: Vec<Row>| {
+        if items.is_empty() {
             return;
         }
-        rows.push(Row::Heading {
-            label: "Go to",
-            separator,
-        });
-        rows.extend(pages.iter().copied().map(Row::Page));
-        if gap {
+        let separator = !rows.is_empty();
+        if separator {
             rows.push(Row::Gap);
         }
+        rows.push(Row::Heading { label, separator });
+        rows.extend(items);
     };
     if !empty {
-        go_to(&mut rows, false, !recent.is_empty() || !others.is_empty());
+        group("Go to", go_to());
     }
-    if !recent.is_empty() {
-        rows.push(Row::Heading {
-            label: "Recent",
-            separator: !empty && !pages.is_empty(),
-        });
-        rows.extend(recent.iter().map(|note| Row::Note {
-            note: (*note).clone(),
-            recent: true,
-        }));
-        if !others.is_empty() || (empty && !pages.is_empty()) {
-            rows.push(Row::Gap);
-        }
-    }
+    group("Recent", note_rows(recent, true));
     if empty {
-        go_to(&mut rows, !recent.is_empty(), !others.is_empty());
+        group("Go to", go_to());
     }
-    if !others.is_empty() {
-        rows.push(Row::Heading {
-            label: "All Notes",
-            separator: !pages.is_empty() || !recent.is_empty(),
-        });
-        rows.extend(others.into_iter().map(|note| Row::Note {
-            note: note.clone(),
-            recent: false,
-        }));
+    for (kind, items) in Kind::ALL.into_iter().zip(entities) {
+        group(kind.heading(), items);
     }
+    group("All Notes", note_rows(others, false));
     rows
 }
 
@@ -209,12 +366,10 @@ pub enum Move {
     Previous,
     First,
     Last,
-    /// Alt+arrow: the first item of the next or previous group.
     NextGroup,
     PreviousGroup,
 }
 
-/// cmdk's selection movement: no wrapping, and group jumps fall back to a single step.
 pub fn step(rows: &[Row], selected: Option<usize>, movement: Move) -> Option<usize> {
     let items = (0..rows.len())
         .filter(|&index| rows[index].selectable())
@@ -261,6 +416,7 @@ mod tests {
         Note {
             route: Route::Session(SessionId(id.into())),
             title: title.into(),
+            participants: "".into(),
         }
     }
 
@@ -270,6 +426,7 @@ mod tests {
             Note {
                 route: Route::SharedSession("share".into()),
                 title: "Shared roadmap".into(),
+                participants: "".into(),
             },
             note("b", "Customer call"),
             note("c", "Hiring debrief"),
@@ -284,6 +441,7 @@ mod tests {
                 }
                 Row::Page(page) => format!("page:{}", page.id),
                 Row::Note { note, .. } => format!("{}", note.title),
+                Row::Entity(entity) => format!("{:?}:{}", entity.kind, entity.id).to_lowercase(),
                 Row::Gap => "gap".into(),
             })
             .collect()
@@ -330,7 +488,20 @@ mod tests {
 
     #[test]
     fn merged_settings_pages_are_found_by_their_former_labels() {
-        for (query, page) in [("appearance", "app"), ("Billing", "account")] {
+        for (query, page) in [
+            ("appearance", "app"),
+            ("Billing", "plan"),
+            ("account and billing", "profile"),
+            ("account and billing", "plan"),
+            ("permissions", "privacy"),
+            ("notes and sync", "sync"),
+            ("developers", "developers"),
+            ("transcription", "transcription"),
+            ("voice", "transcription"),
+            ("dictionary", "transcription"),
+            ("Intelligence", "intelligence"),
+            ("summaries and chat", "intelligence"),
+        ] {
             let found = rows(&library(), &[], query);
             assert!(
                 found
@@ -354,7 +525,6 @@ mod tests {
                 "Weekly product sync"
             ]
         );
-        // Pages match the trimmed query; notes match it untrimmed, like shipping.
         assert_eq!(
             outline(&rows(&library(), &recent, " sync ")),
             ["Go to", "page:sync"]
@@ -377,6 +547,269 @@ mod tests {
     }
 
     #[test]
+    fn notes_are_found_by_a_word_prefix_of_a_participant_name_or_email_local_part() {
+        let notes = [
+            Note {
+                participants: participant_words("danak.whitfield@example.com"),
+                ..note("email", "Weekly product sync")
+            },
+            Note {
+                participants: participant_words("Priya Raman-Lowe priya@example.org"),
+                ..note("named", "Customer call")
+            },
+            note("other", "Hiring debrief"),
+        ];
+        let titles = |query: &str| {
+            rows(&notes, &[], query)
+                .iter()
+                .filter_map(|row| match row {
+                    Row::Note { note, .. } => Some(note.title.to_string()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        for query in ["dana", "Whit", "danak.whitfield@ex"] {
+            assert_eq!(titles(query), ["Weekly product sync"], "{query}");
+        }
+        for query in ["priya", "Priya R", "lowe", "raman-l"] {
+            assert_eq!(titles(query), ["Customer call"], "{query}");
+        }
+        for query in ["ana", "example", "dana priya"] {
+            assert!(titles(query).is_empty(), "{query}");
+        }
+    }
+
+    fn entity(kind: Kind, id: &str, label: &str, hint: &str) -> Entity {
+        Entity {
+            kind,
+            id: id.into(),
+            label: label.into(),
+            hint: hint.into(),
+            words: participant_words(&format!("{label} {hint}")),
+        }
+    }
+
+    fn person(id: &str, name: &str, email: &str) -> Entity {
+        if name.is_empty() {
+            entity(Kind::Person, id, email, "")
+        } else {
+            entity(Kind::Person, id, name, email)
+        }
+    }
+
+    #[test]
+    fn people_found_by_a_word_prefix_are_listed_between_recent_and_all_notes() {
+        let people = [
+            person("dana", "Dana Whitfield", "dana.w@example.com"),
+            person("priya", "Priya Raman-Lowe", ""),
+            person("mail", "", "danak@example.org"),
+        ];
+        let notes = [
+            Note {
+                participants: participant_words("Dana Whitfield"),
+                ..note("a", "Weekly product sync")
+            },
+            note("b", "Customer call"),
+            Note {
+                participants: participant_words("Dana Whitfield"),
+                ..note("c", "Hiring debrief")
+            },
+        ];
+        let recent = [SessionId("c".into())];
+        let rows = |query: &str| {
+            rows_for_locale(&notes, &people, &recent, query, crate::i18n::SOURCE_LOCALE)
+        };
+        assert_eq!(
+            outline(&rows("dana")),
+            [
+                "Recent",
+                "Hiring debrief",
+                "gap",
+                "--People",
+                "person:dana",
+                "person:mail",
+                "gap",
+                "--All Notes",
+                "Weekly product sync",
+            ]
+        );
+        let lowe = rows("lowe");
+        assert_eq!(outline(&lowe), ["People", "person:priya"]);
+        assert_eq!(lowe[1].key().unwrap(), "human-priya");
+        assert_eq!(
+            lowe[1].destination(),
+            Some((Route::Human("priya".into()), false)),
+            "people replace the current tab, like notes"
+        );
+        for query in ["", "ana", "example", "dana priya"] {
+            assert!(
+                !rows(query).iter().any(|row| matches!(row, Row::Entity(_))),
+                "{query:?}"
+            );
+        }
+        let many = (0..7)
+            .map(|index| person(&format!("sam{index}"), &format!("Sam Ortiz {index}"), ""))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            outline(&rows_for_locale(
+                &[],
+                &many,
+                &[],
+                "sam",
+                crate::i18n::SOURCE_LOCALE
+            )),
+            [
+                "People",
+                "person:sam0",
+                "person:sam1",
+                "person:sam2",
+                "person:sam3",
+                "person:sam4"
+            ]
+        );
+        assert_ne!(
+            person("a", "Sam Ortiz", "sam@example.com").spoken_label(),
+            person("b", "Sam Ortiz", "sam.ortiz@example.org").spoken_label(),
+            "a screen reader tells same-named people apart"
+        );
+        assert_eq!(
+            outline(&rows_for_locale(
+                &[],
+                &[person("kim", "김민수", "")],
+                &[],
+                "민수",
+                crate::i18n::SOURCE_LOCALE
+            )),
+            ["People", "person:kim"],
+            "people share the participants' Hangul matching"
+        );
+    }
+
+    #[test]
+    fn hangul_queries_match_inside_a_participant_name_while_latin_stays_prefix_only() {
+        let notes = [
+            Note {
+                participants: participant_words("김민수 minsu@example.com"),
+                ..note("kim", "Weekly product sync")
+            },
+            Note {
+                participants: participant_words("정왕범 wb@회사.한국"),
+                ..note("jung", "Customer call")
+            },
+            Note {
+                participants: participant_words("Dana Whitfield"),
+                ..note("dana", "Hiring debrief")
+            },
+            Note {
+                participants: participant_words(
+                    "\u{1112}\u{1161}\u{11ab}\u{110c}\u{1175}\u{110b}\u{116e}",
+                ),
+                ..note("han", "Design review")
+            },
+        ];
+        let titles = |query: &str| {
+            rows(&notes, &[], query)
+                .iter()
+                .filter_map(|row| match row {
+                    Row::Note { note, .. } => Some(note.title.to_string()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        for query in [
+            "민수",
+            "김민",
+            "미",
+            "민",
+            "민ㅅ",
+            "\u{1106}\u{1175}\u{11ab}",
+        ] {
+            assert_eq!(titles(query), ["Weekly product sync"], "{query}");
+        }
+        for query in ["왕", "오", "와", "wb@회", "wb@회사.한국"] {
+            assert_eq!(titles(query), ["Customer call"], "{query}");
+        }
+        assert_eq!(titles("지우"), ["Design review"]);
+        for query in ["수민", "ana", "itfield", "회사", "한국"] {
+            assert!(titles(query).is_empty(), "{query}");
+        }
+    }
+
+    #[test]
+    fn folders_and_organizations_found_by_a_word_start_get_sections_that_open_their_pages() {
+        let entities = [
+            entity(Kind::Folder, "f-acme", "Acme", "Clients"),
+            entity(Kind::Folder, "f-plans", "기획", "Projects"),
+            person("p-acme", "Acme Bot", "bot@example.com"),
+            entity(Kind::Organization, "o-acme", "Acme Corp", ""),
+            entity(Kind::Organization, "o-kr", "한빛상사", ""),
+        ];
+        let rows =
+            |query: &str| rows_for_locale(&[], &entities, &[], query, crate::i18n::SOURCE_LOCALE);
+        let acme = rows("acme");
+        assert_eq!(
+            outline(&acme),
+            [
+                "Folders",
+                "folder:f-acme",
+                "gap",
+                "--People",
+                "person:p-acme",
+                "gap",
+                "--Organizations",
+                "organization:o-acme",
+            ]
+        );
+        assert_eq!(acme[1].key().unwrap(), "folder-f-acme");
+        assert_eq!(
+            acme[1].destination(),
+            Some((Route::Folder("f-acme".into()), false))
+        );
+        assert_eq!(acme[7].key().unwrap(), "organization-o-acme");
+        assert_eq!(
+            acme[7].destination(),
+            Some((Route::Organization("o-acme".into()), false))
+        );
+        assert_eq!(outline(&rows("clients")), ["Folders", "folder:f-acme"]);
+        assert_eq!(outline(&rows("획")), ["Folders", "folder:f-plans"]);
+        assert_eq!(outline(&rows("빛")), ["Organizations", "organization:o-kr"]);
+        for query in ["", "cme", "corp acme bot"] {
+            assert!(
+                !rows(query).iter().any(|row| matches!(row, Row::Entity(_))),
+                "{query:?}"
+            );
+        }
+        assert_eq!(entities[0].spoken_label(), "Acme, Clients");
+        let folders = (0..7)
+            .map(|index| {
+                entity(
+                    Kind::Folder,
+                    &format!("f{index}"),
+                    &format!("Sprint {index}"),
+                    "",
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            outline(&rows_for_locale(
+                &[],
+                &folders,
+                &[],
+                "sprint",
+                crate::i18n::SOURCE_LOCALE
+            )),
+            [
+                "Folders",
+                "folder:f0",
+                "folder:f1",
+                "folder:f2",
+                "folder:f3",
+                "folder:f4"
+            ]
+        );
+    }
+
+    #[test]
     fn keyboard_moves_like_cmdk_without_wrapping() {
         let rows = rows(&library(), &[SessionId("c".into())], "");
         let first = step(&rows, None, Move::Next);
@@ -395,20 +828,20 @@ mod tests {
     #[test]
     fn rows_for_locale_matches_translated_page_labels() {
         assert_eq!(
-            outline(&rows_for_locale(&[], &[], "회의", "ko")),
+            outline(&rows_for_locale(&[], &[], &[], "회의", "ko")),
             ["Go to", "page:meetings"]
         );
         assert_eq!(
-            outline(&rows_for_locale(&[], &[], "알림", "ko")),
+            outline(&rows_for_locale(&[], &[], &[], "알림", "ko")),
             ["Go to", "page:notifications"]
         );
         assert!(
-            outline(&rows_for_locale(&[], &[], "설정", "ko"))
+            outline(&rows_for_locale(&[], &[], &[], "설정", "ko"))
                 .iter()
                 .any(|entry| entry == "page:settings")
         );
         assert!(
-            outline(&rows_for_locale(&[], &[], "Ajustes", "es"))
+            outline(&rows_for_locale(&[], &[], &[], "Ajustes", "es"))
                 .iter()
                 .any(|entry| entry == "page:settings")
         );

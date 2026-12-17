@@ -6,9 +6,9 @@ import { DancingSticks } from "@anlg/ui/components/ui/dancing-sticks";
 import { Spinner } from "@anlg/ui/components/ui/spinner";
 import { cn } from "@anlg/utils";
 
-import { AnarlogLogo } from "@/components/anarlog-logo";
 import { Icon } from "@/components/icon";
-import { useAnalytics } from "@/hooks/use-posthog";
+import { NotebookGrid } from "@/components/notebook-grid";
+import { useMotionInView } from "@/hooks/use-motion-in-view";
 import { useMountEffect } from "@/hooks/useMountEffect";
 import { toAnalyticsToken } from "@/lib/analytics-sanitization";
 import {
@@ -18,99 +18,122 @@ import {
 } from "@/lib/download";
 import {
   simpleIconsApple,
+  simpleIconsGithub,
   simpleIconsLinux,
   simpleIconsWindows,
 } from "@/lib/icons";
 import { getResizedImageUrl } from "@/lib/image-cdn";
 import { runWhenIdle } from "@/lib/run-when-idle";
 import { createTrackedTimers } from "@/lib/tracked-timers";
+import { useAnalytics } from "@/providers/posthog";
 
 import { CredibilityLogoMarquee } from "./social-proof-sections";
 
-export function HeroSection() {
+export function HeroSection({
+  formattedGithubStars,
+}: {
+  formattedGithubStars: string | null;
+}) {
+  const demo = useRef<HTMLDivElement>(null);
+  const playing = useMotionInView(demo);
+
   return (
-    <section className="isolate pt-10 pb-2 md:pt-12 md:pb-4">
-      <Link to="/" aria-label="Anarlog home" className="inline-flex">
-        <AnarlogLogo className="h-8 w-auto md:h-9" />
-      </Link>
-      <h1 className="mx-auto mt-12 max-w-3xl text-4xl leading-[1.06] font-semibold tracking-[-0.03em] text-balance md:mt-16 md:text-5xl lg:text-6xl">
-        <span className="block lg:inline">The AI notepad for</span>{" "}
-        <span className="block lg:inline">private meetings.</span>
-      </h1>
-      <p className="mx-auto mt-6 max-w-2xl text-lg leading-8 text-[#4f4940]">
-        Take bot-free, open-source meeting notes while keeping sensitive
-        conversations secure and under your control.
-      </p>
-      <div className="mt-8 flex flex-wrap justify-center gap-x-5 gap-y-3 text-sm">
-        <DownloadButton />
+    <section id="hero" className="isolate pt-6 text-left md:pt-10">
+      <div className="border-fg flex min-h-[80vh] flex-col rounded-lg border md:flex-row">
+        <div className="flex flex-col gap-2 px-4 pt-8 pb-8 md:w-1/2 md:px-6 md:pt-12 md:pr-8 md:pb-12 md:pl-12">
+          <h1
+            className="text-color break-words"
+            style={{ fontSize: "clamp(1.5rem, 2rem + 3.2vw, 3.75rem)" }}
+          >
+            The AI notepad for private meetings.
+          </h1>
+          <p className="text-brand-dark text-base leading-relaxed sm:text-xl">
+            Take bot-free, open-source meeting notes while keeping sensitive
+            conversations secure and under your control.
+          </p>
+          <div className="mt-4 flex flex-wrap items-start gap-4">
+            <DownloadButton />
+            <a
+              href="https://github.com/fastrepl/anarlog"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="border-color-brand text-fg hover:bg-brand-dark flex h-12 items-center gap-2 rounded-full border px-6 text-sm whitespace-nowrap transition-colors hover:text-white sm:h-14 sm:px-8 sm:text-base"
+            >
+              <Icon
+                icon={simpleIconsGithub}
+                width={18}
+                height={18}
+                className="shrink-0"
+                aria-hidden="true"
+              />
+              <span>
+                {formattedGithubStars
+                  ? `${formattedGithubStars} stars`
+                  : "GitHub"}
+              </span>
+            </a>
+          </div>
+        </div>
+        <div className="relative flex min-h-[480px] flex-col justify-end p-4 md:w-1/2 md:p-8">
+          <NotebookGrid className="absolute inset-4 md:inset-8" />
+          <div ref={demo} className="relative flex flex-col gap-3 p-3 md:p-6">
+            <MarginNote />
+            <HeroWorkflowDemo key={String(playing)} playing={playing} />
+          </div>
+        </div>
       </div>
-      <HeroWorkflowDemo />
       <CredibilityLogoMarquee />
     </section>
   );
 }
 
-function HeroWorkflowDemo() {
-  const [typedText1, setTypedText1] = useState("");
-  const [typedText2, setTypedText2] = useState("");
-  const [enhancedLines, setEnhancedLines] = useState(0);
-  const [isTypingActive, setIsTypingActive] = useState(false);
+function MarginNote() {
+  return (
+    <p className="font-note text-ink relative w-fit -rotate-2 text-[2rem] leading-none md:text-[2.5rem]">
+      no bot joined this call
+      <svg
+        viewBox="0 0 300 12"
+        preserveAspectRatio="none"
+        className="absolute -bottom-2 left-0 h-3 w-[104%]"
+        aria-hidden="true"
+      >
+        <path
+          d="M2 8c48-4 97-6 146-5s100 2 150-2"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2"
+          strokeLinecap="round"
+        />
+      </svg>
+    </p>
+  );
+}
 
+function HeroWorkflowDemo({ playing }: { playing: boolean }) {
+  const [typed, setTyped] = useState(0);
+  const [phase, setPhase] = useState<"notes" | "generating" | "summary">(
+    "notes",
+  );
   const text1 = "metrisc w/ john";
   const text2 = "stakehlder mtg";
+  const typedText1 = text1.slice(0, typed);
+  const typedText2 = text2.slice(0, Math.max(0, typed - text1.length));
+  const isTypingActive = typed > 0 && typed < text1.length + text2.length;
+  const isSummaryPhase = phase !== "notes";
 
   useMountEffect(() => {
+    if (!playing) return;
     const timers = createTrackedTimers();
-
     const runAnimation = () => {
-      setTypedText1("");
-      setTypedText2("");
-      setEnhancedLines(0);
-      setIsTypingActive(false);
-
-      let currentIndex1 = 0;
-      timers.setTimeout(() => {
-        setIsTypingActive(true);
-        const interval1 = timers.setInterval(() => {
-          if (currentIndex1 < text1.length) {
-            setTypedText1(text1.slice(0, currentIndex1 + 1));
-            currentIndex1++;
-          } else {
-            timers.clearInterval(interval1);
-
-            let currentIndex2 = 0;
-            const interval2 = timers.setInterval(() => {
-              if (currentIndex2 < text2.length) {
-                setTypedText2(text2.slice(0, currentIndex2 + 1));
-                currentIndex2++;
-              } else {
-                timers.clearInterval(interval2);
-                setIsTypingActive(false);
-
-                timers.setTimeout(() => {
-                  setEnhancedLines(1);
-                  timers.setTimeout(() => {
-                    setEnhancedLines(2);
-                    timers.setTimeout(() => {
-                      setEnhancedLines(3);
-                      timers.setTimeout(() => {
-                        setEnhancedLines(4);
-                        timers.setTimeout(() => {
-                          setEnhancedLines(5);
-                          timers.setTimeout(() => {
-                            setEnhancedLines(6);
-                            timers.setTimeout(() => runAnimation(), 3000);
-                          }, 800);
-                        }, 800);
-                      }, 800);
-                    }, 800);
-                  }, 800);
-                }, 2000);
-              }
-            }, 50);
-          }
-        }, 50);
-      }, 500);
+      setTyped(0);
+      setPhase("notes");
+      const characters = text1.length + text2.length;
+      for (let i = 1; i <= characters; i++) {
+        timers.setTimeout(() => setTyped(i), 500 + i * 50);
+      }
+      timers.setTimeout(() => setPhase("generating"), 4000);
+      timers.setTimeout(() => setPhase("summary"), 5400);
+      timers.setTimeout(runAnimation, 11000);
     };
 
     const cancelIdle = runWhenIdle(runAnimation, {
@@ -124,51 +147,55 @@ function HeroWorkflowDemo() {
     };
   });
 
-  const isSummaryPhase = enhancedLines > 0;
-  const isGeneratingSummary = enhancedLines > 0 && enhancedLines < 6;
+  const layer = (visible: boolean) =>
+    visible ? "opacity-100 delay-100 duration-slow" : "opacity-0 duration-base";
 
   return (
-    <div className="relative left-1/2 mt-10 w-screen max-w-[500px] -translate-x-1/2 px-8 sm:px-10">
-      <div
-        className="pointer-events-none absolute top-10 bottom-24 left-8 w-12 rounded-full bg-neutral-950/10 blur-2xl sm:left-10"
-        aria-hidden="true"
-      />
-      <div
-        className="pointer-events-none absolute top-10 right-8 bottom-24 w-12 rounded-full bg-neutral-950/10 blur-2xl sm:right-10"
-        aria-hidden="true"
-      />
-      <div
-        className="relative mx-auto max-w-[420px] overflow-hidden rounded-3xl border-x border-t border-neutral-200 bg-white shadow-[0_24px_70px_rgba(24,22,19,0.08)] [corner-shape:squircle]"
-        style={{
-          WebkitMaskImage:
-            "linear-gradient(to bottom, black 0%, black calc(100% - 5rem), transparent 100%)",
-          maskImage:
-            "linear-gradient(to bottom, black 0%, black calc(100% - 5rem), transparent 100%)",
-        }}
-      >
+    <div className="relative w-full max-w-[420px] self-end pb-6">
+      <div className="surface border-color-brand relative overflow-hidden rounded-[28px] border shadow-xl not-supports-[corner-shape:squircle]:rounded-2xl">
         <div className="flex items-center gap-2 px-4 py-3">
           <div className="flex gap-2 [&>*]:[corner-shape:round]">
             <div className="h-3 w-3 rounded-full bg-red-400"></div>
             <div className="h-3 w-3 rounded-full bg-yellow-400"></div>
             <div className="h-3 w-3 rounded-full bg-green-400"></div>
           </div>
-          <div className="ml-auto flex h-4 w-6 items-center justify-end">
-            {isGeneratingSummary ? (
-              <Spinner size={12} className="text-neutral-500" />
-            ) : !isSummaryPhase ? (
+          <div className="relative ml-auto flex h-4 w-6 items-center justify-end">
+            <div
+              className={cn([
+                "duration-base transition-opacity",
+                isSummaryPhase && "opacity-0",
+              ])}
+            >
               <DancingSticks
                 amplitude={isTypingActive ? 1 : 0}
                 height={12}
                 color="#f87171"
               />
-            ) : null}
+            </div>
+            <div
+              className={cn([
+                "duration-base absolute right-0 flex transition-opacity",
+                phase !== "generating" &&
+                  "opacity-0 [&_*]:[animation-play-state:paused]",
+              ])}
+            >
+              <Spinner size={12} className="text-neutral-500" />
+            </div>
           </div>
         </div>
-        <div className="relative min-h-[260px] overflow-hidden text-left text-sm sm:min-h-[300px]">
+        <div
+          className="relative min-h-[260px] overflow-hidden text-left text-sm sm:min-h-[300px]"
+          style={{
+            WebkitMaskImage:
+              "linear-gradient(to bottom, black 0%, black calc(100% - 4rem), transparent 100%)",
+            maskImage:
+              "linear-gradient(to bottom, black 0%, black calc(100% - 4rem), transparent 100%)",
+          }}
+        >
           <div
             className={cn([
-              "absolute inset-0 space-y-3 px-5 pt-2 pb-5 transition-opacity duration-75 sm:px-6 sm:pt-3 sm:pb-6",
-              isSummaryPhase ? "opacity-0" : "opacity-100",
+              "absolute inset-0 space-y-3 px-5 pt-2 pb-5 transition-opacity sm:px-6 sm:pt-3 sm:pb-6",
+              layer(!isSummaryPhase),
             ])}
           >
             <div className="text-neutral-700">ui update - moble</div>
@@ -201,47 +228,28 @@ function HeroWorkflowDemo() {
             </div>
           </div>
           <div
+            data-visible={isSummaryPhase}
             className={cn([
-              "absolute inset-0 space-y-4 overflow-hidden px-5 pt-2 pb-5 text-left transition-opacity duration-75 sm:px-6 sm:pt-3 sm:pb-6",
-              isSummaryPhase ? "opacity-100" : "opacity-0",
+              "hero-summary absolute inset-0 space-y-4 overflow-hidden px-5 pt-2 pb-5 text-left transition-opacity sm:px-6 sm:pt-3 sm:pb-6",
+              layer(isSummaryPhase),
             ])}
           >
             <div className="space-y-2">
-              <h4
-                className={cn([
-                  "font-semibold text-stone-700 transition-opacity duration-75",
-                  enhancedLines >= 1 ? "opacity-100" : "opacity-0",
-                ])}
-              >
+              <h4 className="font-semibold text-stone-700">
                 Mobile UI Update and API Adjustments
               </h4>
               <ul className="list-disc space-y-2 pl-5 text-sm text-neutral-700">
-                <li
-                  className={cn([
-                    "transition-opacity duration-75",
-                    enhancedLines >= 1 ? "opacity-100" : "opacity-0",
-                  ])}
-                >
+                <li>
                   Sarah presented the new mobile UI update, which includes a
                   streamlined navigation bar and improved button placements for
                   better accessibility.
                 </li>
-                <li
-                  className={cn([
-                    "transition-opacity duration-75",
-                    enhancedLines >= 2 ? "opacity-100" : "opacity-0",
-                  ])}
-                >
+                <li>
                   Ben confirmed that API adjustments are needed to support
                   dynamic UI changes, particularly for fetching personalized
                   user data more efficiently.
                 </li>
-                <li
-                  className={cn([
-                    "transition-opacity duration-75",
-                    enhancedLines >= 3 ? "opacity-100" : "opacity-0",
-                  ])}
-                >
+                <li>
                   The UI update will be implemented in phases, starting with
                   core navigation improvements. Ben will ensure API
                   modifications are completed before development begins.
@@ -249,57 +257,27 @@ function HeroWorkflowDemo() {
               </ul>
             </div>
             <div className="space-y-2">
-              <h4
-                className={cn([
-                  "font-semibold text-stone-700 transition-opacity duration-75",
-                  enhancedLines >= 4 ? "opacity-100" : "opacity-0",
-                ])}
-              >
+              <h4 className="font-semibold text-stone-700">
                 New Dashboard - Urgent Priority
               </h4>
               <ul className="list-disc space-y-2 pl-5 text-sm text-neutral-700">
-                <li
-                  className={cn([
-                    "transition-opacity duration-75",
-                    enhancedLines >= 4 ? "opacity-100" : "opacity-0",
-                  ])}
-                >
+                <li>
                   Alice emphasized that the new analytics dashboard must be
                   prioritized due to increasing stakeholder demand.
                 </li>
-                <li
-                  className={cn([
-                    "transition-opacity duration-75",
-                    enhancedLines >= 5 ? "opacity-100" : "opacity-0",
-                  ])}
-                >
+                <li>
                   The new dashboard will feature real-time user engagement
                   metrics and a customizable reporting system.
                 </li>
-                <li
-                  className={cn([
-                    "transition-opacity duration-75",
-                    enhancedLines >= 5 ? "opacity-100" : "opacity-0",
-                  ])}
-                >
+                <li>
                   Ben mentioned that backend infrastructure needs optimization
                   to handle real-time data processing.
                 </li>
-                <li
-                  className={cn([
-                    "transition-opacity duration-75",
-                    enhancedLines >= 5 ? "opacity-100" : "opacity-0",
-                  ])}
-                >
+                <li>
                   Mark stressed that the dashboard launch should align with
                   marketing efforts to maximize user adoption.
                 </li>
-                <li
-                  className={cn([
-                    "transition-opacity duration-75",
-                    enhancedLines >= 5 ? "opacity-100" : "opacity-0",
-                  ])}
-                >
+                <li>
                   Development will start immediately, and a basic prototype must
                   be ready for stakeholder review next week.
                 </li>
@@ -310,7 +288,7 @@ function HeroWorkflowDemo() {
       </div>
       <div
         className={cn([
-          "pointer-events-none absolute right-1 bottom-9 z-10 w-[66%] transition-all duration-75 sm:-right-2 sm:bottom-12 sm:w-[68%]",
+          "duration-slow pointer-events-none absolute -right-2 bottom-0 z-10 w-[66%] transition-[translate,opacity] sm:-right-4 sm:w-[68%]",
           isSummaryPhase
             ? "translate-y-2 opacity-0"
             : "translate-y-0 opacity-100",
@@ -334,10 +312,6 @@ function HeroWorkflowDemo() {
           decoding="async"
         />
       </div>
-      <div
-        className="pointer-events-none absolute right-0 bottom-0 left-0 h-28 bg-linear-to-t from-white to-transparent"
-        aria-hidden="true"
-      />
     </div>
   );
 }
@@ -386,7 +360,7 @@ function DownloadButton() {
   return (
     <div
       ref={containerRef}
-      className="relative inline-flex text-sm font-medium"
+      className="relative inline-flex h-12 text-sm whitespace-nowrap sm:h-14 sm:text-base"
     >
       <a
         href={preferredDownload.url}
@@ -401,7 +375,7 @@ function DownloadButton() {
             event,
           )
         }
-        className="inline-flex items-center gap-1.5 rounded-l-full bg-[#181613] py-3 pr-2 pl-4 text-[13px] text-white sm:pl-5 sm:text-sm"
+        className="surface-dark inline-flex items-center gap-2 rounded-l-full pr-2 pl-4 text-white sm:pr-3 sm:pl-6"
       >
         {getPlatformIcon(preferredSection.platform, 16)}
         <span>{preferredLabel}</span>
@@ -412,14 +386,14 @@ function DownloadButton() {
         aria-expanded={open}
         aria-haspopup="menu"
         onClick={() => setOpen((previous) => !previous)}
-        className="inline-flex h-full cursor-pointer items-center rounded-r-full bg-[#181613] py-3 pr-3 pl-2 text-white"
+        className="surface-dark inline-flex h-full cursor-pointer items-center rounded-r-full border-l border-white/15 pr-3 pl-2 text-white sm:pr-5 sm:pl-3"
       >
         <CaretDown size={17} weight="bold" aria-hidden="true" />
       </button>
       {open && (
         <div
           role="menu"
-          className="surface border-color-brand absolute top-[calc(100%+0.5rem)] left-1/2 z-10 w-72 max-w-[calc(100vw-2.5rem)] -translate-x-1/2 rounded-2xl border p-2 text-left shadow-[0_14px_40px_rgba(24,22,19,0.12)]"
+          className="surface border-color-brand absolute top-[calc(100%+0.5rem)] left-0 z-30 w-72 max-w-[calc(100vw-2.5rem)] rounded-2xl border p-2 text-left text-sm shadow-[0_14px_40px_rgba(24,22,19,0.12)] transition-[translate,opacity] motion-safe:starting:-translate-y-1 motion-safe:starting:opacity-0"
         >
           {orderedSections.map((section) =>
             section.downloads.map((download) => {

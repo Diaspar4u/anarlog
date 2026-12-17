@@ -19,6 +19,8 @@ pub struct SessionTranscript {
     pub segments: Vec<Arc<RenderedTranscriptSegment>>,
     pub transcripts: Vec<Transcript>,
     pub self_identity: super::speaker::SelfIdentity,
+    pub speaker_context: Option<anlg_transcript::SpeakerContext>,
+    pub sole_remote: Option<RenderTranscriptHuman>,
 }
 
 #[derive(Clone)]
@@ -59,16 +61,9 @@ pub struct SegmentTextCommit {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SplitExpectedSource {
-    /// Snapshot of the target segment's words in rendered chronological order when the draft
-    /// or split preview was anchored.
     pub words: Vec<SplitSourceWord>,
-    /// Texts of any in-flight `edit_segment_text` saves already queued ahead of this mutation
-    /// by the same editor, in FIFO submission order.
     pub pending_save_texts: Vec<String>,
-    /// Rendered speaker key of the target segment when the draft or split preview was anchored.
     pub segment_key: Option<anlg_transcript::SegmentKey>,
-    /// Last known non-empty normalized text per word ID in the editor, used when aligning
-    /// restored text back into cues emptied by an earlier autosave.
     pub alignment_baseline: std::collections::HashMap<String, String>,
 }
 
@@ -88,9 +83,6 @@ pub enum SpeakerScope {
         channel: i32,
         speaker_index: i32,
     },
-    /// Every segment in the selected transcript (and across other session transcripts when the
-    /// speaker is already identified or on `DirectMic`) rendering with the same unnumbered speaker
-    /// key and rendered speaker label, persisted as a word-scoped (`"segment"`) assignment.
     AllUnnumbered {
         key: anlg_transcript::SegmentKey,
         speaker_label: String,
@@ -106,6 +98,23 @@ impl TranscriptStore {
         session: SessionId,
         cancel: CancellationToken,
     ) -> Result<Reply<SessionTranscript>> {
+        self.load_session(session, cancel, true)
+    }
+
+    pub fn load_folded(
+        &self,
+        session: SessionId,
+        cancel: CancellationToken,
+    ) -> Result<Reply<SessionTranscript>> {
+        self.load_session(session, cancel, false)
+    }
+
+    fn load_session(
+        &self,
+        session: SessionId,
+        cancel: CancellationToken,
+        replay: bool,
+    ) -> Result<Reply<SessionTranscript>> {
         self.0.read(cancel, move |services| async move {
             let rows = services.executor.execute(
                 "SELECT id, source, metadata_json FROM transcripts WHERE session_id = ? AND deleted_at IS NULL AND EXISTS (SELECT 1 FROM sessions WHERE id = transcripts.session_id AND deleted_at IS NULL AND (locked = 0 OR id IN (SELECT value FROM json_each(?)))) ORDER BY started_at_ms, created_at, id".into(),
@@ -119,18 +128,24 @@ impl TranscriptStore {
                     super::speaker::parse_metadata_self_override(row["metadata_json"].as_str()),
                     !super::speaker::is_imported_source(row["source"].as_str()),
                 ));
-                transcripts.push(load(&services, id.into()).await?);
+                transcripts.push(load_snapshot(&services, id.into(), replay).await?);
             }
             let self_identity = super::speaker::load_self_identity(&services).await?;
             let speaker_context =
                 super::speaker::load_session_speaker_context(&services, &session.0).await?;
-            let participant_rows = services.executor.execute(
-                "SELECT DISTINCT human_id FROM session_participants WHERE session_id = ? AND deleted_at IS NULL AND human_id <> '' AND source <> 'excluded'".into(),
+            let participants = services.executor.execute(
+                "SELECT p.human_id, h.name, p.display_name FROM session_participants p LEFT JOIN humans h ON h.id = p.human_id AND h.deleted_at IS NULL WHERE p.session_id = ? AND p.deleted_at IS NULL AND p.source <> 'excluded' AND (p.human_id = '' OR p.human_id IS NOT (SELECT s.owner_user_id FROM sessions s WHERE s.id = p.session_id)) ORDER BY p.created_at, p.id".into(),
                 vec![json!(session)],
             ).await.map_err(failure)?;
-            let participant_human_ids = participant_rows
-                .into_iter()
-                .filter_map(|row| row["human_id"].as_str().map(str::to_owned))
+            let participants: Vec<RenderTranscriptHuman> = participants
+                .iter()
+                .map(|row| {
+                    super::speaker::render_participant(
+                        row["human_id"].as_str().unwrap_or_default(),
+                        row["name"].as_str(),
+                        row["display_name"].as_str(),
+                    )
+                })
                 .collect();
             let humans = services.executor.execute(
                 "SELECT DISTINCT h.id AS human_id, h.name FROM humans h WHERE h.deleted_at IS NULL AND (EXISTS (SELECT 1 FROM session_participants p WHERE p.session_id = ? AND p.human_id = h.id AND p.deleted_at IS NULL) OR EXISTS (SELECT 1 FROM transcripts t WHERE t.session_id = ? AND t.deleted_at IS NULL AND json_valid(t.metadata_json) AND json_extract(t.metadata_json, '$.self_human_id') = h.id) OR EXISTS (SELECT 1 FROM transcripts t, json_each(t.speaker_hints_json) j WHERE t.session_id = ? AND t.deleted_at IS NULL AND json_valid(j.value) AND json_valid(json_extract(j.value, '$.value')) AND json_extract(json_extract(j.value, '$.value'), '$.human_id') = h.id))".into(),
@@ -153,17 +168,20 @@ impl TranscriptStore {
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
-            let segments = super::speaker::render_session_transcript_segments(
+            let (segments, sole_remote) = super::speaker::render_session_transcript(
                 entries,
-                speaker_context,
-                participant_human_ids,
+                speaker_context.clone(),
+                &participants,
                 self_identity.human_id.clone(),
                 humans,
-            )
-            .into_iter()
-            .map(Arc::new)
-            .collect();
-            Ok(SessionTranscript { segments, transcripts, self_identity })
+            );
+            Ok(SessionTranscript {
+                segments: segments.into_iter().map(Arc::new).collect(),
+                transcripts,
+                self_identity,
+                speaker_context,
+                sole_remote,
+            })
         })
     }
 
@@ -214,9 +232,6 @@ impl TranscriptStore {
         })
     }
 
-    /// Shipping's `updateTranscriptSegmentText`: aligns an edited segment's text back onto its
-    /// words in rendered chronological order, preserving multi-token cue boundaries.
-    /// Returns the committed `content_revision`, updated word snapshots, and advanced cue baseline.
     pub fn edit_segment_text(
         &self,
         id: Arc<str>,
@@ -402,8 +417,6 @@ impl TranscriptStore {
         self.assign_participants(session, vec![assignment], previous_human, new_name)
     }
 
-    /// One person for assignments in several transcripts (the selection bar's Change speaker),
-    /// committed together; every assignment must name the same person.
     pub fn assign_participants(
         &self,
         session: SessionId,
@@ -456,8 +469,6 @@ impl TranscriptStore {
                 ));
                 snapshots.push(load(&services, id).await?);
             }
-            // Render the complete current session transcripts (including all replayed live deltas)
-            // so unnumbered Apply to all never misses live turns outside a capped preview or stale baseline.
             let rendered_session = if has_unnumbered_all {
                 let mut hint_human_ids: std::collections::BTreeSet<String> =
                     std::collections::BTreeSet::new();
@@ -503,7 +514,7 @@ impl TranscriptStore {
                 Some(super::speaker::render_session_transcript_segments(
                     entries,
                     speaker_context.clone(),
-                    Vec::new(),
+                    &[],
                     self_identity.human_id.clone(),
                     humans,
                 ))
@@ -574,7 +585,7 @@ impl TranscriptStore {
                             default_direct_mic_self: *default_direct_mic_self,
                         }],
                         speaker_context.clone(),
-                        Vec::new(),
+                        &[],
                         self_identity.human_id.clone(),
                         self_identity.render_human().into_iter().collect(),
                     );
@@ -665,10 +676,6 @@ impl TranscriptStore {
         })
     }
 
-    /// Shipping's `splitTranscriptSpeaker`, extended to isolate an arbitrary target byte range
-    /// (collapsed cursor tail or selected slice) into its own speaker block while committing
-    /// pending text edits and preserving word timestamps and hints in one transaction.
-    /// Returns the committed `content_revision`.
     pub fn split_speaker(
         &self,
         session: SessionId,
@@ -741,9 +748,6 @@ impl TranscriptStore {
         })
     }
 
-    /// Shipping's `mergeTranscriptSegments`: the words join the first selected segment's
-    /// speaker, assigned to its person when it has one, otherwise renumbered to its provider
-    /// speaker index.
     pub fn merge(
         &self,
         id: Arc<str>,
@@ -815,7 +819,6 @@ fn segment_text(
     if selected.is_empty() {
         return Vec::new();
     }
-    // Mirror `normalize_words`'s stable sort by `start_ms` so cue alignment matches rendered order.
     selected.sort_by_key(|&index| words[index].start_ms);
     let tokens = token_spans(text);
     let spans = if tokens.is_empty() {
@@ -875,9 +878,6 @@ fn interpolate_ms(
     (start_ms + (duration * ratio).round() as i64).clamp(start_ms, end_ms.max(start_ms))
 }
 
-/// Propagates a split word's pre-existing `provider_speaker_index` and word-scoped (`"segment"`)
-/// speaker hints onto newly generated split word IDs so non-target sibling pieces keep their
-/// original speaker identity after `apply_assignment` reassigns only the target range.
 fn propagate_split_word_hints(hints: &mut Vec<Value>, cloned_from: &[(String, Vec<String>)]) {
     if cloned_from.is_empty() {
         return;
@@ -974,8 +974,6 @@ fn lcs_anchors<'a>(orig: &[(&'a str, usize, bool)], edited: &[&'a str]) -> Vec<(
     let m = orig.len();
     let n = edited.len();
     let cols = n + 1;
-    // Maximize matched live tokens first, breaking ties by total matches (including remembered
-    // empty-cue tokens) so an undo restores deleted cues without stealing tokens from live cues.
     let mut dp = vec![(0u32, 0u32); (m + 1) * cols];
     for i in (0..m).rev() {
         let live = u32::from(!orig[i].2);
@@ -1049,11 +1047,6 @@ fn assign_gap(
     owners.extend(std::iter::repeat_n(0, new_len));
 }
 
-/// Retains remembered empty-cue (ghost) anchors only when they represent an in-place restoration
-/// between surviving live anchors: no live token in that gap was replaced or deleted, every token
-/// added in that gap matches a remembered cue, and every matched cue restores all of its
-/// remembered tokens. This prevents a replacement word with the same spelling as a previously
-/// deleted cue from inheriting the deleted cue's timestamp.
 fn filter_ghost_anchors(
     orig: &[(&str, usize, bool)],
     new_len: usize,
@@ -1125,11 +1118,6 @@ fn filter_ghost_anchors(
     kept
 }
 
-/// Aligns whitespace-delimited tokens in `text` back to the original stored `Word` records so
-/// unchanged multi-token cues keep their exact byte spans and intervals, and edits inside or
-/// between cues map onto the corresponding word spans before splitting. Empty cues with an entry
-/// in `alignment_baseline` act as lower-priority anchors so undoing a deletion after autosave
-/// returns tokens to their original timed record without shifting unrelated edits into deleted cues.
 fn align_words_to_text_spans(
     words: &[&Word],
     text: &str,
@@ -1363,8 +1351,6 @@ fn validate_split_source(
         words_match_source(selected_words, &expected.words)
             .then(|| expected.alignment_baseline.clone())
     } else {
-        // Prefer the latest matching projected state so cyclic word edits pick the baseline
-        // advanced through prior FIFO saves instead of the stale pre-queue baseline.
         project_segment_text_states(
             &expected.words,
             &expected.pending_save_texts,
@@ -1412,7 +1398,6 @@ fn validate_split_source(
     })
 }
 
-/// The number of words moved to `human_id` (zero for a text-only edit), or None when nothing changed.
 fn split_segment_speaker(
     snapshot: &mut Transcript,
     word_ids: &[String],
@@ -1429,8 +1414,6 @@ fn split_segment_speaker(
     {
         return Err(ServiceError::Conflict);
     }
-    // Mirror `normalize_words`'s stable sort by `start_ms` so word order matches the editor's
-    // rendered text and split fragments never leapfrog an overlapping successor.
     let mut ordered_indices: Vec<usize> = (0..snapshot.words.len()).collect();
     ordered_indices.sort_by_key(|&index| snapshot.words[index].start_ms);
     let mut next_start_by_index: Vec<Option<i64>> = vec![None; snapshot.words.len()];
@@ -1517,9 +1500,6 @@ fn split_segment_speaker(
         let before = normalize_whitespace(&text[word_start..sel_start]);
         let target = normalize_whitespace(&text[sel_start..sel_end]);
         let after = normalize_whitespace(&text[sel_end..word_end]);
-        // Interpolate across the original word interval, then clamp each resulting boundary to
-        // `split_ceiling` so overlapping captions keep their source order under `normalize_words`
-        // without shifting earlier split points prematurely.
         let split_ceiling = next_start_by_index[word_index].map_or_else(
             || word.end_ms.max(word.start_ms),
             |next| word.end_ms.min(next).max(word.start_ms),
@@ -1645,9 +1625,6 @@ enum SegmentHintTrim {
     Removed,
 }
 
-/// Removes `removed` word IDs from a word-scoped (`"segment"`) speaker assignment hint.
-/// Keeps remaining word IDs intact and re-anchors the hint when its anchor word was removed
-/// or its id collides with `reserved_id`.
 fn trim_segment_assignment_hint(
     mut hint: Value,
     removed: &std::collections::HashSet<&str>,
@@ -1699,9 +1676,6 @@ fn trim_segment_assignment_hint(
     SegmentHintTrim::Retained(hint)
 }
 
-/// Shipping's `unifyProviderSpeakerIndex`: the words' provider speaker index becomes
-/// `speaker_index`, and person assignments are stripped from those words while keeping
-/// any unselected words in multi-turn segment hints intact.
 fn unify_speaker_index(snapshot: &mut Transcript, word_ids: &[String], speaker_index: i32) {
     let selected: std::collections::HashSet<&str> = word_ids.iter().map(String::as_str).collect();
     let mut used_ids: std::collections::HashSet<String> = snapshot
@@ -1823,11 +1797,6 @@ fn matching_speaker_word_ids(
     word_ids
 }
 
-/// Only expand an unnumbered `Apply to all` assignment into unselected transcripts
-/// when there is independent identity evidence: an already-assigned person or a matching
-/// non-anonymous local/identified `DirectMic` channel. Unidentified remote, mixed-channel,
-/// external-import, and imported-anonymous turns stay within their selected transcript(s)
-/// so separate calls or imported anonymous speakers do not overwrite each other.
 fn can_expand_unnumbered_across_transcripts(
     target_key: &anlg_transcript::SegmentKey,
     source_self_override: &super::speaker::TranscriptSelfOverride,
@@ -1853,9 +1822,6 @@ fn can_expand_unnumbered_across_transcripts(
     )
 }
 
-/// Collects the word IDs in `transcript_words` belonging to every rendered segment
-/// that shares the target segment's `SegmentKey`, rendered `speaker_label`, and provisional
-/// speaker identity.
 pub(crate) fn same_speaker_word_ids_in_transcript(
     rendered: &[RenderedTranscriptSegment],
     transcript_words: &std::collections::HashSet<&str>,
@@ -2031,6 +1997,10 @@ pub(super) async fn journal(
 }
 
 pub(super) async fn load(services: &Services, id: Arc<str>) -> Result<Transcript> {
+    load_snapshot(services, id, true).await
+}
+
+async fn load_snapshot(services: &Services, id: Arc<str>, replay: bool) -> Result<Transcript> {
     let rows = services.executor.execute(
         "SELECT t.started_at_ms, t.content_revision, t.words_json, t.speaker_hints_json, COALESCE(l.next_sequence, 0) AS next_sequence FROM transcripts t LEFT JOIN transcript_live_state l ON l.transcript_id = t.id JOIN sessions s ON s.id = t.session_id WHERE t.id = ? AND t.deleted_at IS NULL AND s.deleted_at IS NULL AND (s.locked = 0 OR s.id IN (SELECT value FROM json_each(?)))".into(),
         vec![json!(id), super::access::param()],
@@ -2053,6 +2023,9 @@ pub(super) async fn load(services: &Services, id: Arc<str>) -> Result<Transcript
     };
     for word in &transcript.words {
         word.validate()?;
+    }
+    if !replay {
+        return Ok(transcript);
     }
     let mut sequence = -1;
     loop {
@@ -2169,8 +2142,6 @@ mod tests {
         let texts: Vec<&str> = words.iter().map(|word| word.text.as_str()).collect();
         assert_eq!(texts, ["Bye", "", "", "kept"]);
 
-        // Out-of-order multi-token cues align in rendered chronological order without shifting
-        // unchanged tokens across cue intervals.
         let mut cues = vec![
             word("c1", "Good morning", 1500, 2500),
             word("c0", "Hello there", 0, 1000),
@@ -2566,7 +2537,6 @@ mod tests {
         assert_ne!(w2, "Alice");
         assert_ne!(w4, "Alice");
 
-        // Reassigning Alice to Bob with previous_human propagates across both transcripts.
         store
             .assign_participant(
                 SessionId("s".into()),
@@ -2629,6 +2599,7 @@ mod tests {
         };
         sql("INSERT INTO sessions (id, title) VALUES ('s', 'Two Calls')").await;
         sql("INSERT INTO humans (id, name) VALUES ('alice', 'Alice'), ('bob', 'Bob'), ('carol', 'Carol')").await;
+        sql("INSERT INTO session_participants (id, session_id, human_id, source) VALUES ('p-alice', 's', 'alice', 'manual'), ('p-bob', 's', 'bob', 'manual')").await;
         sql(
             r#"INSERT INTO transcripts (id, session_id, started_at_ms, ended_at_ms, words_json)
             VALUES
@@ -2763,8 +2734,6 @@ mod tests {
             "second call's mixed-channel turn must not be overwritten"
         );
 
-        // Once t2 explicitly shares Alice's identity, renaming Alice with previous_human
-        // still propagates across both transcripts while leaving unrelated turns intact.
         store
             .assign_participant(
                 SessionId("s".into()),
@@ -2845,7 +2814,6 @@ mod tests {
             })
         };
 
-        // 1. Mid-word cursor split ignores trailing whitespace and interpolates timestamps cleanly.
         let mut transcript = Transcript {
             id: "t".into(),
             started_at: 0,
@@ -2902,8 +2870,6 @@ mod tests {
             ]
         );
 
-        // 2. Three-way selection split inside a single already-assigned word propagates both
-        // provider_speaker_index and the existing segment hint onto the trailing sibling.
         let mut single_word = Transcript {
             id: "t2".into(),
             started_at: 0,
@@ -2980,7 +2946,6 @@ mod tests {
             extra: Default::default(),
         };
 
-        // 1. Unchanged imported multi-token cues keep their exact cue boundaries and intervals.
         let mut cues = Transcript {
             id: "t-cues".into(),
             started_at: 0,
@@ -3014,8 +2979,6 @@ mod tests {
             ]
         );
 
-        // 2. Mixed multi-token + single-token records preserve boundaries on whole-record
-        // selection and still interpolate cleanly when a selection cuts through a cue.
         let mut mixed = Transcript {
             id: "t-mixed".into(),
             started_at: 0,
@@ -3074,7 +3037,6 @@ mod tests {
             [("Alpha", 0, 60), ("beta", 60, 100), ("gamma", 100, 300)]
         );
 
-        // 3. Edits inside an earlier multi-token cue align to that cue without shifting later cues.
         let mut edited = Transcript {
             id: "t-edited".into(),
             started_at: 0,
@@ -3134,8 +3096,6 @@ mod tests {
             })
         };
 
-        // 1. Overlapping cue where the split point already precedes the next cue interpolates
-        // across the original word interval (0..2000 -> 800 ms, not 600 ms).
         let mut early_split = Transcript {
             id: "t-overlap-early".into(),
             started_at: 0,
@@ -3165,8 +3125,6 @@ mod tests {
             [("He", 0, 800), ("llo", 800, 2000), ("world", 1500, 3000)]
         );
 
-        // 2. 2-way split inside an overlapping cue ("Hello" 0..2000, "world" 1000..3000) at Hell|o
-        // clamps the interpolated boundary (1600 ms) to the next cue's start (1000 ms).
         let mut overlap = Transcript {
             id: "t-overlap".into(),
             started_at: 0,
@@ -3203,8 +3161,6 @@ mod tests {
             .collect();
         assert_eq!(summary, [("Speaker 1", "Hell"), ("Bob", "o world")]);
 
-        // 3. 3-way split inside an overlapping cue ("Hello" 0..2000, "world" 1000..3000) on "ll"
-        // keeps t1 at 800 ms and clamps t2 to 1000 ms.
         let mut three_way = Transcript {
             id: "t-overlap-3".into(),
             started_at: 0,
@@ -3273,7 +3229,6 @@ mod tests {
             alignment_baseline: std::collections::HashMap::new(),
         };
 
-        // 1. Concurrent mid-word split changed `w1` to `wor` + `ld`: stale preview must be rejected.
         let mut stale_mid = Transcript {
             id: "t".into(),
             started_at: 0,
@@ -3305,7 +3260,6 @@ mod tests {
             ["Hello", "wor", "ld"]
         );
 
-        // 2. Concurrent between-words split reassigned `w1` without changing word text: must reject.
         let mut stale_speaker = Transcript {
             id: "t".into(),
             started_at: 0,
@@ -3336,7 +3290,6 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, ServiceError::Conflict));
 
-        // 3. Unchanged source allows pending local edits to apply cleanly.
         let mut unchanged = Transcript {
             id: "t".into(),
             started_at: 0,
@@ -3375,9 +3328,6 @@ mod tests {
             extra: Default::default(),
         };
 
-        // Both interpolated boundaries (750 and 1250 ms) exceed next cue start (500 ms):
-        // boundaries redistribute within 0..500 ms so the middle fragment keeps positive duration
-        // and distinct playback start while staying ordered before the next cue.
         let mut overlapping = Transcript {
             id: "t-overlap-middle".into(),
             started_at: 0,
@@ -3417,8 +3367,6 @@ mod tests {
         assert!(timings[1].1 < timings[2].1);
         assert!(timings[2].1 <= timings[3].1);
 
-        // Even with only 1 ms of headroom before the next cue, the middle fragment keeps a 1 ms
-        // interval and distinct start time from the trailing fragment.
         let mut tight = Transcript {
             id: "t-overlap-tight".into(),
             started_at: 0,
@@ -3480,7 +3428,6 @@ mod tests {
             })
         };
 
-        // 1. Selecting "or" inside Bob's "world" and choosing Bob is a no-op with no fragmentation.
         let mut unchanged = Transcript {
             id: "t-same-speaker".into(),
             started_at: 0,
@@ -3496,7 +3443,6 @@ mod tests {
         assert_eq!(unchanged.words.len(), 1);
         assert_eq!(unchanged.words[0].text, "world");
 
-        // 2. Pending text edit with the same speaker saves the edit without fragmenting the word.
         let mut edited = Transcript {
             id: "t-same-speaker-edit".into(),
             started_at: 0,
@@ -3549,15 +3495,12 @@ mod tests {
         .into_iter()
         .collect();
 
-        // Autosave after deleting "world" empties w1.
         segment_text(&mut words, &ids, "Hello today", &baseline);
         assert_eq!(
             words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>(),
             ["Hello", "", "today"]
         );
 
-        // Editing "today" -> "tomorrow" while w1 stays deleted keeps w1 empty instead of shifting
-        // "tomorrow" into w1's timestamp.
         let mut edited_other = words.clone();
         segment_text(&mut edited_other, &ids, "Hello tomorrow", &baseline);
         assert_eq!(
@@ -3572,7 +3515,6 @@ mod tests {
             ]
         );
 
-        // Undoing the deletion restores "world" back into w1 at its original 1000 ms interval.
         segment_text(&mut words, &ids, "Hello world today", &baseline);
         assert_eq!(
             words
@@ -3612,7 +3554,6 @@ mod tests {
         ];
         segment_text(&mut after_delete, &ids, "Hello today", &baseline);
 
-        // Replacing "today" (w2, 2000 ms) with "world" must keep w1 empty and save at w2.
         let mut replace_following = after_delete.clone();
         segment_text(&mut replace_following, &ids, "Hello world", &baseline);
         assert_eq!(
@@ -3623,7 +3564,6 @@ mod tests {
             [("w0", "Hello", 0), ("w1", "", 1000), ("w2", "world", 2000),]
         );
 
-        // Replacing "Hello" (w0, 0 ms) with "world" must keep w1 empty and save at w0.
         let mut replace_preceding = after_delete.clone();
         segment_text(&mut replace_preceding, &ids, "world today", &baseline);
         assert_eq!(
@@ -3634,7 +3574,6 @@ mod tests {
             [("w0", "world", 0), ("w1", "", 1000), ("w2", "today", 2000),]
         );
 
-        // Appending "world" after "today" must attach to w2 instead of resurrecting w1.
         let mut append_after = after_delete.clone();
         segment_text(&mut append_after, &ids, "Hello today world", &baseline);
         assert_eq!(
@@ -3649,8 +3588,6 @@ mod tests {
             ]
         );
 
-        // Inserting a brand-new phrase containing "world" between w0 and w2 must not pull
-        // "world" into deleted w1.
         let mut insert_phrase = after_delete;
         segment_text(
             &mut insert_phrase,
@@ -3752,7 +3689,6 @@ mod tests {
             alignment_baseline: initial_baseline.clone(),
         };
 
-        // Queue all four edits before awaiting any reply, mirroring rapid edits with replies pending.
         let r1 = store
             .edit_segment_text(
                 "t".into(),
@@ -3837,7 +3773,6 @@ mod tests {
             ],
         );
 
-        // Speaker split with pending edits also uses the advanced baseline to restore "earth" on w1.
         let mut after_delete = Transcript {
             id: "t".into(),
             started_at: 0,
@@ -3893,7 +3828,6 @@ mod tests {
             ]
         );
 
-        // External changes that do not match any local write must still be rejected as Conflict.
         sql(r#"UPDATE transcripts SET words_json = '[
               {"id":"w0","text":"Hello earth","start_ms":0,"end_ms":200,"channel":0},
               {"id":"w1","text":"","start_ms":1000,"end_ms":1200,"channel":0},
@@ -3992,7 +3926,6 @@ mod tests {
             .unwrap();
         assert_eq!(labels().await, ["Jane Doe", "Speaker 1"]);
 
-        // Switching to a contact with a blank/whitespace name falls back to "You".
         ops::submit(&runtime, Write::SetSelfHuman(Some("blank".into())))
             .unwrap()
             .receive()
@@ -4000,7 +3933,6 @@ mod tests {
             .unwrap();
         assert_eq!(labels().await, ["You", "Speaker 1"]);
 
-        // Renaming the marked contact to a non-empty name updates rendering; clearing reverts.
         ops::submit(
             &runtime,
             Write::UpdateHuman {
@@ -4022,7 +3954,6 @@ mod tests {
             .unwrap();
         assert_eq!(labels().await, ["You", "Speaker 1"]);
 
-        // Shared microphone capture context keeps channel 0 anonymous even when "This is me" is set.
         ops::submit(&runtime, Write::SetSelfHuman(Some("me".into())))
             .unwrap()
             .receive()
@@ -4030,6 +3961,74 @@ mod tests {
             .unwrap();
         sql(r#"UPDATE sessions SET metadata_json = '{"speaker_context":{"intervals":[{"start_ms":0,"end_ms":1000,"active_call":false,"calendar_call":false,"mic_isolated":false,"shared_microphone":true,"title":"","self_names":[],"participants":[]}]}}' WHERE id = 's'"#).await;
         assert_eq!(labels().await, ["Speaker 1", "Speaker 2"]);
+
+        runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn summary_and_chat_transcript_names_remote_voices_after_the_only_other_participant() {
+        use crate::workspace::contacts::ops::{self, Write};
+
+        let directory = tempfile::tempdir().unwrap();
+        let (runtime, ready) = RuntimeHandle::start(desktop_runtime::Profile {
+            database: directory.path().join("library.sqlite"),
+        })
+        .unwrap();
+        ready.receive().await.unwrap();
+        let sql = |sql: &'static str| {
+            let runtime = runtime.clone();
+            async move {
+                runtime
+                    .submit(move |services| async move {
+                        services
+                            .executor
+                            .execute(sql.into(), vec![])
+                            .await
+                            .map_err(failure)
+                    })
+                    .unwrap()
+                    .receive()
+                    .await
+                    .unwrap()
+            }
+        };
+        sql("INSERT INTO sessions (id, title, owner_user_id) VALUES ('s', 'Sync', 'account')")
+            .await;
+        sql("INSERT INTO humans (id, name) VALUES ('me', 'Jane Doe'), ('ana', 'Ana Lima'), ('ben', 'Ben Ortiz'), ('account', '')").await;
+        sql(
+            r#"INSERT INTO transcripts (id, session_id, started_at_ms, ended_at_ms, words_json)
+            VALUES ('t', 's', 0, 1000, '[{"id":"w1","text":"My line","start_ms":0,"end_ms":200,"channel":0},{"id":"w2","text":"Remote line","start_ms":300,"end_ms":500,"channel":1}]')"#,
+        )
+        .await;
+        sql("INSERT INTO session_participants (id, session_id, human_id, source) VALUES ('p-me', 's', 'me', 'manual'), ('p-account', 's', 'account', 'manual'), ('p-ana', 's', 'ana', 'auto')").await;
+        ops::submit(&runtime, Write::SetSelfHuman(Some("me".into())))
+            .unwrap()
+            .receive()
+            .await
+            .unwrap();
+
+        let store = TranscriptStore(runtime.clone());
+        let labels = || async {
+            store
+                .load(SessionId("s".into()), CancellationToken::new())
+                .unwrap()
+                .receive()
+                .await
+                .unwrap()
+                .segments
+                .into_iter()
+                .map(|seg| seg.speaker_label.clone())
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(labels().await, ["Jane Doe", "Ana Lima"]);
+
+        sql("INSERT INTO session_participants (id, session_id, human_id, display_name, source) VALUES ('p-guest', 's', '', 'Cy Park', 'auto')").await;
+        assert_eq!(labels().await, ["Jane Doe", "Speaker 1"]);
+
+        sql("UPDATE session_participants SET deleted_at = '2026-01-01T00:00:00Z' WHERE id = 'p-guest'").await;
+        sql("INSERT INTO session_participants (id, session_id, human_id, source) VALUES ('p-ben', 's', 'ben', 'manual')").await;
+        assert_eq!(labels().await, ["Jane Doe", "Speaker 1"]);
 
         runtime.shutdown().await.unwrap();
     }
@@ -4092,7 +4091,6 @@ mod tests {
             }
         };
 
-        // With "This is me" cleared, both imported Anonymous and local Inherit render "You".
         assert_eq!(label_for("a1").await, "You");
         assert_eq!(label_for("a2").await, "You");
         assert_eq!(label_for("l1").await, "You");
@@ -4104,7 +4102,6 @@ mod tests {
             speaker_human_id: None,
         };
 
-        // Local Apply to all fans out across local Inherit transcripts while excluding imported Anonymous.
         store
             .assign_participant(
                 SessionId("s".into()),
@@ -4138,8 +4135,6 @@ mod tests {
         );
         assert_eq!(label_for("a2").await, "You");
 
-        // Adding another local Inherit transcript and applying to all on the imported Anonymous
-        // transcript must update all matching turns in t_anon without touching the local transcript.
         sql(
             r#"INSERT INTO transcripts (id, session_id, started_at_ms, ended_at_ms, metadata_json, words_json)
             VALUES ('t_local3', 's', 6000, 7000, '{}', '[{"id":"l3","text":"Local3","start_ms":0,"end_ms":200,"channel":0}]')"#,

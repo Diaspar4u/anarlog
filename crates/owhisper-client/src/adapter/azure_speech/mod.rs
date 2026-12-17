@@ -14,6 +14,9 @@ use crate::error::Error;
 const AZURE_MIN_SPEAKERS: u32 = 2;
 const AZURE_MAX_SPEAKERS: u32 = 35;
 const AZURE_DEFAULT_MAX_SPEAKERS: u32 = 8;
+const AZURE_MAX_PHRASES: usize = 500;
+const MAI_TRANSCRIBE_2_MAX_PHRASES: usize = 200;
+const MAI_TRANSCRIBE_MAX_PHRASE_WORDS: usize = 10_000;
 
 #[derive(Clone, Default)]
 pub struct AzureSpeechAdapter;
@@ -88,14 +91,41 @@ async fn do_transcribe_file(
 }
 
 fn transcription_definition(params: &ListenParams) -> serde_json::Value {
-    if let Some(model) = params
+    let mut definition = match params
         .model
         .as_deref()
         .filter(|model| model.starts_with("MAI-Transcribe"))
     {
-        return mai_transcribe_definition(model, params);
+        Some(model) => mai_transcribe_definition(model, params),
+        None => azure_transcribe_definition(params),
+    };
+    let phrases = phrase_list(params);
+    if !phrases.is_empty() {
+        definition["phraseList"] = serde_json::json!({ "phrases": phrases });
     }
+    definition
+}
 
+fn phrase_list(params: &ListenParams) -> Vec<&str> {
+    let max_phrases = match params.model.as_deref() {
+        Some("MAI-Transcribe-2") => MAI_TRANSCRIBE_2_MAX_PHRASES,
+        _ => AZURE_MAX_PHRASES,
+    };
+    let mut words = 0;
+    params
+        .keywords
+        .iter()
+        .map(|keyword| keyword.trim())
+        .filter(|keyword| !keyword.is_empty())
+        .take(max_phrases)
+        .take_while(|phrase| {
+            words += phrase.split_whitespace().count();
+            words <= MAI_TRANSCRIBE_MAX_PHRASE_WORDS
+        })
+        .collect()
+}
+
+fn azure_transcribe_definition(params: &ListenParams) -> serde_json::Value {
     let locales = params
         .languages
         .iter()
@@ -106,8 +136,6 @@ fn transcription_definition(params: &ListenParams) -> serde_json::Value {
     } else {
         serde_json::json!({ "locales": locales })
     };
-    // Fast transcription leaves diarization off unless the definition asks for it,
-    // which collapses every meeting participant onto a single speaker label.
     definition["diarization"] = serde_json::json!({
         "enabled": true,
         "maxSpeakers": azure_max_speakers(params),
@@ -115,10 +143,6 @@ fn transcription_definition(params: &ListenParams) -> serde_json::Value {
     definition
 }
 
-/// MAI-Transcribe runs through fast transcription's `enhancedMode`. It takes at most one ISO 639-1
-/// locale and detects the language, including code switching, when none is set. Its timestamps
-/// default to none, which leaves `phrases[].words` empty, so it asks for word timestamps:
-/// https://learn.microsoft.com/en-us/azure/ai-services/speech-service/mai-transcribe
 fn mai_transcribe_definition(model: &str, params: &ListenParams) -> serde_json::Value {
     let mut definition = serde_json::json!({
         "enhancedMode": {
@@ -377,6 +401,67 @@ mod tests {
                 },
                 "diarization": { "enabled": true }
             })
+        );
+    }
+
+    #[test]
+    fn meeting_terms_go_in_the_phrase_list_for_every_model() {
+        let params = |model: Option<&str>, keywords: &[&str]| ListenParams {
+            model: model.map(str::to_string),
+            keywords: keywords.iter().map(|keyword| keyword.to_string()).collect(),
+            ..ListenParams::default()
+        };
+        let terms = &["Anarlog", "  Q4 roadmap ", " "];
+
+        for model in [None, Some("fast-transcription"), Some("MAI-Transcribe-2.5")] {
+            assert_eq!(
+                transcription_definition(&params(model, terms))["phraseList"],
+                serde_json::json!({ "phrases": ["Anarlog", "Q4 roadmap"] }),
+                "model: {model:?}"
+            );
+            assert!(
+                transcription_definition(&params(model, &[" "]))
+                    .get("phraseList")
+                    .is_none(),
+                "model: {model:?}"
+            );
+        }
+
+        let many: Vec<String> = (0..AZURE_MAX_PHRASES + 10)
+            .map(|index| format!("term {index}"))
+            .collect();
+        let definition = transcription_definition(&ListenParams {
+            keywords: many,
+            ..ListenParams::default()
+        });
+        assert_eq!(
+            definition["phraseList"]["phrases"].as_array().map(Vec::len),
+            Some(AZURE_MAX_PHRASES)
+        );
+    }
+
+    #[test]
+    fn phrase_list_stays_within_each_models_budget() {
+        let phrase_count = |model: &str, keywords: Vec<String>| {
+            transcription_definition(&ListenParams {
+                model: Some(model.to_string()),
+                keywords,
+                ..ListenParams::default()
+            })["phraseList"]["phrases"]
+                .as_array()
+                .map(Vec::len)
+        };
+        let short: Vec<String> = (0..201).map(|index| format!("term {index}")).collect();
+        assert_eq!(
+            phrase_count("MAI-Transcribe-2", short.clone()),
+            Some(MAI_TRANSCRIBE_2_MAX_PHRASES)
+        );
+        assert_eq!(phrase_count("MAI-Transcribe-2.5", short), Some(201));
+
+        let long = "word ".repeat(MAI_TRANSCRIBE_MAX_PHRASE_WORDS / 2);
+        assert_eq!(
+            phrase_count("MAI-Transcribe-2.5", vec![long.clone(), long.clone(), long]),
+            Some(2)
         );
     }
 

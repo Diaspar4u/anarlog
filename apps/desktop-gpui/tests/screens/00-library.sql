@@ -1,5 +1,6 @@
 -- Fictional library for visual comparison. Times are relative to `now` so Home's Upcoming
--- days and Past notes buckets (Today, 6 days ago, ...) render the same way on every run.
+-- days and Past notes buckets (Today, 6 days ago, ...) render the same way on every run. Just
+-- after the local midnight, a note meant for Today takes a shorter offset so it stays in Today.
 INSERT INTO
   calendars (id, name, enabled, provider, source, color)
 VALUES
@@ -36,17 +37,21 @@ VALUES
     strftime(
       '%Y-%m-%dT%H:%M:%SZ',
       'now',
+      'localtime',
       '+2 days',
       'start of day',
-      '+14 hours'
+      '+14 hours',
+      'utc'
     ),
     strftime(
       '%Y-%m-%dT%H:%M:%SZ',
       'now',
+      'localtime',
       '+2 days',
       'start of day',
       '+14 hours',
-      '+45 minutes'
+      '+45 minutes',
+      'utc'
     ),
     'apple'
   ),
@@ -57,17 +62,21 @@ VALUES
     strftime(
       '%Y-%m-%dT%H:%M:%SZ',
       'now',
+      'localtime',
       '+3 days',
       'start of day',
-      '+10 hours'
+      '+10 hours',
+      'utc'
     ),
     strftime(
       '%Y-%m-%dT%H:%M:%SZ',
       'now',
+      'localtime',
       '+3 days',
       'start of day',
       '+10 hours',
-      '+30 minutes'
+      '+30 minutes',
+      'utc'
     ),
     'apple'
   ),
@@ -86,18 +95,22 @@ VALUES
     strftime(
       '%Y-%m-%dT%H:%M:%SZ',
       'now',
+      'localtime',
       '+1 day',
       'start of day',
       '+9 hours',
-      '+30 minutes'
+      '+30 minutes',
+      'utc'
     ),
     strftime(
       '%Y-%m-%dT%H:%M:%SZ',
       'now',
+      'localtime',
       '+1 day',
       'start of day',
       '+9 hours',
-      '+45 minutes'
+      '+45 minutes',
+      'utc'
     ),
     'apple'
   ),
@@ -108,18 +121,22 @@ VALUES
     strftime(
       '%Y-%m-%dT%H:%M:%SZ',
       'now',
+      'localtime',
       '+1 day',
       'start of day',
       '+18 hours',
-      '+30 minutes'
+      '+30 minutes',
+      'utc'
     ),
     strftime(
       '%Y-%m-%dT%H:%M:%SZ',
       'now',
+      'localtime',
       '+1 day',
       'start of day',
       '+19 hours',
-      '+30 minutes'
+      '+30 minutes',
+      'utc'
     ),
     'apple'
   );
@@ -136,7 +153,15 @@ VALUES
   (
     's-welcome',
     'Welcome to Anarlog',
-    strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-90 minutes'),
+    strftime(
+      '%Y-%m-%dT%H:%M:%SZ',
+      'now',
+      CASE
+        WHEN date('now', '-90 minutes', 'localtime') = date('now', 'localtime') THEN '-90 minutes'
+        WHEN date('now', '-3 minutes', 'localtime') = date('now', 'localtime') THEN '-3 minutes'
+        ELSE '+0 seconds'
+      END
+    ),
     '',
     '',
     ''

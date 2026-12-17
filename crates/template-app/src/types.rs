@@ -36,6 +36,8 @@ common_derives! {
     pub struct Participant {
         pub name: String,
         pub job_title: Option<String>,
+        #[serde(default)]
+        pub organization: Option<String>,
     }
 }
 
@@ -107,14 +109,14 @@ mod tests {
         test_macro_participants,
         TestParticipants {
             participants: vec![
-                Participant { name: "Alice".to_string(), job_title: Some("Engineer".to_string()) },
-                Participant { name: "Bob".to_string(), job_title: None },
+                Participant { name: "Alice".to_string(), job_title: Some("Engineer".to_string()), organization: Some("Acme".to_string()) },
+                Participant { name: "Bob".to_string(), job_title: None, organization: None },
             ],
         },
         @"
 
 
-    - Alice (Engineer)
+    - Alice (Engineer at Acme)
 
     - Bob
     "
@@ -183,15 +185,19 @@ mod tests {
         test_macro_participants_list,
         TestParticipantsList {
             participants: vec![
-                Participant { name: "Alice".to_string(), job_title: Some("CEO".to_string()) },
-                Participant { name: "Bob".to_string(), job_title: None },
+                Participant { name: "Alice".to_string(), job_title: Some("CEO".to_string()), organization: Some("Acme".to_string()) },
+                Participant { name: "Bob".to_string(), job_title: None, organization: Some("Globex".to_string()) },
+                Participant { name: "Carol".to_string(), job_title: Some("CTO".to_string()), organization: None },
+                Participant { name: "Dan".to_string(), job_title: None, organization: None },
             ],
         },
         @"
 
     Participants:
-    - Alice (CEO)
-      - Bob
+    - Alice (CEO at Acme)
+    - Bob (Globex)
+    - Carol (CTO)
+    - Dan
     "
     );
 

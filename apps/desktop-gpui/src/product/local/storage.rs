@@ -117,7 +117,6 @@ impl PreparedMove {
         })
     }
 
-    /// The host must hold its writer/recording pause until relaunch, including after this call.
     pub fn commit(&self, pointer: &Path, cancel: &CancellationToken) -> Result<CommittedMove> {
         let parent = pointer
             .parent()
@@ -259,22 +258,4 @@ fn inventory(root: &Path, cancel: &CancellationToken) -> Result<BTreeMap<PathBuf
         }
     }
     Ok(result)
-}
-
-pub fn install_copy(source: &Path, target: &Path) -> Result<()> {
-    let mut file = File::open(source).map_err(failure)?;
-    let parent = target
-        .parent()
-        .ok_or_else(|| failure("Missing install directory"))?;
-    fs::create_dir_all(parent).map_err(failure)?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(failure)?;
-    std::io::copy(&mut file, &mut temporary).map_err(failure)?;
-    temporary.flush().map_err(failure)?;
-    temporary
-        .as_file()
-        .set_permissions(file.metadata().map_err(failure)?.permissions())
-        .map_err(failure)?;
-    temporary.as_file().sync_all().map_err(failure)?;
-    temporary.persist_noclobber(target).map_err(failure)?;
-    Ok(())
 }

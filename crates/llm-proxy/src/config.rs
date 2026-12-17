@@ -84,17 +84,10 @@ impl LlmProxyConfig {
         self
     }
 
-    /// Sends requests to OpenRouter's EU host, which routes only to EU endpoints, and offers
-    /// only models that have one.
     pub fn with_eu_residency(mut self) -> Self {
         self.provider = Arc::new(OpenRouterProvider::new(OPENROUTER_EU_URL));
         self.resolver = Arc::new(StaticModelResolver::eu());
         self.models = anarlog_eu_models();
-        self
-    }
-
-    pub fn with_retry_config(mut self, retry_config: RetryConfig) -> Self {
-        self.retry_config = retry_config;
         self
     }
 }

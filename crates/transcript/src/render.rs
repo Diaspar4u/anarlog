@@ -5,7 +5,7 @@ use crate::{
     SpeakerLabeler, WordState, build_segments, render_speaker_label,
 };
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, specta::Type)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct RenderTranscriptWordInput {
     pub id: String,
     pub text: String,
@@ -18,26 +18,26 @@ pub struct RenderTranscriptWordInput {
     pub synthetic_timing: Option<SyntheticTiming>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize, specta::Type)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SyntheticTiming {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chunk_start_ms: Option<f64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, specta::Type)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RenderTranscriptHuman {
     pub human_id: String,
     pub name: String,
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, specta::Type)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct RenderTranscriptInput {
     pub started_at: Option<i64>,
     pub words: Vec<RenderTranscriptWordInput>,
     pub assignments: Vec<IdentityAssignment>,
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, specta::Type)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct RenderTranscriptRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speaker_context: Option<crate::SpeakerContext>,
@@ -49,7 +49,7 @@ pub struct RenderTranscriptRequest {
     pub humans: Vec<RenderTranscriptHuman>,
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, specta::Type)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct RenderedTranscriptSegment {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provisional_speaker: Option<crate::ProvisionalSpeakerLabel>,
@@ -88,9 +88,6 @@ pub(crate) fn render_transcript_segments_ungrouped(
     if let Some(mut segments) = preview {
         for segment in &mut segments {
             if let Some(id) = &segment.key.speaker_human_id {
-                // Unnamed humans are not in `humans` (name <> '' filter) — a
-                // raw UUID is never a good label, so fall back the way
-                // `resolve_speaker` does for the local user.
                 segment.speaker_label = humans
                     .iter()
                     .find(|human| &human.human_id == id)
@@ -130,15 +127,9 @@ pub(crate) fn render_transcript_segments_ungrouped(
             offset_transcript_data(transcript.words, transcript.assignments, offset);
         let segment_options = if let Some(context) = speaker_context.as_ref() {
             let mut options = crate::segment_options_for_assignments(&assignments);
-            // Call-evidence changes split context intervals even while isolation
-            // holds; coalesce overlapping or contiguous isolated ranges so a word
-            // straddling that boundary is still inside a verified isolated period.
             let mut isolated_ranges: Vec<(i64, i64)> = context
                 .intervals
                 .iter()
-                // `resolve_speaker` refuses self-labeling on shared mics; the
-                // range fallback must honor the same guard or index-less room
-                // speech would permanently inherit the owner.
                 .filter(|interval| {
                     interval.mic_isolated == Some(true) && !interval.shared_microphone
                 })
@@ -160,17 +151,12 @@ pub(crate) fn render_transcript_segments_ungrouped(
                 }
             }
             options.isolated_mic_ranges = Some(coalesced);
-            // Verified isolated intervals carry only the local voice, matching
-            // the live engine's `isolated_mic_human` fallback; without it an
-            // index-less word would inherit a guest's channel-level assignment.
             options.isolated_mic_human = self_human_id
                 .as_deref()
                 .filter(|id| !id.is_empty())
                 .map(str::to_owned);
             options
         } else {
-            // A channel identifies an audio source, not a person. Old mobile
-            // recordings have no capture context and can contain several voices.
             crate::segment_options_for_assignments(&assignments)
         };
 

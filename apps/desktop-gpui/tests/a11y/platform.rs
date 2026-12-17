@@ -1,10 +1,5 @@
-//! A windowless GPUI platform whose windows switch AccessKit on as if a screen reader had
-//! connected, and keep the tree updates GPUI sends to the OS adapter. GPUI's own test
-//! platform drops the accessibility callbacks, so the tree can't be built there. Nothing here
-//! reaches the OS: no window, dialog, URL, clipboard, keychain or notification.
-
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
@@ -14,19 +9,28 @@ use std::{
 use futures::channel::oneshot;
 use gpui::{
     A11yCallbacks, ActivityGuard, AnyWindowHandle, BackgroundExecutor, Bounds, Capslock,
-    ClipboardItem, CursorStyle, DispatchEventResult, DisplayId, DummyKeyboardMapper,
+    ClipboardItem, CursorStyle, Decorations, DispatchEventResult, DisplayId, DummyKeyboardMapper,
     ForegroundExecutor, GpuSpecs, Keymap, Menu, MenuItem, Modifiers, NoopTextSystem,
     PathPromptOptions, Pixels, Platform, PlatformAtlas, PlatformDisplay, PlatformInput,
     PlatformInputHandler, PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTextSystem,
     PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions, Scene, Size, Task,
     TestDispatcher, ThermalState, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowControlArea, WindowParams, WindowVisibility, accesskit, point, px,
+    WindowButtonLayout, WindowControlArea, WindowControls, WindowParams, WindowVisibility,
+    accesskit, point, px,
 };
 
 #[derive(Default)]
 pub struct WindowState {
+    #[cfg(target_os = "macos")]
+    pub title_bar_double_clicks: usize,
     pub tree: Option<accesskit::TreeUpdate>,
     pub callbacks: Option<A11yCallbacks>,
+    pub decorations: Decorations,
+    pub controls: WindowControls,
+    pub moves: usize,
+    pub window_menu: Option<Point<Pixels>>,
+    pub appearance_changed: Option<Box<dyn FnMut()>>,
+    pub frame_wakes: Rc<Cell<usize>>,
 }
 
 pub struct A11yPlatform {
@@ -37,8 +41,9 @@ pub struct A11yPlatform {
     pub windows: RefCell<Vec<(AnyWindowHandle, Rc<RefCell<WindowState>>)>>,
     clipboard: RefCell<Option<ClipboardItem>>,
     pub opened_urls: RefCell<Vec<String>>,
-    /// The app asked to quit.
     pub quit: std::cell::Cell<bool>,
+    pub button_layout: Cell<Option<WindowButtonLayout>>,
+    appearance: Rc<Cell<WindowAppearance>>,
     scale_factor: f32,
 }
 
@@ -59,6 +64,8 @@ impl A11yPlatform {
             clipboard: RefCell::default(),
             opened_urls: RefCell::default(),
             quit: Default::default(),
+            button_layout: Cell::new(None),
+            appearance: Rc::default(),
             scale_factor,
         })
     }
@@ -70,6 +77,18 @@ impl A11yPlatform {
             .find(|(window, _)| *window == handle)
             .map(|(_, state)| state.clone())
             .expect("window opened on this platform")
+    }
+
+    pub fn set_appearance(&self, appearance: WindowAppearance) {
+        self.appearance.set(appearance);
+        let windows = self.windows.borrow().clone();
+        for (_, state) in windows {
+            let callback = state.borrow_mut().appearance_changed.take();
+            if let Some(mut callback) = callback {
+                callback();
+                state.borrow_mut().appearance_changed = Some(callback);
+            }
+        }
     }
 }
 
@@ -177,11 +196,16 @@ impl Platform for A11yPlatform {
             state,
             input_handler: None,
             atlas: Arc::new(gpui::HeadlessAtlas::default()),
+            appearance: self.appearance.clone(),
         }))
     }
 
     fn window_appearance(&self) -> WindowAppearance {
-        WindowAppearance::Light
+        self.appearance.get()
+    }
+
+    fn button_layout(&self) -> Option<WindowButtonLayout> {
+        self.button_layout.get()
     }
 
     fn open_url(&self, url: &str) {
@@ -322,6 +346,7 @@ struct Window {
     state: Rc<RefCell<WindowState>>,
     input_handler: Option<PlatformInputHandler>,
     atlas: Arc<dyn PlatformAtlas>,
+    appearance: Rc<Cell<WindowAppearance>>,
 }
 
 impl raw_window_handle::HasWindowHandle for Window {
@@ -366,7 +391,7 @@ impl PlatformWindow for Window {
     }
 
     fn appearance(&self) -> WindowAppearance {
-        WindowAppearance::Light
+        self.appearance.get()
     }
 
     fn display(&self) -> Option<Rc<dyn PlatformDisplay>> {
@@ -429,6 +454,11 @@ impl PlatformWindow for Window {
 
     fn zoom(&self) {}
 
+    #[cfg(target_os = "macos")]
+    fn titlebar_double_click(&self, _: bool, _: bool) {
+        self.state.borrow_mut().title_bar_double_clicks += 1;
+    }
+
     fn toggle_fullscreen(&self) {}
 
     fn is_fullscreen(&self) -> bool {
@@ -457,7 +487,14 @@ impl PlatformWindow for Window {
 
     fn on_close(&self, _: Box<dyn FnOnce()>) {}
 
-    fn on_appearance_changed(&self, _: Box<dyn FnMut()>) {}
+    fn on_appearance_changed(&self, callback: Box<dyn FnMut()>) {
+        self.state.borrow_mut().appearance_changed = Some(callback);
+    }
+
+    fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
+        let wakes = self.state.borrow().frame_wakes.clone();
+        Some(Rc::new(move || wakes.set(wakes.get() + 1)))
+    }
 
     fn draw(&self, _: &Scene) {}
 
@@ -480,7 +517,22 @@ impl PlatformWindow for Window {
 
     fn update_ime_position(&self, _: Bounds<Pixels>) {}
 
-    /// Connects a screen reader at once: GPUI builds the tree from the next frame on.
+    fn window_decorations(&self) -> Decorations {
+        self.state.borrow().decorations
+    }
+
+    fn window_controls(&self) -> WindowControls {
+        self.state.borrow().controls
+    }
+
+    fn start_window_move(&self) {
+        self.state.borrow_mut().moves += 1;
+    }
+
+    fn show_window_menu(&self, position: Point<Pixels>) {
+        self.state.borrow_mut().window_menu = Some(position);
+    }
+
     fn a11y_init(&self, callbacks: A11yCallbacks) {
         (callbacks.activation)();
         self.state.borrow_mut().callbacks = Some(callbacks);

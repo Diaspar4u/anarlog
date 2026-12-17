@@ -3,16 +3,10 @@ use std::collections::HashMap;
 use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
-#[cfg(feature = "specta")]
-use specta::Type;
-
 #[cfg(feature = "utoipa")]
 use utoipa::ToSchema;
 
-// === Enums (response-side with forward-compatible Unknown fallback) ===
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "specta", derive(Type))]
 #[cfg_attr(feature = "utoipa", derive(ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub enum EventStatus {
@@ -24,7 +18,6 @@ pub enum EventStatus {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "specta", derive(Type))]
 #[cfg_attr(feature = "utoipa", derive(ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub enum AccessRole {
@@ -37,7 +30,6 @@ pub enum AccessRole {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "specta", derive(Type))]
 #[cfg_attr(feature = "utoipa", derive(ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub enum AttendeeResponseStatus {
@@ -50,7 +42,6 @@ pub enum AttendeeResponseStatus {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "specta", derive(Type))]
 #[cfg_attr(feature = "utoipa", derive(ToSchema))]
 #[cfg_attr(feature = "utoipa", schema(as = google::EventType))]
 #[serde(rename_all = "camelCase")]
@@ -66,7 +57,6 @@ pub enum EventType {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "specta", derive(Type))]
 #[cfg_attr(feature = "utoipa", derive(ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub enum Transparency {
@@ -77,7 +67,6 @@ pub enum Transparency {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "specta", derive(Type))]
 #[cfg_attr(feature = "utoipa", derive(ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub enum Visibility {
@@ -89,10 +78,7 @@ pub enum Visibility {
     Unknown,
 }
 
-// === Enums (request-side, no Unknown needed) ===
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "specta", derive(Type))]
 #[cfg_attr(feature = "utoipa", derive(ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub enum EventOrderBy {
@@ -100,10 +86,7 @@ pub enum EventOrderBy {
     Updated,
 }
 
-// === Typed enums replacing free-form strings ===
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "specta", derive(Type))]
 #[cfg_attr(feature = "utoipa", derive(ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub enum ConferenceSolutionType {
@@ -116,7 +99,6 @@ pub enum ConferenceSolutionType {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "specta", derive(Type))]
 #[cfg_attr(feature = "utoipa", derive(ToSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum EntryPointType {
@@ -129,7 +111,6 @@ pub enum EntryPointType {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "specta", derive(Type))]
 #[cfg_attr(feature = "utoipa", derive(ToSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum ReminderMethod {
@@ -140,7 +121,6 @@ pub enum ReminderMethod {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "specta", derive(Type))]
 #[cfg_attr(feature = "utoipa", derive(ToSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum NotificationMethod {
@@ -150,7 +130,6 @@ pub enum NotificationMethod {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "specta", derive(Type))]
 #[cfg_attr(feature = "utoipa", derive(ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub enum NotificationType {
@@ -164,7 +143,6 @@ pub enum NotificationType {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "specta", derive(Type))]
 #[cfg_attr(feature = "utoipa", derive(ToSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum ConferenceCreateStatusCode {
@@ -176,7 +154,6 @@ pub enum ConferenceCreateStatusCode {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "specta", derive(Type))]
 #[cfg_attr(feature = "utoipa", derive(ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub enum WorkingLocationType {
@@ -188,7 +165,6 @@ pub enum WorkingLocationType {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "specta", derive(Type))]
 #[cfg_attr(feature = "utoipa", derive(ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub enum AutoDeclineMode {
@@ -200,7 +176,6 @@ pub enum AutoDeclineMode {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "specta", derive(Type))]
 #[cfg_attr(feature = "utoipa", derive(ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub enum ChatStatus {
@@ -211,7 +186,6 @@ pub enum ChatStatus {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "specta", derive(Type))]
 #[cfg_attr(feature = "utoipa", derive(ToSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum BirthdayPropertyType {
@@ -226,7 +200,6 @@ pub enum BirthdayPropertyType {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "specta", derive(Type))]
 #[cfg_attr(feature = "utoipa", derive(ToSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum GadgetDisplay {
@@ -236,10 +209,7 @@ pub enum GadgetDisplay {
     Unknown,
 }
 
-// === Conference nested structs ===
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "specta", derive(Type))]
 #[cfg_attr(feature = "utoipa", derive(ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ConferenceData {
@@ -258,7 +228,6 @@ pub struct ConferenceData {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "specta", derive(Type))]
 #[cfg_attr(feature = "utoipa", derive(ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ConferenceSolution {
@@ -271,7 +240,6 @@ pub struct ConferenceSolution {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "specta", derive(Type))]
 #[cfg_attr(feature = "utoipa", derive(ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ConferenceSolutionKey {
@@ -280,7 +248,6 @@ pub struct ConferenceSolutionKey {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "specta", derive(Type))]
 #[cfg_attr(feature = "utoipa", derive(ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ConferenceCreateRequest {
@@ -293,7 +260,6 @@ pub struct ConferenceCreateRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "specta", derive(Type))]
 #[cfg_attr(feature = "utoipa", derive(ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ConferenceCreateRequestStatus {
@@ -301,7 +267,6 @@ pub struct ConferenceCreateRequestStatus {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "specta", derive(Type))]
 #[cfg_attr(feature = "utoipa", derive(ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct EntryPoint {
@@ -322,7 +287,6 @@ pub struct EntryPoint {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "specta", derive(Type))]
 #[cfg_attr(feature = "utoipa", derive(ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ConferenceProperties {
@@ -330,10 +294,7 @@ pub struct ConferenceProperties {
     pub allowed_conference_solution_types: Option<Vec<ConferenceSolutionType>>,
 }
 
-// === Reminder / notification nested structs ===
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "specta", derive(Type))]
 #[cfg_attr(feature = "utoipa", derive(ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct Reminders {
@@ -344,7 +305,6 @@ pub struct Reminders {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "specta", derive(Type))]
 #[cfg_attr(feature = "utoipa", derive(ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct Reminder {
@@ -353,7 +313,6 @@ pub struct Reminder {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "specta", derive(Type))]
 #[cfg_attr(feature = "utoipa", derive(ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct NotificationSettings {
@@ -362,7 +321,6 @@ pub struct NotificationSettings {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "specta", derive(Type))]
 #[cfg_attr(feature = "utoipa", derive(ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct CalendarNotification {
@@ -371,10 +329,7 @@ pub struct CalendarNotification {
     pub type_: NotificationType,
 }
 
-// === Event-type-specific property structs ===
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "specta", derive(Type))]
 #[cfg_attr(feature = "utoipa", derive(ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct Gadget {
@@ -397,14 +352,12 @@ pub struct Gadget {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "specta", derive(Type))]
 #[cfg_attr(feature = "utoipa", derive(ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct WorkingLocationProperties {
     #[serde(default, rename = "type")]
     pub type_: Option<WorkingLocationType>,
     #[serde(default)]
-    #[cfg_attr(feature = "specta", specta(skip))]
     pub home_office: Option<serde_json::Value>,
     #[serde(default)]
     pub custom_location: Option<CustomLocation>,
@@ -413,7 +366,6 @@ pub struct WorkingLocationProperties {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "specta", derive(Type))]
 #[cfg_attr(feature = "utoipa", derive(ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct CustomLocation {
@@ -422,7 +374,6 @@ pub struct CustomLocation {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "specta", derive(Type))]
 #[cfg_attr(feature = "utoipa", derive(ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct OfficeLocation {
@@ -439,7 +390,6 @@ pub struct OfficeLocation {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "specta", derive(Type))]
 #[cfg_attr(feature = "utoipa", derive(ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct OutOfOfficeProperties {
@@ -450,7 +400,6 @@ pub struct OutOfOfficeProperties {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "specta", derive(Type))]
 #[cfg_attr(feature = "utoipa", derive(ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct FocusTimeProperties {
@@ -463,7 +412,6 @@ pub struct FocusTimeProperties {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "specta", derive(Type))]
 #[cfg_attr(feature = "utoipa", derive(ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct BirthdayProperties {
@@ -475,10 +423,7 @@ pub struct BirthdayProperties {
     pub custom_type_name: Option<String>,
 }
 
-// === Other nested structs ===
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "specta", derive(Type))]
 #[cfg_attr(feature = "utoipa", derive(ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct EventSource {
@@ -487,7 +432,6 @@ pub struct EventSource {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "specta", derive(Type))]
 #[cfg_attr(feature = "utoipa", derive(ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ExtendedProperties {
@@ -498,7 +442,6 @@ pub struct ExtendedProperties {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "specta", derive(Type))]
 #[cfg_attr(feature = "utoipa", derive(ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct EventAttachment {
@@ -514,10 +457,7 @@ pub struct EventAttachment {
     pub file_id: Option<String>,
 }
 
-// === CalendarListEntry resource ===
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "specta", derive(Type))]
 #[cfg_attr(feature = "utoipa", derive(ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct CalendarListEntry {
@@ -564,10 +504,7 @@ pub struct CalendarListEntry {
     pub auto_accept_invitations: Option<bool>,
 }
 
-// === Event resource ===
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "specta", derive(Type))]
 #[cfg_attr(feature = "utoipa", derive(ToSchema))]
 #[cfg_attr(feature = "utoipa", schema(as = google::Event))]
 #[serde(rename_all = "camelCase")]
@@ -659,10 +596,7 @@ pub struct Event {
     pub event_type: Option<EventType>,
 }
 
-// === Sub-resource structs ===
-
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[cfg_attr(feature = "specta", derive(Type))]
 #[cfg_attr(feature = "utoipa", derive(ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct EventDateTime {
@@ -675,7 +609,6 @@ pub struct EventDateTime {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "specta", derive(Type))]
 #[cfg_attr(feature = "utoipa", derive(ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct EventPerson {
@@ -690,7 +623,6 @@ pub struct EventPerson {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[cfg_attr(feature = "specta", derive(Type))]
 #[cfg_attr(feature = "utoipa", derive(ToSchema))]
 #[cfg_attr(feature = "utoipa", schema(as = google::Attendee))]
 #[serde(rename_all = "camelCase")]
@@ -717,10 +649,7 @@ pub struct Attendee {
     pub additional_guests: Option<i32>,
 }
 
-// === Request / Response types ===
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "specta", derive(Type))]
 #[cfg_attr(feature = "utoipa", derive(ToSchema))]
 #[cfg_attr(feature = "utoipa", schema(as = google::ListCalendarsResponse))]
 #[serde(rename_all = "camelCase")]
@@ -738,7 +667,6 @@ pub struct ListCalendarsResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "specta", derive(Type))]
 #[cfg_attr(feature = "utoipa", derive(ToSchema))]
 #[cfg_attr(feature = "utoipa", schema(as = google::ListEventsResponse))]
 #[serde(rename_all = "camelCase")]
@@ -802,7 +730,6 @@ pub struct ListEventsRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "specta", derive(Type))]
 #[cfg_attr(feature = "utoipa", derive(ToSchema))]
 pub struct CreateEventRequest {
     pub calendar_id: String,
@@ -810,7 +737,6 @@ pub struct CreateEventRequest {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[cfg_attr(feature = "specta", derive(Type))]
 #[cfg_attr(feature = "utoipa", derive(ToSchema))]
 #[cfg_attr(feature = "utoipa", schema(as = google::CreateEventBody))]
 #[serde(rename_all = "camelCase")]

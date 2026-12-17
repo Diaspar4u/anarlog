@@ -881,8 +881,6 @@ test("JWT-rotation remount during recovered enrollment commits and consumes once
   controller.activate(session);
   await waitFor(() => resolveEnrollment !== undefined);
 
-  // Simulate an hourly JWT rotation remount (suspend + immediate activate)
-  // while the one-time enrollment recovery is in flight.
   controller.suspend();
   controller.activate({ ...session, accessToken: "refreshed-token" });
 
@@ -1040,7 +1038,6 @@ test("superseded 401 during in-place token rotation does not block the queued la
   controller.updateAccessToken({ ...session, accessToken: "token-1" });
   await waitFor(() => rejectT1 !== undefined);
 
-  // A fresher token arrives before token-1's credential request returns 401.
   controller.updateAccessToken({ ...session, accessToken: "token-2" });
   rejectT1(
     Object.assign(new Error("Unauthorized"), { code: "reauth_required" }),
@@ -1052,10 +1049,116 @@ test("superseded 401 during in-place token rotation does not block the queued la
   assert.deepEqual(bootstrappedTokens, ["token-0", "token-1", "token-2"]);
   assert.equal(reportedErrors.length, 0);
 
-  // When the current token itself returns 401, still transition to reauth_required.
   controller.updateAccessToken({ ...session, accessToken: "token-3" });
   await waitFor(() => controller.getSnapshot().phase === "reauth_required");
   assert.equal(reportedErrors.length, 1);
   assert.equal(reportedErrors[0].operation, "mobile_sync_token_refresh");
   controller.suspend();
+});
+
+test("a status poll that keeps failing reports once until it recovers", async () => {
+  const reported = [];
+  const results = [];
+  let poll;
+  const controller = new MobileSyncController(
+    dependencies({
+      getStatus: async () => {
+        if (results.shift() === "fail") throw new Error("status read failed");
+        return status;
+      },
+      reportError: (_error, operation) => reported.push(operation),
+    }),
+    5_000,
+    0,
+    {
+      setInterval: (callback) => {
+        poll = callback;
+        return 1;
+      },
+      clearInterval: () => {},
+      setTimeout,
+      clearTimeout,
+    },
+    instantSettle,
+  );
+  controller.activate(session);
+  await waitFor(() => poll !== undefined);
+
+  results.push("fail", "fail", "fail", "ok", "fail");
+  while (results.length > 0) {
+    poll();
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  assert.deepEqual(reported, ["mobile_sync_status", "mobile_sync_status"]);
+  controller.suspend();
+});
+
+test("approval polling that keeps failing reports once until a poll gets an answer", async () => {
+  const reported = [];
+  const answers = ["pending", "fail", "fail", "fail", "pending", "fail"];
+  let approvalPoll = null;
+  const controller = new MobileSyncController(
+    dependencies({
+      readRecoveryKey: async () => null,
+      enrollDevice: async () => {
+        if (answers.shift() === "fail") {
+          throw new Error("enrollment poll failed");
+        }
+        return { status: "pending", verification: null };
+      },
+      reportError: (_error, operation) => reported.push(operation),
+    }),
+    0,
+    0,
+    {
+      setInterval,
+      clearInterval,
+      setTimeout: (callback) => {
+        approvalPoll = callback;
+        return 1;
+      },
+      clearTimeout: () => {},
+    },
+    instantSettle,
+    3_000,
+  );
+  controller.activate(session);
+  while (answers.length > 0) {
+    await waitFor(() => approvalPoll !== null);
+    const poll = approvalPoll;
+    approvalPoll = null;
+    poll();
+  }
+  await waitFor(() => approvalPoll !== null);
+  assert.deepEqual(reported, [
+    "mobile_sync_enrollment_poll",
+    "mobile_sync_enrollment_poll",
+  ]);
+  controller.suspend();
+});
+
+test("expected sync answers such as not_entitled set their phase without an error report", async () => {
+  for (const [code, phase, reported] of [
+    ["not_entitled", "not_entitled", []],
+    ["upgrade_required", "error", []],
+    ["unavailable", "error", ["mobile_sync_start"]],
+  ]) {
+    const operations = [];
+    const controller = new MobileSyncController(
+      dependencies({
+        bootstrap: async () => {
+          throw Object.assign(new Error(code), { code });
+        },
+        reportError: (_error, operation) => operations.push(operation),
+      }),
+      0,
+      0,
+      undefined,
+      instantSettle,
+    );
+    controller.activate(session);
+    await waitFor(() => controller.getSnapshot().phase === phase);
+    assert.deepEqual(operations, reported, code);
+    controller.suspend();
+  }
 });

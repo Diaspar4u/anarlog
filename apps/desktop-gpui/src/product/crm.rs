@@ -1,6 +1,3 @@
-//! Shipping's CRM integration: `settings/crm/index.tsx`, `crm/connection.ts` and the contact
-//! enrichment in `crm/{enrichment,enrich-contact}.ts(x)`.
-
 use std::{collections::HashMap, sync::Arc};
 
 use desktop_runtime::{CancellationToken, Result, RuntimeHandle, ServiceError};
@@ -12,7 +9,7 @@ use serde_json::{Value, json};
 
 use super::{
     account,
-    controls::{self, dropdown, icon, menu_panel},
+    controls::{dropdown, icon, menu_panel},
     integrations::{self, Connection, Integrations},
     local::imports_view::{
         connect_group, group_button, group_caret, hover_label, menu_entry, spinner,
@@ -20,10 +17,7 @@ use super::{
 };
 use crate::{
     application::toasts,
-    ui::{
-        a11y::Accessible,
-        theme::{MEDIUM, Theme, radius, theme},
-    },
+    ui::theme::{MEDIUM, Theme, radius, theme},
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -39,7 +33,6 @@ impl Provider {
     }
 }
 
-/// `CRM_PROVIDERS`.
 pub const PROVIDERS: &[Provider] = &[
     Provider {
         id: "hubspot",
@@ -94,7 +87,6 @@ impl Contact {
     }
 }
 
-/// The contact fields enrichment reads; empty strings are missing values.
 #[derive(Clone, Debug, Default)]
 pub struct Person {
     pub id: String,
@@ -117,7 +109,6 @@ pub struct Changes {
 }
 
 impl Changes {
-    /// The filled fields' labels, in shipping's order.
     pub fn labels(&self) -> Vec<&'static str> {
         [
             (self.name.is_some(), "name"),
@@ -140,7 +131,6 @@ fn clean(value: Option<&str>) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// `linkedinUsernameFromUrl`.
 pub fn linkedin_username(url: Option<&str>) -> Option<String> {
     static PROFILE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"(?i)linkedin\.com/in/([^/?#]+)").expect("valid LinkedIn pattern")
@@ -162,7 +152,6 @@ fn decode(value: &str) -> String {
         .unwrap_or_else(|| value.to_owned())
 }
 
-/// `planCrmEnrichment`: only fills fields that are empty; never overwrites local edits.
 pub fn plan(person: &Person, contact: &Contact) -> Changes {
     let empty = |value: &str| value.trim().is_empty();
     let fill = |local: &str, remote: Option<&str>| {
@@ -182,7 +171,6 @@ pub fn plan(person: &Person, contact: &Contact) -> Changes {
     }
 }
 
-/// `pickBestCrmContact`: the record that fills the most empty fields; ties keep CRM order.
 pub fn pick_best(person: &Person, contacts: Vec<Contact>) -> Option<(Contact, Changes)> {
     let mut best: Option<(Contact, Changes)> = None;
     for contact in contacts {
@@ -208,7 +196,6 @@ pub enum Outcome {
     },
 }
 
-/// `connectedCrmProviders`.
 pub fn connected(connections: &[Connection]) -> Vec<(&'static Provider, String)> {
     PROVIDERS
         .iter()
@@ -220,7 +207,6 @@ pub fn connected(connections: &[Connection]) -> Vec<(&'static Provider, String)>
         .collect()
 }
 
-/// `lookupCrmContacts`.
 pub async fn search(
     service: &dyn Integrations,
     provider: &Provider,
@@ -241,8 +227,6 @@ pub async fn search(
         .unwrap_or_default())
 }
 
-/// `enrichHumanFromCrm`: the first connected CRM with a matching record fills the person's
-/// empty fields.
 pub async fn enrich(
     service: &dyn Integrations,
     runtime: &RuntimeHandle,
@@ -291,8 +275,6 @@ pub async fn enrich(
     }
 }
 
-/// `applyContactEnhancement`: creates the company if needed and links it only when the person
-/// has none.
 pub async fn apply(
     runtime: &RuntimeHandle,
     human: String,
@@ -324,7 +306,6 @@ pub async fn apply(
                 ("phone", &changes.phone),
                 ("linkedin_username", &changes.linkedin_username),
             ] {
-                // The plan filled empty fields; one edited while the lookup ran keeps the edit.
                 if let Some(value) = value {
                     assignments.push(format!(
                         "{column} = CASE WHEN trim({column}) = '' THEN ? ELSE {column} END"
@@ -360,7 +341,6 @@ pub async fn apply(
         .await
 }
 
-/// `EnrichContactStatus`'s message for an outcome, and whether it links to CRM settings.
 pub fn outcome_text(outcome: &Outcome) -> (String, Option<&'static str>) {
     let locale = crate::i18n::active_locale();
     match outcome {
@@ -407,14 +387,10 @@ pub fn outcome_text(outcome: &Outcome) -> (String, Option<&'static str>) {
     }
 }
 
-/// `useCrmEnrichment` for the contact page.
 #[derive(Default)]
 pub struct Enrichment {
-    /// Whether a CRM is connected; `None` while the connections load.
     pub connected: Option<bool>,
-    /// The contact being enriched.
     pub pending: Option<String>,
-    /// The last enrichment's contact and outcome.
     pub result: Option<(String, std::result::Result<Outcome, String>)>,
 }
 
@@ -427,7 +403,6 @@ struct Row {
     error: Option<String>,
 }
 
-/// Settings › CRM.
 pub struct CrmView {
     signed_in: bool,
     connections: Option<std::result::Result<Vec<Connection>, String>>,
@@ -546,7 +521,6 @@ impl CrmView {
         cx.notify();
     }
 
-    /// `verifyCrmConnection`: a test search.
     fn verify(&mut self, provider: &'static Provider, cx: &mut Context<Self>) {
         self.menu = None;
         let (Some(service), Some(connection)) = (self.service(cx), self.connection(provider))
@@ -853,12 +827,10 @@ impl Render for CrmView {
                 .text_color(colors.muted_foreground)
                 .child(text)
         };
-        let title = crate::i18n::t_resolved("CRM", cx);
         div()
             .flex()
             .flex_col()
             .gap_6()
-            .child(controls::page_title(title.text).a11y_language(title.locale))
             .child(muted(crate::i18n::t(
                 "Connect a CRM to look up your contacts from Anarlog. Connections are managed through your Anarlog account.",
                 cx,
@@ -888,6 +860,7 @@ mod tests {
 
     use super::*;
     use crate::product::integrations::fake::FakeIntegrations;
+    use crate::test_support::wait_until;
 
     #[test]
     fn best_crm_match_fills_only_empty_fields() {
@@ -910,7 +883,6 @@ mod tests {
             ..Default::default()
         };
         let (contact, changes) = pick_best(&person, vec![sparse, rich.clone()]).unwrap();
-        // Case folding can change byte lengths; the username must still come from the URL.
         assert_eq!(
             linkedin_username(Some("https://İ.example/LinkedIn.com/in/é")),
             Some("é".into())
@@ -951,7 +923,6 @@ mod tests {
             sql("INSERT INTO humans (id, name, job_title) VALUES ('h', 'Ada', 'Founder')")
                 .await
                 .unwrap();
-            // Planned against a snapshot taken before the job title was typed.
             let changes = Changes {
                 job_title: Some("CTO".into()),
                 phone: Some("+1 555".into()),
@@ -1049,9 +1020,7 @@ mod tests {
         cx: &mut gpui::TestAppContext,
     ) {
         use gpui::AppContext;
-        use std::time::Duration;
 
-        cx.executor().allow_parking();
         let fake = Arc::new(FakeIntegrations::default());
         cx.update(|cx| {
             cx.set_global(integrations::Installed(fake.clone()));
@@ -1068,18 +1037,7 @@ mod tests {
             );
         });
         let view = cx.new(CrmView::new);
-        let settle = |cx: &mut gpui::TestAppContext,
-                      done: &dyn Fn(&mut gpui::TestAppContext) -> bool| {
-            for _ in 0..400 {
-                cx.run_until_parked();
-                if done(cx) {
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            panic!("crm view did not settle");
-        };
-        settle(cx, &|cx| {
+        wait_until(cx.executor(), "CRM connections load", || {
             view.read_with(cx, |view, _| view.connections.is_some())
         });
 
@@ -1088,7 +1046,7 @@ mod tests {
             "Your session has expired. Sign in again",
         ));
         view.update(cx, |view, cx| view.connect(hubspot, cx));
-        settle(cx, &|cx| {
+        wait_until(cx.executor(), "the expired-session HubSpot error", || {
             view.read_with(cx, |view, _| {
                 view.rows
                     .get("hubspot")
@@ -1104,7 +1062,7 @@ mod tests {
 
         *fake.open_error.lock().unwrap() = Some(ServiceError::Closed);
         view.update(cx, |view, cx| view.connect(hubspot, cx));
-        settle(cx, &|cx| {
+        wait_until(cx.executor(), "the HubSpot setup error", || {
             view.read_with(cx, |view, _| {
                 view.rows.get("hubspot").is_some_and(|row| {
                     row.connecting.is_none()

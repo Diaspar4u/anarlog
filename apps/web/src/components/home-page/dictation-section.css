@@ -1,11 +1,10 @@
 #dictation .speech-flow-stage {
   position: relative;
-  width: 100vw;
+  width: 100cqw;
   height: clamp(340px, 30vw, 380px);
   margin-top: 12px;
   left: 50%;
   transform: translateX(-50%);
-  overflow: visible;
   isolation: isolate;
 }
 
@@ -13,9 +12,10 @@
   position: absolute;
   left: 50%;
   top: 50%;
-  width: min(1360px, 144vw);
+  width: min(1360px, 144cqw);
   min-width: 980px;
   overflow: visible;
+  pointer-events: none;
   transform: translate(-50%, -50%);
 }
 
@@ -33,21 +33,32 @@
   font-family: var(--font-sans);
   letter-spacing: 0;
   dominant-baseline: middle;
+  fill: currentColor;
+}
+
+#dictation .speech-flow-stream span {
+  position: absolute;
+  top: 0;
+  left: 0;
+  translate: -50% -50%;
+  line-height: 1;
+  opacity: 0;
 }
 
 #dictation .speech-flow-text--raw {
-  fill: color-mix(in srgb, var(--color-fg) 42%, transparent);
+  color: color-mix(in srgb, var(--color-fg) 42%, transparent);
   font-size: 24px;
   font-weight: 520;
 }
 
 #dictation .speech-flow-filler {
-  fill: var(--color-red-600);
+  color: var(--color-red-600);
+  fill: currentColor;
   font-weight: 720;
 }
 
 #dictation .speech-flow-text--polished {
-  fill: var(--color-surface);
+  color: var(--color-surface);
   font-size: 23px;
   font-weight: 520;
 }
@@ -72,9 +83,9 @@
   font-weight: 750;
   text-decoration: none;
   transform: translate(-50%, -50%);
-  transition:
-    background-color var(--default-transition-duration, 70ms),
-    color var(--default-transition-duration, 70ms);
+  transition-property: background-color, color;
+  transition-duration: var(--default-transition-duration);
+  transition-timing-function: var(--ease-smooth);
 }
 
 #dictation .speech-flow-control:hover,
@@ -106,6 +117,10 @@
   border-radius: 999px;
   background: currentColor;
   animation: speech-flow-pulse 920ms ease-in-out infinite;
+}
+
+#dictation .speech-flow-bars[data-playing="false"] span {
+  animation-play-state: paused;
 }
 
 #dictation .speech-flow-bars span:nth-child(1),

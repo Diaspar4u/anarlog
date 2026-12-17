@@ -8,6 +8,7 @@ import { generateSitemap } from "tanstack-router-sitemap";
 import { defineConfig, type UserConfig } from "vite";
 
 import { publishedChangelogs } from "./changelog-build.ts";
+import { fetchGitHubStars } from "./src/lib/github-stars.ts";
 import { canResize } from "./src/lib/image-cdn.ts";
 import { getSitemap } from "./src/utils/sitemap";
 import { vercelBuildConfig } from "./vercel-build-config";
@@ -17,7 +18,13 @@ const config = defineConfig(async ({ command }): Promise<UserConfig> => {
     process.env.SENTRY_BUILD_SOURCEMAPS === "1" && process.env.VITE_APP_VERSION,
   );
 
+  const buildStars =
+    command === "build"
+      ? await fetchGitHubStars(process.env.GITHUB_TOKEN)
+      : null;
+
   return {
+    define: { __BUILD_GITHUB_STARS__: JSON.stringify(buildStars) },
     build: {
       sourcemap: generateSourceMaps ? ("hidden" as const) : false,
       rolldownOptions: { external: ["sharp"] },
@@ -60,7 +67,6 @@ const config = defineConfig(async ({ command }): Promise<UserConfig> => {
             runtime: "nodejs22.x",
             regions: ["sfo1"],
             maxDuration: 300,
-            // Only web_cd's production deploy sets VITE_APP_VERSION; any other build is a preview.
             environment: {
               APP_VERSION: process.env.VITE_APP_VERSION ?? "dev",
               SENTRY_ENVIRONMENT: process.env.VITE_APP_VERSION

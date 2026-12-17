@@ -1,7 +1,3 @@
-//! Configurable global shortcut for starting a meeting recording (`recording_shortcut` in
-//! `app_settings`) plus the shared [`ShortcutHub`] that composes recording and dictation bindings
-//! over the single OS shortcut registration.
-
 use std::{
     cell::RefCell,
     rc::Rc,
@@ -67,7 +63,6 @@ fn parse_recording_hotkey(shortcut: &str) -> Result<HotKey> {
     Ok(key)
 }
 
-/// Validates a non-empty meeting-recording shortcut without registering it.
 pub fn validate(shortcut: &str) -> Result<()> {
     let key = parse_recording_hotkey(shortcut)?;
     if uses_portal() {
@@ -76,7 +71,6 @@ pub fn validate(shortcut: &str) -> Result<()> {
     Ok(())
 }
 
-/// Returns true when two stored accelerators resolve to the same native hotkey ID.
 pub fn hotkeys_conflict(a: &str, b: &str) -> bool {
     let (a, b) = (a.trim(), b.trim());
     if a.is_empty() || b.is_empty() || native_only(a) || native_only(b) {
@@ -88,8 +82,6 @@ pub fn hotkeys_conflict(a: &str, b: &str) -> bool {
     }
 }
 
-/// Trigger-scoped Wayland portal ID for the recording shortcut so changing the binding in
-/// Settings prompts Plasma to approve the new key rather than reusing an older saved trigger.
 pub(crate) fn portal_record_id(shortcut: &str) -> Result<String> {
     let trigger = portal_trigger(parse_recording_hotkey(shortcut)?)?;
     Ok(format!(
@@ -98,7 +90,6 @@ pub(crate) fn portal_record_id(shortcut: &str) -> Result<String> {
     ))
 }
 
-/// Low-level global shortcut backend; production uses [`NativeShortcuts`], tests use a fake.
 pub trait ShortcutBackend {
     fn replace_with_outcome(
         &mut self,
@@ -140,9 +131,6 @@ pub enum RecordingConfigureOutcome {
     },
 }
 
-/// Coordinates the shared OS global-shortcut registration across the configurable meeting
-/// recording shortcut and dictation shortcuts so updates to either never overwrite or drop
-/// the other.
 pub struct ShortcutHub<B> {
     backend: B,
     recording_shortcut: Option<String>,
@@ -182,7 +170,6 @@ impl<B: ShortcutBackend> ShortcutHub<B> {
             .is_some_and(|flag| flag.load(Ordering::SeqCst))
     }
 
-    /// Computes the complete list of global shortcuts to register for the current state.
     pub fn desired_bindings(&self) -> Result<Vec<Shortcut>> {
         let mut all = Vec::new();
         if self.backend.uses_portal() {
@@ -301,7 +288,6 @@ impl<B: ShortcutBackend> ShortcutHub<B> {
             };
         }
 
-        // Clear any previously registered recording shortcut first while preserving dictation.
         self.recording_shortcut = None;
         let without_record = self.desired_bindings()?;
         self.backend.replace_with_outcome(&without_record, false)?;
@@ -377,7 +363,6 @@ impl<B: ShortcutBackend> ShortcutHub<B> {
         self.sync_record_gate();
     }
 
-    /// Applies dictation native bindings alongside the current recording shortcut.
     pub fn apply_dictation_native(&mut self, shortcut: Option<&str>, active: bool) -> Result<()> {
         if let Some(shortcut) = shortcut.filter(|s| !native_only(s))
             && self.recording_conflicts_with(shortcut)
@@ -401,7 +386,6 @@ impl<B: ShortcutBackend> ShortcutHub<B> {
         }
     }
 
-    /// Configures dictation Wayland portal bindings alongside the current recording shortcut.
     pub fn configure_dictation_portal(
         &mut self,
         shortcut: Option<&str>,
@@ -435,7 +419,6 @@ impl<B: ShortcutBackend> ShortcutHub<B> {
     }
 }
 
-/// The application's shared shortcut hub handed from `native_events` to [`RecordingShortcut`].
 pub struct RecordingHotkeys {
     pub hub: Rc<RefCell<ShortcutHub<NativeShortcuts>>>,
     pub portal_outcomes: Option<UnboundedReceiver<PortalBindingOutcome>>,
@@ -443,7 +426,6 @@ pub struct RecordingHotkeys {
 
 impl Global for RecordingHotkeys {}
 
-/// The OS side of the recording shortcut; tests inject a fake or wrap `ShortcutHub<FakeBackend>`.
 pub trait RecordingShortcuts {
     fn configure(
         &mut self,
@@ -533,7 +515,6 @@ impl RecordingShortcuts for UnavailableRecordingShortcuts {
     fn clear_portal_binding(&mut self) {}
 }
 
-/// Shared status observed by Settings → Meetings for the global recording shortcut.
 #[derive(Default)]
 pub struct RecordingShortcutStatus {
     pub ready: bool,
@@ -582,9 +563,6 @@ enum PortalRetryAction {
     Exhausted { message: String },
 }
 
-/// Tracks the configured meeting-recording global shortcut through Wayland portal confirmation
-/// when dictation is not driving the session, scheduling bounded retries on transient failures or
-/// session closures while never auto-retrying explicit user declines.
 struct PortalRetry {
     max_attempts: u32,
     base_delay: Duration,
@@ -743,7 +721,6 @@ enum ArmingState {
     },
 }
 
-/// Watches `recording_shortcut` in `app_settings` and syncs the global `"record"` shortcut live.
 pub struct RecordingShortcut {
     shortcuts: Box<dyn RecordingShortcuts>,
     status: Entity<RecordingShortcutStatus>,
@@ -1345,6 +1322,7 @@ mod tests {
 
     use super::*;
     use crate::platform::shortcuts::BoundShortcut;
+    use crate::test_support::wait_until;
 
     type RecordedBindings = Vec<(String, String)>;
 
@@ -1414,10 +1392,8 @@ mod tests {
         let backend = FakeBackend::default();
         let mut hub = ShortcutHub::new(backend.clone(), None, None);
 
-        // Disabled by default: no global "record" shortcut registered.
         assert!(hub.desired_bindings().unwrap().is_empty());
 
-        // Configure custom recording shortcut.
         assert_eq!(
             hub.configure_recording(Some("Control+Alt+KeyR"), false)
                 .unwrap(),
@@ -1428,7 +1404,6 @@ mod tests {
             vec![("record".into(), "Control+Alt+KeyR".into())]
         );
 
-        // Arming dictation keeps the configured recording shortcut intact.
         hub.apply_dictation_native(Some("Control+Alt+Space"), false)
             .unwrap();
         assert_eq!(
@@ -1439,7 +1414,6 @@ mod tests {
             ]
         );
 
-        // Activating dictation cancel keys keeps the recording shortcut intact.
         hub.apply_dictation_native(Some("Control+Alt+Space"), true)
             .unwrap();
         assert_eq!(
@@ -1457,7 +1431,6 @@ mod tests {
         hub.apply_dictation_native(Some("Control+Alt+Space"), false)
             .unwrap();
 
-        // Rebinding updates "record" without dropping dictation.
         hub.configure_recording(Some("Shift+Super+KeyM"), false)
             .unwrap();
         assert_eq!(
@@ -1468,7 +1441,6 @@ mod tests {
             ]
         );
 
-        // Suspending while capturing omits "record", then resumes it cleanly.
         hub.set_recording_suspended(true).unwrap();
         assert_eq!(
             backend.last().unwrap(),
@@ -1483,7 +1455,6 @@ mod tests {
             ]
         );
 
-        // Attempting to bind the same shortcut as active dictation fails without breaking dictation.
         assert!(
             hub.configure_recording(Some("Control+Alt+Space"), false)
                 .is_err()
@@ -1493,7 +1464,6 @@ mod tests {
             vec![("dictation".into(), "Control+Alt+Space".into())]
         );
 
-        // OS failure on recording registration rolls back cleanly so dictation keeps working.
         *backend.fail_accelerator.lock().unwrap() = Some("Control+Alt+KeyX".into());
         assert!(
             hub.configure_recording(Some("Control+Alt+KeyX"), false)
@@ -1506,7 +1476,6 @@ mod tests {
                 .all(|b| b.id.as_ref() != "record")
         );
 
-        // Clearing recording shortcut omits "record" while keeping dictation intact.
         *backend.fail_accelerator.lock().unwrap() = None;
         hub.configure_recording(Some("Control+Alt+KeyR"), false)
             .unwrap();
@@ -1525,13 +1494,11 @@ mod tests {
         let mut monitor = PortalRetry::new(2, Duration::from_secs(1));
         let record_id = Some("record-trigger-CTRL-ALT-R");
 
-        // Disabled shortcut never schedules portal retries.
         assert_eq!(
             monitor.on_outcome(&PortalBindingOutcome::SessionClosed, false, None),
             PortalRetryAction::None
         );
 
-        // Transient failure while dictation is disabled schedules exponential retries up to limit.
         assert_eq!(
             monitor.on_outcome(
                 &PortalBindingOutcome::Failed {
@@ -1577,7 +1544,6 @@ mod tests {
             }
         );
 
-        // Portal recovery resets backoff, and SessionClosed schedules a fresh retry outside dictation.
         assert_eq!(
             monitor.on_outcome(
                 &PortalBindingOutcome::Bound {
@@ -1600,7 +1566,6 @@ mod tests {
         );
         assert!(!monitor.take_retry_due(true));
 
-        // Explicit declines must NEVER schedule an automatic retry.
         assert_eq!(
             monitor.on_outcome(
                 &PortalBindingOutcome::Declined {
@@ -1618,17 +1583,6 @@ mod tests {
             PortalRetryAction::None
         );
         assert!(!monitor.take_retry_due(false));
-    }
-
-    fn settle(cx: &mut TestAppContext, done: impl Fn(&mut TestAppContext) -> bool) {
-        for _ in 0..400 {
-            cx.run_until_parked();
-            if done(cx) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        panic!("recording shortcut state did not settle");
     }
 
     #[gpui::test]
@@ -1674,30 +1628,28 @@ mod tests {
                 cx,
             )
         });
-        settle(cx, |cx| {
+        wait_until(cx.executor(), "the shortcut preferences load", || {
             controller.read_with(cx, |ctrl, _| ctrl.preferences.is_some())
         });
 
-        // Default is disabled: no global shortcut registered.
         assert_eq!(backend.last(), None);
         assert!(!status.read_with(cx, |status, _| status.ready));
 
-        // Saving a custom shortcut syncs live without restart.
         save_recording_shortcut(&runtime, "Control+Alt+KeyR");
-        settle(cx, |_| {
+        wait_until(cx.executor(), "Control+Alt+KeyR registered", || {
             backend.last().as_deref()
                 == Some(&[("record".to_owned(), "Control+Alt+KeyR".to_owned())])
         });
         assert!(status.read_with(cx, |status, _| status.ready && status.error.is_none()));
 
-        // Clearing the shortcut immediately unregisters "record".
         save_recording_shortcut(&runtime, "");
-        settle(cx, |_| backend.last().as_deref() == Some(&[]));
+        wait_until(cx.executor(), "the record shortcut unregistered", || {
+            backend.last().as_deref() == Some(&[])
+        });
         assert!(!status.read_with(cx, |status, _| status.ready));
 
-        // Rebind to another shortcut and reopen the DB to verify persistence round-trip on startup.
         save_recording_shortcut(&runtime, "Shift+Super+KeyM");
-        settle(cx, |_| {
+        wait_until(cx.executor(), "Shift+Super+KeyM registered", || {
             backend.last().as_deref()
                 == Some(&[("record".to_owned(), "Shift+Super+KeyM".to_owned())])
         });
@@ -1723,7 +1675,7 @@ mod tests {
                 cx,
             )
         });
-        settle(cx, |_| {
+        wait_until(cx.executor(), "Shift+Super+KeyM reopened", || {
             reopened_backend.last().as_deref()
                 == Some(&[("record".to_owned(), "Shift+Super+KeyM".to_owned())])
         });
@@ -1759,7 +1711,6 @@ mod tests {
             });
         };
 
-        // Seed a persisted recording shortcut before reopening.
         let (seed_runtime, seed_ready) = RuntimeHandle::start(Profile {
             database: db_path.clone(),
         })
@@ -1768,8 +1719,6 @@ mod tests {
         save_recording_shortcut(&seed_runtime, "Control+Alt+KeyR");
         futures::executor::block_on(seed_runtime.shutdown()).unwrap();
 
-        // Hold the profile lock so the reopened runtime deterministically stays Starting while
-        // the controller is installed.
         let held =
             std::fs::File::create(directory.path().join("com.hyprnote.staging.running.lock"))
                 .unwrap();
@@ -1786,12 +1735,9 @@ mod tests {
         )
         .unwrap();
         let mut startup = runtime.startup();
-        for _ in 0..400 {
-            if *startup.borrow_and_update() == desktop_runtime::StartupStatus::WaitingForLock {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        wait_until(cx.executor(), "the runtime wait for its lock", || {
+            *startup.borrow_and_update() == desktop_runtime::StartupStatus::WaitingForLock
+        });
         assert_eq!(
             *startup.borrow(),
             desktop_runtime::StartupStatus::WaitingForLock
@@ -1817,17 +1763,19 @@ mod tests {
         assert_eq!(backend.last(), None);
         assert!(!status.read_with(cx, |status, _| status.ready));
 
-        // Releasing the lock transitions the runtime to Ready; both the saved shortcut and a
-        // subsequent Settings change must register live.
         drop(held);
-        settle(cx, |_| {
-            backend.last().as_deref()
-                == Some(&[("record".to_owned(), "Control+Alt+KeyR".to_owned())])
-        });
+        wait_until(
+            cx.executor(),
+            "Control+Alt+KeyR registered once the runtime is ready",
+            || {
+                backend.last().as_deref()
+                    == Some(&[("record".to_owned(), "Control+Alt+KeyR".to_owned())])
+            },
+        );
         assert!(status.read_with(cx, |status, _| status.ready && status.error.is_none()));
 
         save_recording_shortcut(&runtime, "Shift+Super+KeyM");
-        settle(cx, |_| {
+        wait_until(cx.executor(), "Shift+Super+KeyM registered", || {
             backend.last().as_deref()
                 == Some(&[("record".to_owned(), "Shift+Super+KeyM".to_owned())])
         });
@@ -1886,7 +1834,9 @@ mod tests {
                 cx,
             )
         });
-        settle(cx, |_| !backend.calls.lock().unwrap().is_empty());
+        wait_until(cx.executor(), "a portal binding request", || {
+            !backend.calls.lock().unwrap().is_empty()
+        });
 
         let record_id = portal_record_id("Control+Alt+KeyR").unwrap();
         outcome_tx
@@ -1909,7 +1859,6 @@ mod tests {
             Some(record_id.as_str())
         );
 
-        // Peer decline that preserves the shared session must leave recording confirmed and ready.
         outcome_tx
             .unbounded_send(PortalBindingOutcome::Declined {
                 request_id: 2,
@@ -1927,7 +1876,6 @@ mod tests {
             Some(record_id.as_str())
         );
 
-        // Decline that had to close the shared session must invalidate recording and surface retry.
         outcome_tx
             .unbounded_send(PortalBindingOutcome::Declined {
                 request_id: 3,
@@ -1943,7 +1891,6 @@ mod tests {
         });
         assert_eq!(*record_gate.lock().unwrap(), None);
 
-        // Explicit Retry setup forces a fresh portal request and restores the confirmed binding.
         status.update(cx, |status, cx| status.retry(cx));
         cx.run_until_parked();
         assert_eq!(backend.force_calls.lock().unwrap().last(), Some(&true));
@@ -2019,14 +1966,14 @@ mod tests {
                 cx,
             )
         });
-        settle(cx, |_| !backend.calls.lock().unwrap().is_empty());
+        wait_until(cx.executor(), "a portal binding request", || {
+            !backend.calls.lock().unwrap().is_empty()
+        });
 
         let record_id = portal_record_id("Control+Alt+KeyR").unwrap();
         let dictation_id =
             crate::dictation::shortcut::portal_dictation_id("Control+Alt+Space").unwrap();
 
-        // Dictation submits request 2 with both shortcuts before recording handles request 1's
-        // decline, which clears `hub.recording_shortcut` and the routing gate.
         hub.borrow_mut()
             .configure_dictation_portal(Some("Control+Alt+Space"), false)
             .unwrap();
@@ -2044,7 +1991,6 @@ mod tests {
         });
         assert_eq!(*record_gate.lock().unwrap(), None);
 
-        // A later Bound result that omits the configured recording ID must leave recording off.
         outcome_tx
             .unbounded_send(PortalBindingOutcome::Bound {
                 request_id: 2,
@@ -2060,8 +2006,6 @@ mod tests {
         });
         assert_eq!(*record_gate.lock().unwrap(), None);
 
-        // When request 2 (or a subsequent shared Bound) confirms both shortcuts, the confirmed
-        // recording ID is reconciled into ShortcutHub and reaches the routing gate.
         outcome_tx
             .unbounded_send(PortalBindingOutcome::Bound {
                 request_id: 3,

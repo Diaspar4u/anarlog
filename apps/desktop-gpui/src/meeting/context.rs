@@ -45,12 +45,6 @@ pub async fn load(runtime: &RuntimeHandle, session: SessionId) -> Result<AiConte
     .await
 }
 
-/// The summary document to write and its context. `target` regenerates that summary;
-/// `template` is an explicit choice (`Some(None)` is Auto), otherwise shipping's enhancer
-/// order applies: the summary's template, the memo's, the recurring series's, then the default
-/// template.
-/// When `if_empty` is set and a summary already has content, returns `Ok(None)` without
-/// mutating or creating summary metadata.
 pub async fn load_summary(
     runtime: &RuntimeHandle,
     session: SessionId,
@@ -71,10 +65,6 @@ pub async fn load_summary(
     .await
 }
 
-/// [`load_summary`] for Generate on a summary an earlier run left unwritten: unless `target`
-/// still holds the empty body a generation creates, returns `Ok(None)` without mutating it, so
-/// anything saved since, even a cleared summary, stands. The summary keeps its own template, so
-/// the checked revision is the generation base, with no metadata update or reread in between.
 pub async fn load_unwritten_summary(
     runtime: &RuntimeHandle,
     session: SessionId,
@@ -114,8 +104,6 @@ enum SummaryRequest {
     },
 }
 
-/// Deduplicated non-empty template candidates in shipping's enhancer order:
-/// the summary's, the memo's, the recurring series's, then the default template.
 fn template_candidates<'a>(
     summary: &'a str,
     memo: &'a str,
@@ -131,8 +119,6 @@ fn template_candidates<'a>(
     candidates
 }
 
-/// Shipping's `resolveTemplateId` for a summary: an explicit choice wins, then the first
-/// non-empty of the summary's, the memo's, the recurring series's, and the default template.
 #[cfg(test)]
 fn summary_template(
     explicit: Option<Option<String>>,
@@ -180,9 +166,6 @@ fn decode_enhance_template(row: &Value) -> Result<EnhanceTemplate> {
     })
 }
 
-/// Resolves the template ID and decoded template for a summary: an explicit choice wins; otherwise
-/// walks `[summary, memo, series, default]`, skipping deleted or unusable templates so stale rules
-/// fall back cleanly to the next valid template or Auto.
 async fn resolve_template(
     executor: &anlg_db_execute::DbExecutor,
     explicit: Option<Option<String>>,
@@ -270,7 +253,6 @@ async fn load_context_opt(
                 start_ms: Some(segment.start_ms),
             })
             .collect(),
-        // Shipping marks "now" only while the session is recording; this context has no capture state yet.
         now_ms: None,
     };
     let language = Some(settings.text("ai_language")).filter(|s| !s.is_empty());
@@ -307,6 +289,10 @@ async fn load_context_opt(
         parts: vec![Part::Text { text: prompt }],
     }];
     history.extend(content.history);
+    let mut dictionary_terms = settings
+        .strings("personalization_dictionary_terms")
+        .unwrap_or_default();
+    super::config::normalize_keywords(&mut dictionary_terms);
     let summary = SummaryContext {
         system: EnhanceSystem {
             language,
@@ -315,6 +301,7 @@ async fn load_context_opt(
             } else {
                 String::new()
             },
+            dictionary_terms,
         },
         user: EnhanceUser {
             session: content.session,
@@ -467,8 +454,6 @@ async fn snapshot(
         }
         let summary = match (chosen, explicit.is_some()) {
             (Some(document), true) if document["template_id"] != json!(template_id) || document["kind"] != kind => {
-                // Shipping's `replaceSummaryDocumentTemplate`, keeping the body until the new
-                // summary replaces it.
                 let id = string(document, "id")?.to_owned();
                 services.executor.execute_transaction(vec![statement(
                     "UPDATE session_documents SET kind = ?, template_id = ?, title = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ? AND session_id = ? AND kind IN ('summary', 'template_output') AND deleted_at IS NULL",
@@ -496,12 +481,15 @@ async fn snapshot(
             }
             (None, false) => None,
         };
-        let participants = services.executor.execute("SELECT COALESCE(NULLIF(h.name, ''), p.display_name) AS name, h.job_title FROM session_participants p LEFT JOIN humans h ON h.id = p.human_id AND h.deleted_at IS NULL WHERE p.session_id = ? AND p.source <> 'excluded' AND p.deleted_at IS NULL ORDER BY p.id LIMIT 500".into(), vec![json!(session)]).await.map_err(failure)?
-            .into_iter().map(|row| Participant { name: row["name"].as_str().unwrap_or_default().into(), job_title: row["job_title"].as_str().map(str::to_owned) }).collect();
+        let participants = services.executor.execute("SELECT COALESCE(NULLIF(h.name, ''), p.display_name) AS name, h.job_title, o.name AS organization FROM session_participants p LEFT JOIN humans h ON h.id = p.human_id AND h.deleted_at IS NULL LEFT JOIN organizations o ON o.id = h.organization_id AND o.deleted_at IS NULL WHERE p.session_id = ? AND p.source <> 'excluded' AND p.deleted_at IS NULL ORDER BY p.id LIMIT 500".into(), vec![json!(session)]).await.map_err(failure)?
+            .into_iter().map(|row| {
+                let text = |key: &str| row[key].as_str().map(str::trim).filter(|value| !value.is_empty()).map(str::to_owned);
+                Participant { name: row["name"].as_str().unwrap_or_default().into(), job_title: text("job_title"), organization: text("organization") }
+            }).collect();
         let chat = services.executor.execute(super::schedule::records::CHAT_SQL.into(), vec![json!(session)]).await.map_err(failure)?;
         let meeting_chat = Some(super::schedule::records::chat_markdown(&super::schedule::records::parse_chat(&chat))).filter(|chat| !chat.is_empty());
         let rows = services.executor.execute("SELECT memo FROM transcripts WHERE session_id = ? AND deleted_at IS NULL ORDER BY started_at_ms, id LIMIT 1".into(), vec![json!(session)]).await.map_err(failure)?;
-        let pre_memo = rows.first().and_then(|row| row["memo"].as_str()).unwrap_or_default().to_owned();
+        let pre_memo = transcript_memo(rows.first().and_then(|row| row["memo"].as_str()).unwrap_or_default());
         let rows = services.executor.execute("SELECT id, role, content, parts_json FROM chat_messages WHERE chat_group_id = ? AND deleted_at IS NULL ORDER BY created_at DESC, id DESC LIMIT 20".into(), vec![json!(session)]).await.map_err(failure)?;
         let mut history = Vec::new();
         for row in rows.into_iter().rev() {
@@ -530,6 +518,18 @@ pub fn markdown(body: &str, format: &str) -> Result<String> {
         }
         _ => Err(failure("Document format cannot be used as AI context.")),
     }
+}
+
+fn transcript_memo(memo: &str) -> String {
+    let trimmed = memo.trim_start();
+    if trimmed.starts_with('{')
+        && let Ok(doc) = serde_json::from_str::<Value>(trimmed)
+        && doc["type"] == "doc"
+        && let Ok(md) = anlg_tiptap::tiptap_json_to_md(&doc)
+    {
+        return md;
+    }
+    memo.to_owned()
 }
 
 fn history_parts(encoded: &str) -> Result<Vec<Part>> {
@@ -643,7 +643,6 @@ mod tests {
         )
         .await;
 
-        // Default resolution uses the recurring series's template over the global default.
         let (doc, ctx) = load_summary(&runtime, SessionId("s-1".into()), None, None, false)
             .await
             .unwrap()
@@ -664,7 +663,6 @@ mod tests {
         assert_eq!(row["template_id"], "tpl-series");
         assert_eq!(row["title"], "Weekly Standup");
 
-        // Sessions linked through `events.recurrence_series_id` also pick the series template.
         let (_, event_only_ctx) = load_summary(
             &runtime,
             SessionId("s-event-only".into()),
@@ -684,7 +682,6 @@ mod tests {
             Some("Weekly Standup")
         );
 
-        // Explicit one-off template selection overrides the series default for that run.
         let (doc, oneoff_ctx) = load_summary(
             &runtime,
             SessionId("s-1".into()),
@@ -704,7 +701,6 @@ mod tests {
             Some("One-Off")
         );
 
-        // Explicit Auto overrides the series default as well.
         let (_, auto_ctx) = load_summary(
             &runtime,
             SessionId("s-1".into()),
@@ -717,7 +713,6 @@ mod tests {
         .expect("explicit auto summary context");
         assert!(auto_ctx.user.template.is_none());
 
-        // Non-recurring sessions still use the global default template.
         let (_, plain_ctx) = load_summary(&runtime, SessionId("s-plain".into()), None, None, false)
             .await
             .unwrap()
@@ -731,8 +726,6 @@ mod tests {
             Some("Global")
         );
 
-        // Deleting the referenced series template directly falls back to the global default,
-        // and then to Auto when no global default exists, without erroring.
         sql("DELETE FROM templates WHERE id = 'tpl-series'", vec![]).await;
         sql(
             "INSERT INTO sessions (id,title,series_id,event_json) VALUES
@@ -793,8 +786,6 @@ mod tests {
         assert_eq!(auto_row["template_id"], "");
         assert_eq!(auto_row["title"], "Summary");
 
-        // Legacy JSON-string sections decode cleanly, and unusable implicit candidates fall
-        // through to the next valid template instead of failing generation.
         let legacy_sections =
             json!(json!([{"title": "Agenda", "description": "Topics"}]).to_string()).to_string();
         sql(
@@ -857,8 +848,6 @@ mod tests {
             Some("Global")
         );
 
-        // Shared templates with null section descriptions decode cleanly for both series defaults
-        // and explicit selection, while non-string non-null descriptions remain rejected.
         sql(
             "INSERT INTO templates (id,title,description,sections_json) VALUES
              ('tpl-null-desc','Shared Standup','',?),
@@ -929,6 +918,25 @@ mod tests {
         );
 
         runtime.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn transcript_memo_converts_legacy_prosemirror_json() {
+        let legacy = r#"{"type":"doc","content":[{"type":"heading","attrs":{"level":1},"content":[{"type":"text","text":"Prep"}]},{"type":"paragraph","content":[{"type":"text","text":"Ask about scope"}]}]}"#;
+        let md = transcript_memo(legacy);
+        assert!(md.contains("# Prep"));
+        assert!(md.contains("Ask about scope"));
+        assert!(!md.contains("\"type\""));
+        assert_eq!(
+            transcript_memo("# Prep\n\n- Ask about scope"),
+            "# Prep\n\n- Ask about scope"
+        );
+        assert_eq!(transcript_memo("{not json"), "{not json");
+        assert_eq!(
+            transcript_memo(r#"{"type":"other"}"#),
+            r#"{"type":"other"}"#
+        );
+        assert_eq!(transcript_memo(""), "");
     }
 
     #[test]

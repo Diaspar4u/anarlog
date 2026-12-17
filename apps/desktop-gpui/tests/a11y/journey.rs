@@ -1,20 +1,22 @@
-//! One meeting from the trial's first question to an exported note, driven and read only
-//! through the accessibility tree. An EU account's trial asks where meetings are processed; the
-//! user keeps them off Anarlog Cloud, records a new note from the mock microphone, sees it
-//! transcribed live by a fake endpoint on 127.0.0.1, gets a fake model's summary and exports it
-//! as Markdown. Nothing leaves this machine.
-
 use std::sync::Arc;
 
 use desktop_gpui::{
-    meeting::{MeetingServices, ai, ai_view::AiViewServices, config, context, tools},
+    meeting::{
+        MeetingServices, ai,
+        ai_view::AiViewServices,
+        automation::apps::MicApp,
+        config, context,
+        schedule::apps::{self, Reply},
+        tools,
+    },
     product::{
         account::{self, Account, Claims, User},
         processing::{self, ProcessingRegion},
     },
+    workspace::navigation::Route,
 };
 use desktop_runtime::{RuntimeHandle, ServiceError};
-use futures::{SinkExt as _, StreamExt as _};
+use futures::{FutureExt as _, SinkExt as _, StreamExt as _, channel::oneshot, future::Shared};
 use gpui::Role;
 use serde_json::{Value, json};
 
@@ -29,34 +31,8 @@ fn eu_trial_asks_before_processing_then_a_recorded_note_reaches_summary_and_mark
     let stt = FakeStt::start();
     let exports = tempfile::tempdir().unwrap();
     let app = Harness::start();
-    // Meeting services start in the background; the fake model replaces theirs once they have.
-    assert!(
-        (0..50).any(|_| {
-            app.settle();
-            app.app.update(|cx| cx.has_global::<MeetingServices>())
-        }),
-        "meeting services never started"
-    );
-    app.app.update(|cx| {
-        let approvals = tools::Approvals::default();
-        cx.set_global(AiViewServices {
-            ai: Arc::new(
-                ai::AiServices::new(
-                    app.runtime.clone(),
-                    Arc::new(|_| {
-                        Box::pin(async { Ok(Arc::new(FakeModel) as Arc<dyn ai::ProviderAdapter>) })
-                    }),
-                    tools::executor(app.runtime.clone(), approvals.clone(), None),
-                    Arc::new(|_| false),
-                )
-                .unwrap(),
-            ),
-            context: context::resolver(app.runtime.clone()),
-            approvals,
-        });
-    });
+    use_model(&app, FakeModel::ready());
 
-    // The sign-in page saw an EU country, then the Pro trial starts.
     futures::executor::block_on(processing::pin_sign_in(&app.runtime, ACCOUNT, Some("DE")))
         .unwrap();
     let now = account::now();
@@ -87,9 +63,6 @@ fn eu_trial_asks_before_processing_then_a_recorded_note_reaches_summary_and_mark
     });
     app.press(got_it);
 
-    // The question comes before anything is processed, holds focus and offers two named,
-    // described choices. The library already uses its own language model, so on every platform
-    // the second choice is the user's own provider.
     let own_provider = app.until("the processing choice", |tree| {
         let dialog = tree.try_find(Role::Dialog, "Where should your meetings be processed?")?;
         assert!(
@@ -123,8 +96,6 @@ fn eu_trial_asks_before_processing_then_a_recorded_note_reaches_summary_and_mark
     });
     app.press(own_provider);
 
-    // The answer is kept for the account, nothing moved to Anarlog Cloud, and the user lands on
-    // the transcription provider settings.
     let stored =
         futures::executor::block_on(processing::pin(&app.runtime, ACCOUNT, ProcessingRegion::Us))
             .unwrap();
@@ -137,52 +108,25 @@ fn eu_trial_asks_before_processing_then_a_recorded_note_reaches_summary_and_mark
         tree.try_find(Role::Dialog, "Where should your meetings be processed?")
             .is_none()
     );
-    tree.find(Role::Heading, "Transcription");
+    tree.find(Role::Heading, "Voice");
     assert_eq!(
         tree.find(Role::Navigation, "Settings")
-            .find(Role::Button, "Transcription")
+            .find(Role::Button, "Voice")
             .selected(),
         Some(true)
     );
 
-    // The user's own providers, both on this machine. The library's Markdown auto-export
-    // targets a folder outside the test, so it stays off.
-    save(
-        &app.runtime,
-        &[
-            ("current_stt_provider", json!("custom")),
-            ("current_stt_model", json!("fixture")),
-            ("ai_provider:stt:custom", json!({ "base_url": stt.url })),
-            ("current_llm_provider", json!("custom")),
-            ("current_llm_model", json!("fixture")),
-            (
-                "ai_provider:llm:custom",
-                json!({ "base_url": format!("{}/v1", stt.url) }),
-            ),
-            ("spoken_languages", json!(["en"])),
-            ("export_directory", json!(exports.path())),
-            ("automation_markdown_export_enabled", json!(false)),
-        ],
-    );
+    use_local_providers(&app, &stt, &exports);
 
+    app.app.update(|cx| {
+        cx.set_global(desktop_gpui::meeting::schedule::apps::InstalledMeetingApps(
+            Arc::new(InCall(None)),
+        ))
+    });
     app.press(tree.find(Role::Button, "Go home").id);
-    app.press(app.tree().find(Role::Button, "New note").id);
-    app.press(app.tree().find(Role::Button, "Record").id);
-    let transcript_tab = app.until("the recording note's Transcript tab", |tree| {
-        tree.try_find(Role::Button, "Stop")?;
-        let views = tree.try_find(Role::TabList, "Session note views")?;
-        views.try_find(Role::Tab, "Transcript").map(|tab| tab.id)
-    });
-    app.press(transcript_tab);
-    app.until("the live transcript", |tree| {
-        tree.try_find(Role::List, "Transcript")?
-            .items(Role::ListItem)
-            .into_iter()
-            .any(|segment| segment.label() == format!("You: {SPOKEN}"))
-            .then_some(())
-    });
+    app.press(app.tree().find(Role::Button, "New").id);
+    until_transcribed(&app);
 
-    // Stopping finishes the note, and the fake model's summary arrives as its own tab.
     app.press(app.tree().find(Role::Button, "Stop").id);
     let summary_tab = app.until("the summary tab", |tree| {
         tree.try_find(Role::TabList, "Session note views")?
@@ -209,8 +153,6 @@ fn eu_trial_asks_before_processing_then_a_recorded_note_reaches_summary_and_mark
     assert!(headings.contains(&"Next steps".to_owned()), "{headings:?}");
     assert_eq!(bullets.len(), 3, "{bullets:?}");
 
-    // Markdown export writes what the note reads: its headings as headings, its bullets as
-    // bullets.
     app.press(app.tree().find(Role::Button, "More").id);
     app.press(app.tree().find(Role::MenuItem, "Export").id);
     let markdown = app.until("the export dialog", |tree| {
@@ -251,6 +193,208 @@ fn eu_trial_asks_before_processing_then_a_recorded_note_reaches_summary_and_mark
     }
 }
 
+#[test]
+fn new_note_saves_a_pending_title_and_opens_while_the_stopped_note_is_summarized() {
+    let stt = FakeStt::start();
+    let exports = tempfile::tempdir().unwrap();
+    let app = Harness::start();
+    let (release, model) = FakeModel::held();
+    use_model(&app, model);
+    use_local_providers(&app, &stt, &exports);
+
+    app.keys(&[if cfg!(target_os = "macos") {
+        "cmd-n"
+    } else {
+        "ctrl-n"
+    }]);
+    let Route::Session(stopped) = route(&app) else {
+        panic!("New note opened no note");
+    };
+    app.set_value(
+        app.tree().find(Role::TextInput, "Session title").id,
+        "Globex renewal",
+    );
+    record_until_transcribed(&app);
+    app.press(app.tree().find(Role::Button, "Stop").id);
+    app.keys(&[if cfg!(target_os = "macos") {
+        "cmd-n"
+    } else {
+        "ctrl-n"
+    }]);
+
+    let opened = route(&app);
+    assert!(
+        matches!(&opened, Route::Session(id) if *id != stopped),
+        "New note stayed on {opened:?}:\n{}",
+        app.tree().outline()
+    );
+    let (title, _) = note(&app.runtime, &stopped);
+    assert_eq!(title, "Globex renewal");
+    let summarized = || {
+        note(&app.runtime, &stopped)
+            .1
+            .is_some_and(|summary| summary.contains("Globex offered net-60"))
+    };
+    assert!(!summarized());
+
+    release.send(()).unwrap();
+    assert!(
+        (0..50).any(|_| {
+            app.settle();
+            summarized()
+        }),
+        "the stopped note's summary never landed"
+    );
+    assert_eq!(route(&app), opened);
+}
+
+fn use_model(app: &Harness, model: Arc<FakeModel>) {
+    assert!(
+        (0..50).any(|_| {
+            app.settle();
+            app.app.update(|cx| cx.has_global::<MeetingServices>())
+        }),
+        "meeting services never started"
+    );
+    app.app.update(|cx| {
+        let approvals = tools::Approvals::default();
+        cx.set_global(AiViewServices {
+            ai: Arc::new(
+                ai::AiServices::new(
+                    app.runtime.clone(),
+                    Arc::new(move |_| {
+                        let model = model.clone();
+                        Box::pin(async move { Ok(model as Arc<dyn ai::ProviderAdapter>) })
+                    }),
+                    tools::executor(app.runtime.clone(), approvals.clone(), None),
+                    Arc::new(|_| false),
+                )
+                .unwrap(),
+            ),
+            context: context::resolver(app.runtime.clone()),
+            approvals,
+        });
+    });
+}
+
+fn use_local_providers(app: &Harness, stt: &FakeStt, exports: &tempfile::TempDir) {
+    save(
+        &app.runtime,
+        &[
+            ("current_stt_provider", json!("custom")),
+            ("current_stt_model", json!("fixture")),
+            ("ai_provider:stt:custom", json!({ "base_url": stt.url })),
+            ("current_llm_provider", json!("custom")),
+            ("current_llm_model", json!("fixture")),
+            (
+                "ai_provider:llm:custom",
+                json!({ "base_url": format!("{}/v1", stt.url) }),
+            ),
+            ("spoken_languages", json!(["en"])),
+            ("export_directory", json!(exports.path())),
+            ("automation_markdown_export_enabled", json!(false)),
+        ],
+    );
+}
+
+fn record_until_transcribed(app: &Harness) {
+    app.press(app.tree().find(Role::Button, "Record").id);
+    until_transcribed(app);
+}
+
+fn until_transcribed(app: &Harness) {
+    let transcript_tab = app.until("the recording note's Transcript tab", |tree| {
+        tree.try_find(Role::Button, "Stop")?;
+        let views = tree.try_find(Role::TabList, "Session note views")?;
+        views.try_find(Role::Tab, "Transcript").map(|tab| tab.id)
+    });
+    app.press(transcript_tab);
+    app.until("the live transcript", |tree| {
+        tree.try_find(Role::List, "Transcript")?
+            .items(Role::ListItem)
+            .into_iter()
+            .any(|segment| segment.label() == format!("You: {SPOKEN}"))
+            .then_some(())
+    });
+}
+
+pub(crate) struct InCall(pub(crate) Option<Shared<oneshot::Receiver<()>>>);
+
+impl desktop_gpui::meeting::schedule::apps::MeetingApps for InCall {
+    fn mic_apps(&self) -> Reply<Vec<MicApp>> {
+        let gate = self.0.clone();
+        async move {
+            if let Some(gate) = gate {
+                let _ = gate.await;
+            }
+            Ok(vec![MicApp::new("com.microsoft.teams2", "Microsoft Teams")])
+        }
+        .boxed()
+    }
+
+    fn calls(&self) -> Reply<Vec<String>> {
+        futures::future::ready(Ok(Vec::new())).boxed()
+    }
+
+    fn inspect(&self) -> Reply<Vec<apps::Inspection>> {
+        futures::future::ready(Ok(Vec::new())).boxed()
+    }
+
+    fn send_chat(&self, _: String, _: Vec<String>) -> apps::ChatSendReply {
+        futures::future::ready(Err(apps::ChatSendError::BeforeSend("no call".into()))).boxed()
+    }
+
+    fn capture_chat(&self) -> Reply<apps::ChatCapture> {
+        futures::future::ready(Err("no call".into())).boxed()
+    }
+
+    fn capture_screen(&self, _: bool) -> Reply<apps::ScreenShare> {
+        futures::future::ready(Err("no call".into())).boxed()
+    }
+
+    fn screen_recording_denied(&self) -> bool {
+        false
+    }
+
+    fn open_url(&self, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+fn route(app: &Harness) -> Route {
+    app.app.update(|cx| {
+        app.window
+            .update(cx, |root, _, cx| root.workspace().read(cx).current_route())
+            .unwrap()
+    })
+}
+
+fn note(runtime: &RuntimeHandle, session: &desktop_runtime::SessionId) -> (String, Option<String>) {
+    let session = session.clone();
+    let reply = runtime
+        .submit(move |services| async move {
+            services
+                .executor
+                .execute(
+                    "SELECT s.title, d.body FROM sessions s LEFT JOIN session_documents d
+                     ON d.session_id = s.id AND d.kind IN ('summary', 'template_output')
+                       AND d.deleted_at IS NULL
+                     WHERE s.id = ?"
+                        .into(),
+                    vec![json!(session)],
+                )
+                .await
+                .map_err(|error| ServiceError::Failed(error.to_string().into()))
+        })
+        .unwrap();
+    let rows = futures::executor::block_on(reply.receive()).unwrap();
+    let row = rows.first().expect("the note");
+    (
+        row["title"].as_str().unwrap_or_default().to_owned(),
+        row["body"].as_str().map(str::to_owned),
+    )
+}
+
 fn save(runtime: &RuntimeHandle, settings: &[(&'static str, Value)]) {
     let rows: Vec<_> = settings
         .iter()
@@ -276,8 +420,6 @@ fn save(runtime: &RuntimeHandle, settings: &[(&'static str, Value)]) {
     futures::executor::block_on(reply.receive()).unwrap();
 }
 
-/// A Deepgram-compatible live endpoint on 127.0.0.1: it hears the first audio frame as
-/// [SPOKEN] and answers a finalize with nothing more.
 struct FakeStt {
     url: String,
     _runtime: tokio::runtime::Runtime,
@@ -370,8 +512,28 @@ fn results(channel: usize, transcript: &str, from_finalize: bool) -> Value {
     })
 }
 
-/// Like the screens harness's model: every request streams the same summary.
-struct FakeModel;
+struct FakeModel {
+    release: Shared<oneshot::Receiver<()>>,
+}
+
+impl FakeModel {
+    fn ready() -> Arc<Self> {
+        let (_, release) = oneshot::channel();
+        Arc::new(Self {
+            release: release.shared(),
+        })
+    }
+
+    fn held() -> (oneshot::Sender<()>, Arc<Self>) {
+        let (sender, release) = oneshot::channel();
+        (
+            sender,
+            Arc::new(Self {
+                release: release.shared(),
+            }),
+        )
+    }
+}
 
 impl ai::ProviderAdapter for FakeModel {
     fn stream(
@@ -383,7 +545,9 @@ impl ai::ProviderAdapter for FakeModel {
             futures::stream::BoxStream<'static, desktop_runtime::Result<ai::ProviderEvent>>,
         >,
     > {
-        Box::pin(async {
+        let release = self.release.clone();
+        Box::pin(async move {
+            let _ = release.await;
             Ok(futures::stream::iter([Ok(ai::ProviderEvent::Text(SUMMARY.into()))]).boxed())
         })
     }

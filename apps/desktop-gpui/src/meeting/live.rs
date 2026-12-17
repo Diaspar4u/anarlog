@@ -1,17 +1,80 @@
-//! The live meeting as the note, its transcript and the floating bar see it: shipping's
-//! listener store (`store/zustand/listener/general-shared.ts`) reduced to what they render.
-
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::{cell::RefCell, rc::Rc};
 
 use anlg_listener_core::{DegradedError, LiveTranscriptSegment};
-use desktop_runtime::SessionId;
-use gpui::{App, AppContext, Context, Entity, Global, SharedString};
+use desktop_runtime::{CancellationToken, RuntimeHandle, SessionId};
+use futures::{StreamExt as _, channel::mpsc::UnboundedReceiver, future::poll_fn};
+use gpui::{App, AppContext, Context, Entity, EventEmitter, Global, SharedString, Task};
+use serde_json::json;
 
-use super::capture::{CaptureService, CaptureUpdate, Health, Phase};
+use super::MeetingServices;
+use super::capture::{CaptureEvent, CaptureUpdate, Health, Phase, Transcription};
+use super::store::{SessionTranscript, TranscriptStore};
 
-/// Shipping's `SessionMode` for one session. Starting a capture stays `Inactive` until the
-/// recorder reports it active, like shipping's `loading` flag.
+const NOTE_SPEAKER_INPUTS_SQL: &str = "SELECT
+    (SELECT json_group_array(json_array(p.human_id, p.display_name, p.source, h.name))
+       FROM session_participants p LEFT JOIN humans h ON h.id = p.human_id AND h.deleted_at IS NULL
+      WHERE p.session_id = ?1 AND p.deleted_at IS NULL) AS participants,
+    (SELECT json_group_array(json_array(t.id, t.source, t.metadata_json, t.content_revision, t.updated_at))
+       FROM transcripts t WHERE t.session_id = ?1 AND t.deleted_at IS NULL) AS transcripts,
+    (SELECT value_json FROM app_settings WHERE id = 'self_human_id') AS self_human,
+    (SELECT max(updated_at) FROM humans) AS contacts,
+    (SELECT json_array(owner_user_id, metadata_json) FROM sessions WHERE id = ?1) AS session";
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NoteSpeakers {
+    pub remote: Option<SharedString>,
+    pub assigned: HashMap<String, (SharedString, bool)>,
+    pub microphone_owner: HashMap<String, bool>,
+    pub self_name: Option<SharedString>,
+    pub speaker_intervals: Vec<anlg_transcript::SpeakerContextInterval>,
+    pub live_started_at: i64,
+}
+
+impl NoteSpeakers {
+    fn from_transcript(transcript: SessionTranscript, folded: Option<SessionTranscript>) -> Self {
+        let mut assigned = HashMap::new();
+        for segment in &transcript.segments {
+            let Some(human_id) = segment.key.speaker_human_id.as_deref() else {
+                continue;
+            };
+            let label = SharedString::from(segment.speaker_label.clone());
+            let is_self = transcript.self_identity.human_id.as_deref() == Some(human_id);
+            for id in segment.words.iter().filter_map(|word| word.id.as_ref()) {
+                assigned.insert(id.clone(), (label.clone(), is_self));
+            }
+        }
+        let mut microphone_owner = HashMap::new();
+        let folded = folded.as_ref().unwrap_or(&transcript);
+        for segment in folded.segments.iter().filter(|segment| {
+            segment.key.channel == anlg_transcript::ChannelProfile::DirectMic
+                && segment.key.speaker_human_id.is_none()
+        }) {
+            let owner = super::speaker::owns_microphone(segment);
+            for id in segment.words.iter().filter_map(|word| word.id.as_ref()) {
+                microphone_owner.insert(id.clone(), owner);
+            }
+        }
+        Self {
+            remote: transcript
+                .sole_remote
+                .map(|remote| SharedString::from(remote.name)),
+            assigned,
+            microphone_owner,
+            self_name: transcript.self_identity.name.map(SharedString::from),
+            speaker_intervals: transcript
+                .speaker_context
+                .map(|context| context.intervals)
+                .unwrap_or_default(),
+            live_started_at: transcript
+                .transcripts
+                .last()
+                .map_or(0, |live| live.started_at),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SessionMode {
     #[default]
@@ -20,16 +83,12 @@ pub enum SessionMode {
     Finalizing,
 }
 
-/// Shipping's `LiveCaptureUiMode`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CaptureMode {
     #[default]
     Live,
-    /// Batch transcription by choice: audio is recorded and transcribed after stopping.
     RecordOnly,
-    /// Live transcription was requested but fell back to recording only.
     FallbackRecordOnly,
-    /// Transcription needs setup, so the audio is recorded to transcribe later.
     SetupRequired(super::config::Setup),
 }
 
@@ -37,15 +96,12 @@ pub enum CaptureMode {
 pub struct LiveMeeting {
     pub session: SessionId,
     pub mode: SessionMode,
-    /// `hypot(mic, speaker)` of the 0–1 channel levels, capped at 1.
     pub amplitude: f32,
     pub capture: CaptureMode,
-    /// A capture-health warning such as "Microphone unavailable".
     pub warning: Option<SharedString>,
-    /// Why the live transcript is paused, while audio keeps being saved.
     pub paused: Option<SharedString>,
-    /// Live segments in time order, partial words included.
     pub segments: Arc<[Arc<LiveTranscriptSegment>]>,
+    pub substituted: Option<super::config::Setup>,
 }
 
 impl LiveMeeting {
@@ -58,6 +114,7 @@ impl LiveMeeting {
             warning: None,
             paused: None,
             segments: Arc::from([]),
+            substituted: None,
         }
     }
 
@@ -69,18 +126,74 @@ impl LiveMeeting {
 #[derive(Default)]
 pub struct LiveState {
     current: Option<LiveMeeting>,
+    saving: Vec<SessionId>,
     segments: BTreeMap<String, Arc<LiveTranscriptSegment>>,
-    revision: u64,
+    substituted: Option<super::config::Setup>,
+    note_speakers: Option<(SessionId, Arc<NoteSpeakers>)>,
+    note_speakers_watch: Option<(SessionId, CancellationToken, Task<()>)>,
+    capture: Option<(Reports, Task<()>)>,
 }
+
+type Reports = Rc<RefCell<UnboundedReceiver<CaptureEvent>>>;
 
 struct LiveGlobal(Entity<LiveState>);
 impl Global for LiveGlobal {}
 
+impl EventEmitter<CaptureEvent> for LiveState {}
+
 impl LiveState {
     pub fn install(cx: &mut App) -> Entity<Self> {
-        let state = cx.new(|_| Self::default());
+        let state = cx.new(|cx| {
+            cx.observe_global::<MeetingServices>(Self::follow).detach();
+            let mut state = Self::default();
+            state.follow(cx);
+            state
+        });
         cx.set_global(LiveGlobal(state.clone()));
         state
+    }
+
+    fn follow(&mut self, cx: &mut Context<Self>) {
+        let services = cx.try_global::<MeetingServices>();
+        let Some(events) = services.and_then(|services| services.capture.events()) else {
+            return;
+        };
+        let events = Rc::new(RefCell::new(events));
+        self.catch_up(cx);
+        let reports = events.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let next = || poll_fn(|task| reports.borrow_mut().poll_next_unpin(task));
+            while let Some(event) = next().await
+                && this.update(cx, |this, cx| this.receive(event, cx)).is_ok()
+            {}
+        });
+        self.capture = Some((events, task));
+    }
+
+    pub fn catch_up(&mut self, cx: &mut Context<Self>) {
+        let events = self.capture.as_ref().map(|(events, _)| events.clone());
+        while let Some(Ok(event)) = events.as_ref().map(|events| events.borrow_mut().try_recv()) {
+            self.receive(event, cx);
+        }
+    }
+
+    fn receive(&mut self, event: CaptureEvent, cx: &mut Context<Self>) {
+        if self.record(&event) {
+            cx.notify();
+        }
+        cx.emit(event);
+    }
+
+    fn record(&mut self, event: &CaptureEvent) -> bool {
+        match event {
+            CaptureEvent::Changed(update, saving) => self.fold(update.clone(), saving.clone()),
+            CaptureEvent::Started { substituted, .. } => {
+                self.substituted = *substituted;
+                self.segments.clear();
+                false
+            }
+            CaptureEvent::Ended { .. } => false,
+        }
     }
 
     pub fn global(cx: &App) -> Option<Entity<Self>> {
@@ -97,45 +210,136 @@ impl LiveState {
             .filter(|live| &live.session == session)
     }
 
-    /// The session's mode, `Inactive` when nothing is live or the state is not installed.
+    pub fn note_speakers(&self, session: &SessionId) -> Option<&Arc<NoteSpeakers>> {
+        self.note_speakers
+            .as_ref()
+            .filter(|(id, _)| id == session)
+            .map(|(_, speakers)| speakers)
+    }
+
+    pub fn follow_note_speakers(
+        &mut self,
+        runtime: &RuntimeHandle,
+        session: Option<SessionId>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.note_speakers_watch.as_ref().map(|(id, ..)| id) == session.as_ref() {
+            return;
+        }
+        if let Some((_, cancel, _)) = self.note_speakers_watch.take() {
+            cancel.cancel();
+        }
+        if self.note_speakers.take().is_some() {
+            cx.notify();
+        }
+        let Some(session) = session else {
+            return;
+        };
+        let reply = runtime.watch_query(NOTE_SPEAKER_INPUTS_SQL.into(), vec![json!(session)]);
+        let store = TranscriptStore(runtime.clone());
+        let cancel = CancellationToken::new();
+        let followed = session.clone();
+        let reads = cancel.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let mut watch = match async { reply?.receive().await }.await {
+                Ok(watch) => watch,
+                Err(_) => {
+                    let _ = this.update(cx, |this, cx| this.stop_following(&followed, cx));
+                    return;
+                }
+            };
+            loop {
+                watch.snapshots.borrow_and_update();
+                let transcript = match store.load(followed.clone(), reads.clone()) {
+                    Ok(reply) => reply.receive().await.ok(),
+                    Err(_) => None,
+                };
+                let speakers = match transcript {
+                    Some(transcript) if transcript.transcripts.iter().all(|t| t.sequence == 0) => {
+                        Some((transcript, None))
+                    }
+                    Some(transcript) => match store.load_folded(followed.clone(), reads.clone()) {
+                        Ok(reply) => reply
+                            .receive()
+                            .await
+                            .ok()
+                            .map(|folded| (transcript, Some(folded))),
+                        Err(_) => None,
+                    },
+                    None => None,
+                }
+                .map(|(transcript, folded)| {
+                    (
+                        followed.clone(),
+                        Arc::new(NoteSpeakers::from_transcript(transcript, folded)),
+                    )
+                });
+                if this
+                    .update(cx, |this, cx| {
+                        if this.note_speakers != speakers {
+                            this.note_speakers = speakers;
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                if watch.terminal_error().is_some() || watch.snapshots.changed().await.is_err() {
+                    let _ = this.update(cx, |this, cx| this.stop_following(&followed, cx));
+                    break;
+                }
+            }
+        });
+        self.note_speakers_watch = Some((session, cancel, task));
+    }
+
+    fn stop_following(&mut self, session: &SessionId, cx: &mut Context<Self>) {
+        if self.note_speakers_watch.as_ref().map(|(id, ..)| id) == Some(session) {
+            self.note_speakers_watch = None;
+        }
+        if self.note_speakers.as_ref().map(|(id, _)| id) == Some(session) {
+            self.note_speakers = None;
+            cx.notify();
+        }
+    }
+
     pub fn mode(cx: &App, session: &SessionId) -> SessionMode {
         Self::global(cx)
-            .and_then(|state| state.read(cx).session(session).map(|live| live.mode))
+            .map(|state| state.read(cx).session_mode(session))
             .unwrap_or_default()
     }
 
-    /// Replaces the live meeting outright; the capture poll uses `sync` instead.
+    pub(super) fn session_mode(&self, session: &SessionId) -> SessionMode {
+        match self.session(session) {
+            Some(live) => live.mode,
+            None if self.saving.contains(session) => SessionMode::Finalizing,
+            None => SessionMode::Inactive,
+        }
+    }
+
     pub fn set(&mut self, live: Option<LiveMeeting>, cx: &mut Context<Self>) {
         self.segments.clear();
         self.current = live;
         cx.notify();
     }
 
-    /// Folds the capture's latest state in, notifying observers only when something changed.
-    pub fn sync(&mut self, capture: &CaptureService, cx: &mut Context<Self>) {
-        let update = capture.take_update(self.revision);
-        self.revision = update.revision;
+    #[cfg(test)]
+    pub(super) fn refresh(&mut self, capture: &super::capture::CaptureService) -> bool {
+        self.fold(capture.take_update(0), capture.saving_in_background())
+    }
+
+    fn fold(&mut self, update: CaptureUpdate, saving: Vec<SessionId>) -> bool {
         let next = self.apply(update);
-        if next != self.current {
-            self.current = next;
-            cx.notify();
+        if next == self.current && saving == self.saving {
+            return false;
         }
+        self.current = next;
+        self.saving = saving;
+        true
     }
 
     fn apply(&mut self, update: CaptureUpdate) -> Option<LiveMeeting> {
-        let mode = match update.phase {
-            Phase::Listening => SessionMode::Active,
-            Phase::Finalizing => SessionMode::Finalizing,
-            Phase::Idle | Phase::Loading | Phase::Failed => SessionMode::Inactive,
-        };
-        let session = update.session.filter(|_| mode != SessionMode::Inactive);
-        let Some(session) = session else {
-            self.segments.clear();
-            return None;
-        };
-        if update.resync || self.current.as_ref().map(|live| &live.session) != Some(&session) {
-            self.segments.clear();
-        }
         let changed = !update.changes.is_empty();
         for (id, segment) in update.changes {
             match segment {
@@ -143,6 +347,16 @@ impl LiveState {
                 None => self.segments.remove(&id),
             };
         }
+        let mode = match update.phase {
+            Phase::Listening => SessionMode::Active,
+            Phase::Finalizing => SessionMode::Finalizing,
+            Phase::Idle | Phase::Failed => {
+                self.segments.clear();
+                SessionMode::Inactive
+            }
+            Phase::Loading => SessionMode::Inactive,
+        };
+        let session = update.session.filter(|_| mode != SessionMode::Inactive)?;
         let segments = match &self.current {
             Some(current) if !changed && current.session == session => current.segments.clone(),
             _ => {
@@ -155,30 +369,30 @@ impl LiveState {
         };
         let (mic, speaker) = update.amplitude;
         let level = |value: u16| (f32::from(value) / 1000.).clamp(0., 1.);
-        let active = mode == SessionMode::Active;
-        let interrupted = active
-            && update.requested_live == Some(true)
-            && (update.live_active == Some(false) || update.degraded.is_some() || update.stalled);
+        let (capture, interrupted) = match &update.transcription {
+            Transcription::AudioOnly { setup, .. } => (CaptureMode::SetupRequired(*setup), false),
+            Transcription::Batch { by_choice, .. } if *by_choice => {
+                (CaptureMode::RecordOnly, false)
+            }
+            Transcription::Batch { .. } => (CaptureMode::FallbackRecordOnly, true),
+            Transcription::AwaitingListener => (CaptureMode::Live, false),
+            Transcription::Live => (CaptureMode::Live, update.stalled),
+        };
         Some(LiveMeeting {
             session,
             mode,
             amplitude: level(mic).hypot(level(speaker)).min(1.),
-            capture: match (update.setup, update.live_active, update.requested_live) {
-                (Some(setup), ..) => CaptureMode::SetupRequired(setup),
-                (None, Some(false), Some(true)) => CaptureMode::FallbackRecordOnly,
-                (None, Some(false), _) => CaptureMode::RecordOnly,
-                _ => CaptureMode::Live,
-            },
+            capture,
             warning: capture_warning(&update.health, update.audio_interrupted).map(Into::into),
-            paused: interrupted.then(|| {
+            paused: (mode == SessionMode::Active && interrupted).then(|| {
                 paused_message(update.degraded.as_ref(), &update.provider, online()).into()
             }),
             segments,
+            substituted: self.substituted,
         })
     }
 }
 
-/// Shipping's `getCaptureWarning`.
 pub fn capture_warning(health: &Health, interrupted: bool) -> Option<&'static str> {
     let warning =
         if health.unavailable || (health.mic == Some(false) && health.speaker == Some(false)) {
@@ -203,17 +417,19 @@ pub fn capture_warning(health: &Health, interrupted: bool) -> Option<&'static st
     Some(warning)
 }
 
+pub fn on_device_notice(setup: super::config::Setup, cx: &App) -> String {
+    let device = crate::i18n::t("This recording started with on-device transcription.", cx);
+    format!("{} {device}", crate::i18n::t(setup.message(), cx))
+}
+
 const LOCAL_PROVIDERS: [&str; 3] = ["soniqo", "apple_speech", "local_file"];
 
-/// Whether the system has a network route, like the webview's `navigator.onLine`. A UDP
-/// `connect` only consults the routing table; nothing is sent.
 pub fn online() -> bool {
     std::net::UdpSocket::bind("0.0.0.0:0")
         .and_then(|socket| socket.connect("1.1.1.1:53"))
         .is_ok()
 }
 
-/// Shipping's `getLiveTranscriptPausedMessage`.
 pub fn paused_message(degraded: Option<&DegradedError>, provider: &str, online: bool) -> String {
     let cloud = provider == "anarlog";
     let local = LOCAL_PROVIDERS.contains(&provider);
@@ -277,15 +493,12 @@ mod tests {
             amplitude: (0, 0),
             changes: Default::default(),
             revision: 1,
-            resync: false,
             health: Health::default(),
             audio_interrupted: false,
-            requested_live: Some(true),
-            live_active: Some(true),
+            transcription: Transcription::Live,
             degraded: None,
             stalled: false,
             provider: "deepgram".into(),
-            setup: None,
             audio_stopped_at_ms: None,
         }
     }
@@ -342,7 +555,10 @@ mod tests {
         state.current = Some(live);
 
         let mut stalled = update(Phase::Listening);
-        stalled.live_active = Some(false);
+        stalled.transcription = Transcription::Batch {
+            by_choice: false,
+            degraded: None,
+        };
         stalled.changes = [("a".into(), None)].into();
         let live = state.apply(stalled).unwrap();
         assert_eq!(live.capture, CaptureMode::FallbackRecordOnly);
@@ -360,6 +576,186 @@ mod tests {
         assert_eq!(finalizing.segments, live.segments);
         assert_eq!(state.apply(update(Phase::Idle)), None);
         assert!(state.segments.is_empty());
+    }
+
+    #[derive(Default)]
+    struct Capture(Vec<Option<String>>);
+
+    impl Capture {
+        fn start(&mut self) {
+            self.0.push(None);
+        }
+
+        fn hear(&mut self, id: &str) {
+            self.0.push(Some(id.into()));
+        }
+
+        fn poll(&mut self, state: &mut LiveState, session: &str, phase: Phase) -> Vec<String> {
+            let session = SessionId(session.into());
+            let status = CaptureUpdate {
+                session: Some(session.clone()),
+                ..update(phase)
+            };
+            for report in self.0.drain(..) {
+                state.record(&match report {
+                    None => CaptureEvent::Started {
+                        session: session.clone(),
+                        provider: "deepgram".into(),
+                        setup: None,
+                        substituted: None,
+                    },
+                    Some(id) => CaptureEvent::Changed(
+                        CaptureUpdate {
+                            changes: [(id.clone(), segment(&id, 0))].into(),
+                            ..status.clone()
+                        },
+                        Vec::new(),
+                    ),
+                });
+            }
+            state.record(&CaptureEvent::Changed(status, Vec::new()));
+            let segments = state.current.iter().flat_map(|live| live.segments.iter());
+            segments.map(|segment| segment.id.clone()).collect()
+        }
+    }
+
+    #[test]
+    fn words_heard_while_a_capture_starts_show_once_it_listens_and_only_in_its_note() {
+        let mut state = LiveState::default();
+        let mut capture = Capture::default();
+        capture.start();
+        capture.hear("a");
+        assert!(capture.poll(&mut state, "s", Phase::Loading).is_empty());
+        assert_eq!(capture.poll(&mut state, "s", Phase::Listening), ["a"]);
+
+        assert_eq!(capture.poll(&mut state, "s", Phase::Finalizing), ["a"]);
+        capture.hear("a-late");
+        assert!(capture.poll(&mut state, "t", Phase::Loading).is_empty());
+        capture.start();
+        capture.hear("b");
+        assert!(capture.poll(&mut state, "t", Phase::Loading).is_empty());
+        assert_eq!(capture.poll(&mut state, "t", Phase::Listening), ["b"]);
+
+        assert_eq!(capture.poll(&mut state, "t", Phase::Finalizing), ["b"]);
+        capture.start();
+        capture.hear("c");
+        assert!(capture.poll(&mut state, "t", Phase::Loading).is_empty());
+        assert_eq!(capture.poll(&mut state, "t", Phase::Listening), ["c"]);
+    }
+
+    #[test]
+    fn the_mirror_says_why_a_recording_is_transcribed_on_this_device() {
+        let setup = super::super::config::Setup::ApiKey;
+        let mut state = LiveState::default();
+        let started = |session: &str, substituted| CaptureEvent::Started {
+            session: SessionId(session.into()),
+            provider: "local_file".into(),
+            setup: None,
+            substituted,
+        };
+        let status = |session: &str, phase| {
+            let session = Some(SessionId(session.into()));
+            CaptureEvent::Changed(
+                CaptureUpdate {
+                    session,
+                    ..update(phase)
+                },
+                Vec::new(),
+            )
+        };
+        let shown = |state: &LiveState| {
+            let current = state.current();
+            current.map(|live| (live.session.0.to_string(), live.substituted))
+        };
+
+        state.record(&started("s", Some(setup)));
+        state.record(&status("s", Phase::Loading));
+        assert_eq!(shown(&state), None);
+        state.record(&status("s", Phase::Listening));
+        assert_eq!(shown(&state), Some(("s".into(), Some(setup))));
+        state.record(&status("s", Phase::Finalizing));
+        assert_eq!(shown(&state), Some(("s".into(), Some(setup))));
+
+        state.record(&started("t", None));
+        state.record(&status("t", Phase::Listening));
+        assert_eq!(shown(&state), Some(("t".into(), None)));
+        state.record(&started("s", None));
+        state.record(&status("s", Phase::Listening));
+        assert_eq!(shown(&state), Some(("s".into(), None)));
+    }
+
+    #[gpui::test]
+    fn a_replaced_capture_clears_the_last_ones_recording_from_the_mirror(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::super::capture::{CaptureService, StartResolver};
+        use super::super::playback::Playback;
+        use futures::executor::block_on;
+        use gpui::BorrowAppContext as _;
+
+        struct Vault(std::path::PathBuf);
+        impl anlg_storage::StorageRuntime for Vault {
+            fn global_base(&self) -> std::result::Result<std::path::PathBuf, anlg_storage::Error> {
+                Ok(self.0.clone())
+            }
+            fn vault_base(&self) -> std::result::Result<std::path::PathBuf, anlg_storage::Error> {
+                Ok(self.0.clone())
+            }
+        }
+
+        cx.executor().allow_parking();
+        let directory = tempfile::tempdir().unwrap();
+        let (runtime, ready) = RuntimeHandle::start(desktop_runtime::Profile {
+            database: directory.path().join("library.sqlite"),
+        })
+        .unwrap();
+        block_on(ready.receive()).unwrap();
+        let resolver: StartResolver =
+            Arc::new(|_| Box::pin(async { Err(desktop_runtime::ServiceError::Closed) }));
+        let spawn = || {
+            CaptureService::spawn(
+                runtime.clone(),
+                Arc::new(anlg_audio_mock::MockAudio::new(1)),
+                Arc::new(Vault(directory.path().to_path_buf())),
+                resolver.clone(),
+            )
+            .unwrap()
+        };
+        let first = spawn();
+        cx.update(|cx| {
+            cx.set_global(MeetingServices {
+                capture: first,
+                playback: Playback::spawn().unwrap(),
+                vault: directory.path().to_path_buf(),
+            })
+        });
+        let live = cx.update(LiveState::install);
+        cx.run_until_parked();
+        let saving = SessionId("saving".into());
+        live.update(cx, |live, cx| {
+            live.set(
+                Some(LiveMeeting::new(saving.clone(), SessionMode::Finalizing)),
+                cx,
+            )
+        });
+
+        cx.update(|cx| cx.update_global::<MeetingServices, _>(|_, _| {}));
+        cx.run_until_parked();
+        assert_eq!(
+            cx.read(|cx| LiveState::mode(cx, &saving)),
+            SessionMode::Finalizing
+        );
+
+        let replacement = spawn();
+        cx.update(|cx| cx.global_mut::<MeetingServices>().capture = replacement);
+        cx.run_until_parked();
+        assert_eq!(
+            cx.read(|cx| LiveState::mode(cx, &saving)),
+            SessionMode::Inactive
+        );
+        assert!(live.read_with(cx, |live, _| live.current().is_none()));
+
+        block_on(runtime.shutdown()).unwrap();
     }
 
     #[test]
@@ -382,7 +778,6 @@ mod tests {
             paused_message(Some(&DegradedError::ConnectionTimeout), "soniqo", true)
                 .contains("the local transcription model stopped responding")
         );
-        // Offline names the cause for cloud providers; a local model needs no network.
         assert!(
             paused_message(Some(&outage), "deepgram", false)
                 .starts_with("Live transcript paused because you're offline.")

@@ -128,11 +128,8 @@ async fn run_single(
 
     loop {
         tokio::select! {
-            _ = finalize_rx.recv() => {
-                let result = finalize_single(session, model, source, &mut buffer, &mut cursor, &response_tx).await;
-                stop_after_finalize(result).await;
-                return;
-            }
+            biased;
+
             maybe_msg = stream.next() => {
                 let Some(msg) = maybe_msg else {
                     stop_session(session).await;
@@ -150,6 +147,11 @@ async fn run_single(
                     }
                     MixedMessage::Control(ControlMessage::KeepAlive) => {}
                 }
+            }
+            _ = finalize_rx.recv() => {
+                let result = finalize_single(session, model, source, &mut buffer, &mut cursor, &response_tx).await;
+                stop_after_finalize(result).await;
+                return;
             }
             _ = interval.tick() => {
                 match flush_buffer(session, model, source, &mut buffer, &mut cursor, &response_tx).await {
@@ -181,11 +183,8 @@ async fn run_dual(
 
     loop {
         tokio::select! {
-            _ = finalize_rx.recv() => {
-                let result = finalize_dual(session, model, &mut mic_buffer, &mut spk_buffer, &mut mic_cursor, &mut spk_cursor, &response_tx).await;
-                stop_after_finalize(result).await;
-                return;
-            }
+            biased;
+
             maybe_msg = stream.next() => {
                 let Some(msg) = maybe_msg else {
                     stop_session(session).await;
@@ -209,6 +208,11 @@ async fn run_dual(
                     }
                     MixedMessage::Control(ControlMessage::KeepAlive) => {}
                 }
+            }
+            _ = finalize_rx.recv() => {
+                let result = finalize_dual(session, model, &mut mic_buffer, &mut spk_buffer, &mut mic_cursor, &mut spk_cursor, &response_tx).await;
+                stop_after_finalize(result).await;
+                return;
             }
             _ = interval.tick() => {
                 match flush_buffer(

@@ -35,12 +35,17 @@ impl Route {
             "automations" => Self::Automations,
             "folders" => Self::Folders,
             "audio" => Self::Settings("meetings".into()),
-            "personalization" => Self::Settings("dictionary".into()),
+            "keyboard" | "hotkeys" => Self::Settings("shortcuts".into()),
+            "ai" | "voice" | "dictionary" | "personalization" => {
+                Self::Settings("transcription".into())
+            }
             "data" => Self::Settings("imports".into()),
-            "account" | "billing" | "stats" | "insights" | "app" | "meetings" | "appearance"
-            | "sync" | "team" | "notifications" | "imports" | "developers" | "privacy"
-            | "permissions" | "dictionary" | "dictation" | "transcription" | "intelligence"
-            | "todo" | "referrals" | "crm" => Self::Settings(section.into()),
+            "account" | "billing" | "profile" | "plan" | "stats" | "insights" | "app"
+            | "meetings" | "appearance" | "sync" | "team" | "notifications" | "imports"
+            | "developers" | "privacy" | "permissions" | "transcription" | "intelligence"
+            | "dictation" | "shortcuts" | "todo" | "referrals" | "crm" => {
+                Self::Settings(section.into())
+            }
             _ => Self::Settings("app".into()),
         }
     }
@@ -51,7 +56,6 @@ impl Route {
             || self == other
     }
 
-    /// Shipping shows people and organizations inside its single contacts tab.
     pub fn contacts(&self) -> bool {
         matches!(
             self,
@@ -59,7 +63,6 @@ impl Route {
         )
     }
 
-    /// A folder's page keeps the navigation, which lists it; the Folders page has its own.
     pub fn custom_sidebar(&self) -> bool {
         matches!(
             self,
@@ -74,7 +77,6 @@ impl Route {
         )
     }
 
-    /// Note pages hide the sidebar, as the note takes the window.
     pub fn note(&self) -> bool {
         matches!(
             self,
@@ -268,19 +270,6 @@ impl Navigation {
         }
     }
 
-    pub fn adjacent(&self, forward: bool) -> Option<SlotId> {
-        let index = self
-            .tabs
-            .iter()
-            .position(|tab| Some(tab.slot) == self.active)?;
-        let index = if forward {
-            (index + 1) % self.tabs.len()
-        } else {
-            (index + self.tabs.len() - 1) % self.tabs.len()
-        };
-        Some(self.tabs[index].slot)
-    }
-
     pub fn history_target(&self, forward: bool) -> Option<Route> {
         let tab = self.current()?;
         let index = if forward {
@@ -439,11 +428,8 @@ pub struct SidebarState {
     container_width: f32,
     proportion: Option<f32>,
     pub expanded: bool,
-    /// The navigation sidebar's expansion while a custom sidebar or a note page overrides it.
     saved_expanded: Option<bool>,
-    /// A custom sidebar is open: always expanded, at the default width.
     custom: bool,
-    /// The route last applied, so a resync of the same route keeps a sidebar shown by hand.
     route: Option<Route>,
     note_body_width: Option<f32>,
 }
@@ -530,7 +516,6 @@ impl SidebarState {
         }
     }
 
-    /// A note page's sidebar can still be shown for the visit; leaving restores the saved state.
     pub fn toggle(&mut self) {
         if !self.custom {
             self.expanded = !self.expanded;
@@ -685,10 +670,19 @@ mod tests {
         assert_eq!(nav.current().unwrap().return_to.as_ref().unwrap().0, note);
         nav.close(note);
         assert!(nav.current().unwrap().return_to.is_none());
+        for old in ["ai", "voice", "dictionary", "personalization"] {
+            assert_eq!(
+                Route::settings(old),
+                Route::Settings("transcription".into())
+            );
+        }
         assert_eq!(
-            Route::settings("personalization"),
-            Route::Settings("dictionary".into())
+            Route::settings("intelligence"),
+            Route::Settings("intelligence".into())
         );
+        for old in ["keyboard", "hotkeys"] {
+            assert_eq!(Route::settings(old), Route::Settings("shortcuts".into()));
+        }
         assert_eq!(Route::settings("folders"), Route::Folders);
         assert_eq!(Route::settings("removed"), Route::Settings("app".into()));
         assert_eq!(

@@ -1,8 +1,3 @@
-//! The accessibility tree the native app hands to the OS screen-reader adapter, asserted
-//! node by node: roles, names and states, never pixels. The app runs against
-//! [`platform::A11yPlatform`], which builds the AccessKit tree as if VoiceOver were on but
-//! opens no window and reaches nothing outside the process.
-
 #![cfg(not(target_os = "windows"))]
 
 #[cfg(debug_assertions)]
@@ -11,7 +6,11 @@ mod platform;
 mod scenarios;
 mod tree;
 
-use std::{rc::Rc, sync::Arc, time::Duration};
+use std::{
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use desktop_gpui::{application::ApplicationView, workspace::navigation::Route};
 use desktop_runtime::{Profile, Reply, RuntimeHandle, RuntimeState, ServiceError, Startup};
@@ -31,7 +30,6 @@ pub struct Harness {
 }
 
 impl Harness {
-    /// The main window over the screens harness's fictional library.
     pub fn start() -> Self {
         desktop_gpui::platform::os::go_headless();
         let profile = tempfile::tempdir().unwrap();
@@ -43,8 +41,6 @@ impl Harness {
         Self::open_main(profile, runtime, ready, |_| {})
     }
 
-    /// The main window over the screens library with native startup held once the runtime is
-    /// ready, until the returned sender releases it with a result.
     #[cfg(debug_assertions)]
     pub fn held_startup() -> (
         Self,
@@ -63,6 +59,29 @@ impl Harness {
             cx.set_global(desktop_gpui::application::HeldStartup(held))
         });
         (app, release)
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn first_frame(launch: impl FnOnce(&RuntimeHandle, &mut gpui::App)) -> (Self, Tree) {
+        desktop_gpui::platform::os::go_headless();
+        let profile = tempfile::tempdir().unwrap();
+        let (runtime, ready) = desktop_gpui::runtime_bridge::start(Profile {
+            database: profile.path().join("library.sqlite"),
+        })
+        .unwrap();
+        prepare(&runtime);
+        let harness = Self::open_window(profile, runtime, ready, launch);
+        let tree = {
+            let state = harness.platform.window(harness.window.into());
+            let state = state.borrow();
+            Tree::new(
+                state
+                    .tree
+                    .as_ref()
+                    .expect("the first frame's accessibility tree"),
+            )
+        };
+        (harness, tree)
     }
 
     /// The maintained app opens a configured media vault without consolidating it into app data.
@@ -94,7 +113,6 @@ impl Harness {
         Self::open_main(profile, runtime, ready, |_| {})
     }
 
-    /// The main window over a library that fails to open.
     pub fn unopenable() -> Self {
         desktop_gpui::platform::os::go_headless();
         let profile = tempfile::tempdir().unwrap();
@@ -111,6 +129,17 @@ impl Harness {
         ready: Reply<()>,
         setup: impl FnOnce(&mut gpui::App),
     ) -> Self {
+        let harness = Self::open_window(profile, runtime, ready, |_, cx| setup(cx));
+        harness.settle();
+        harness
+    }
+
+    fn open_window(
+        profile: tempfile::TempDir,
+        runtime: RuntimeHandle,
+        ready: Reply<()>,
+        launch: impl FnOnce(&RuntimeHandle, &mut gpui::App),
+    ) -> Self {
         let platform = A11yPlatform::new();
         platform.dispatcher.allow_parking();
         let app = Application::with_platform(platform.clone())
@@ -121,8 +150,7 @@ impl Harness {
                 meeting::upload::FilesGlobal, product, ui::theme::UiFonts, workspace::task,
             };
             UiFonts::init(cx);
-            // Imports, Reminders, GitHub, file pickers and meeting audio answer from here, never
-            // this machine.
+            cx.bind_keys(desktop_gpui::native_events::workspace_bindings(cx));
             cx.set_global(product::local::imports::InstalledAppsOverride(Arc::new(
                 NoApps,
             )));
@@ -133,7 +161,7 @@ impl Harness {
             cx.set_global(desktop_gpui::meeting::capture::TestCapture {
                 audio: Arc::new(anlg_audio_mock::MockAudio::new(1)),
             });
-            setup(cx);
+            launch(&runtime, cx);
         });
         let window = app.update(|cx| {
             let runtime = runtime.clone();
@@ -167,36 +195,50 @@ impl Harness {
             )
             .unwrap()
         });
-        let harness = Self {
+        Self {
             platform,
             app,
             runtime,
             window,
             _profile: profile,
-        };
-        harness.settle();
-        harness
+        }
     }
 
-    /// Lets runtime replies and timers land, ticks the app as the shipping main loop does (live
-    /// recording state among it), then draws so the tree is current.
     pub fn settle(&self) {
-        // Rendering can create views that start asynchronous queries (e.g. Transcript).
-        // Start those before draining their replies, rather than on the final draw.
         self.draw();
         for _ in 0..20 {
             self.platform
                 .dispatcher
                 .advance_clock(Duration::from_millis(50));
-            self.platform.dispatcher.run_until_parked();
-            std::thread::sleep(Duration::from_millis(10));
-            self.app.update(|cx| {
-                self.window
-                    .update(cx, |view, _, cx| view.native_tick(cx))
-                    .unwrap()
-            });
-            self.draw();
+            self.tick();
         }
+        let started = Instant::now();
+        let mut answered = self.runtime.metrics().completed;
+        let mut last_answer = started;
+        while started.elapsed() < Duration::from_secs(10)
+            && last_answer.elapsed() < Duration::from_secs(1)
+        {
+            let metrics = self.runtime.metrics();
+            if metrics.completed >= metrics.accepted {
+                break;
+            }
+            if metrics.completed != answered {
+                answered = metrics.completed;
+                last_answer = Instant::now();
+            }
+            self.tick();
+        }
+    }
+
+    fn tick(&self) {
+        self.platform.dispatcher.run_until_parked();
+        std::thread::sleep(Duration::from_millis(10));
+        self.app.update(|cx| {
+            self.window
+                .update(cx, |view, _, cx| view.native_tick(cx))
+                .unwrap()
+        });
+        self.draw();
     }
 
     fn draw(&self) {
@@ -215,9 +257,7 @@ impl Harness {
         self.window_tree(self.window.into())
     }
 
-    /// The tree of another window the app opened, such as a standalone note.
     pub fn window_tree(&self, window: AnyWindowHandle) -> Tree {
-        // The first frame after activation only turns the builder on.
         self.draw_window(window);
         self.draw_window(window);
         let state = self.platform.window(window);
@@ -257,9 +297,6 @@ impl Harness {
         self.settle();
     }
 
-    /// Settles until `found` sees what it waits for in the tree, failing with the last tree
-    /// after a bounded number of tries.
-    #[cfg(debug_assertions)]
     pub fn until<T>(&self, what: &str, found: impl Fn(&Tree) -> Option<T>) -> T {
         for _ in 0..50 {
             if let Some(value) = found(&self.tree()) {
@@ -270,18 +307,74 @@ impl Harness {
         panic!("never saw {what}:\n{}", self.tree().outline());
     }
 
-    /// What VoiceOver does on VO-Space: the node's own Click action, not a pointer event.
     pub fn press(&self, node: accesskit::NodeId) {
+        self.act(node, accesskit::Action::Click, None);
+    }
+
+    pub fn set_value(&self, node: accesskit::NodeId, value: &str) {
+        self.act(
+            node,
+            accesskit::Action::SetValue,
+            Some(accesskit::ActionData::Value(value.into())),
+        );
+    }
+
+    fn act(
+        &self,
+        node: accesskit::NodeId,
+        action: accesskit::Action,
+        data: Option<accesskit::ActionData>,
+    ) {
         let state = self.platform.window(self.window.into());
         let state = state.borrow();
         let callbacks = state.callbacks.as_ref().unwrap();
         (callbacks.action)(accesskit::ActionRequest {
-            action: accesskit::Action::Click,
+            action,
+            target_tree: accesskit::TreeId::ROOT,
+            target_node: node,
+            data,
+        });
+        drop(state);
+        self.settle();
+    }
+
+    pub fn focus(&self, node: accesskit::NodeId) {
+        let state = self.platform.window(self.window.into());
+        let state = state.borrow();
+        let callbacks = state.callbacks.as_ref().unwrap();
+        (callbacks.action)(accesskit::ActionRequest {
+            action: accesskit::Action::Focus,
             target_tree: accesskit::TreeId::ROOT,
             target_node: node,
             data: None,
         });
         drop(state);
+        self.settle();
+    }
+
+    pub fn scroll(&self, y: f32) {
+        self.scroll_at(point(px(600.), px(300.)), y);
+    }
+
+    pub fn scroll_at(&self, position: gpui::Point<gpui::Pixels>, y: f32) {
+        let window: AnyWindowHandle = self.window.into();
+        self.app.update(|cx| {
+            cx.update_window(window, |_, window, cx| {
+                window.draw(cx).clear(cx);
+                window.dispatch_event(
+                    gpui::PlatformInput::Scroll(gpui::ScrollEvent {
+                        position,
+                        delta: gpui::ScrollDelta::Pixels(point(px(0.), px(y))),
+                        modifiers: gpui::Modifiers::default(),
+                        touch_phase: gpui::TouchPhase::Moved,
+                        source: gpui::ScrollSource::Pointer,
+                    }),
+                    cx,
+                );
+            })
+            .unwrap()
+        });
+        self.platform.dispatcher.run_until_parked();
         self.settle();
     }
 
@@ -324,9 +417,102 @@ impl Harness {
         self.platform.dispatcher.run_until_parked();
         self.settle();
     }
+
+    #[cfg(target_os = "macos")]
+    pub fn double_click(&self, position: gpui::Point<gpui::Pixels>) {
+        let modifiers = gpui::Modifiers::default();
+        self.pointer([gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+            position,
+            pressed_button: None,
+            modifiers,
+        })]);
+        for click_count in [1, 2] {
+            self.pointer([
+                gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                    button: gpui::MouseButton::Left,
+                    position,
+                    modifiers,
+                    click_count,
+                    first_mouse: false,
+                }),
+                gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+                    button: gpui::MouseButton::Left,
+                    position,
+                    modifiers,
+                    click_count,
+                }),
+            ]);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn title_bar_double_clicks(&self) -> usize {
+        self.platform
+            .windows
+            .borrow()
+            .iter()
+            .map(|(_, state)| state.borrow().title_bar_double_clicks)
+            .sum()
+    }
+
+    pub fn click(&self, position: gpui::Point<gpui::Pixels>) {
+        let modifiers = gpui::Modifiers::default();
+        self.pointer([
+            gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                position,
+                pressed_button: None,
+                modifiers,
+            }),
+            gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                button: gpui::MouseButton::Left,
+                position,
+                modifiers,
+                click_count: 1,
+                first_mouse: false,
+            }),
+            gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+                button: gpui::MouseButton::Left,
+                position,
+                modifiers,
+                click_count: 1,
+            }),
+        ]);
+    }
+
+    pub fn hover(&self, position: gpui::Point<gpui::Pixels>) {
+        self.pointer([gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+            position,
+            pressed_button: None,
+            modifiers: gpui::Modifiers::default(),
+        })]);
+    }
+
+    pub fn wheel(&self, position: gpui::Point<gpui::Pixels>, y: f32) {
+        self.pointer([gpui::PlatformInput::Scroll(gpui::ScrollEvent {
+            position,
+            delta: gpui::ScrollDelta::Pixels(point(px(0.), px(y))),
+            modifiers: gpui::Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
+        })]);
+    }
+
+    fn pointer(&self, events: impl IntoIterator<Item = gpui::PlatformInput>) {
+        let window: AnyWindowHandle = self.window.into();
+        for event in events {
+            self.app.update(|cx| {
+                cx.update_window(window, |_, window, cx| {
+                    window.draw(cx).clear(cx);
+                    window.dispatch_event(event, cx);
+                })
+                .unwrap()
+            });
+            self.platform.dispatcher.run_until_parked();
+        }
+        self.settle();
+    }
 }
 
-/// Onboarding done and the screens library seeded, before any window exists.
 fn prepare(runtime: &RuntimeHandle) {
     let mut state = runtime.state();
     while !matches!(
@@ -354,6 +540,12 @@ fn prepare(runtime: &RuntimeHandle) {
                 .execute(services.db.pool())
                 .await
                 .map_err(failed)?;
+            sqlx::query(
+                "INSERT INTO app_settings (id, value_json) VALUES ('github_star_prompt_answered', 'true')",
+            )
+            .execute(services.db.pool())
+            .await
+            .map_err(failed)?;
             for script in scripts {
                 sqlx::raw_sql(sqlx::AssertSqlSafe(script))
                     .execute(services.db.pool())

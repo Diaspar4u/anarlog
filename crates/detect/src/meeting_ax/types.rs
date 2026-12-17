@@ -1,7 +1,7 @@
 #[cfg(target_os = "macos")]
 use cidre::{arc, ax, cg};
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, specta::Type, PartialEq, Eq)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum MeetingPlatform {
     Zoom,
@@ -13,7 +13,7 @@ pub enum MeetingPlatform {
     Unknown,
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, specta::Type, PartialEq, Eq)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum MeetingSurface {
     Native,
@@ -21,14 +21,14 @@ pub enum MeetingSurface {
     Unknown,
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, specta::Type, PartialEq, Eq)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum MeetingChatDirection {
     Incoming,
     Outgoing,
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, specta::Type, PartialEq)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
 pub struct AxRect {
     pub x: f64,
     pub y: f64,
@@ -36,7 +36,7 @@ pub struct AxRect {
     pub height: f64,
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, specta::Type)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MeetingApp {
     pub id: String,
@@ -55,7 +55,7 @@ pub(super) struct MeetingChatTarget {
     pub(super) signals: Vec<String>,
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, specta::Type)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MeetingAccessibilityInspection {
     pub active_call: bool,
@@ -69,7 +69,7 @@ pub struct MeetingAccessibilityInspection {
     pub warnings: Vec<String>,
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, specta::Type)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MeetingChatSendResult {
     pub sent: bool,
@@ -77,20 +77,15 @@ pub struct MeetingChatSendResult {
     pub platform: MeetingPlatform,
     pub surface: MeetingSurface,
     pub input_label: Option<String>,
-    /// The send control Anarlog pressed. Also set when the press reported an error, because the
-    /// app may still have sent the message.
     pub send_action: Option<String>,
     pub warnings: Vec<String>,
 }
 
 impl MeetingChatSendResult {
-    /// Whether the message may be in the chat, so it must never be posted again: it was sent, or
-    /// the send control was pressed and reported an error.
     pub fn may_have_sent(&self) -> bool {
         self.sent || self.send_action.is_some()
     }
 
-    /// A failure reported by the send control's press itself.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(super) fn after_send_press(mut self) -> Self {
         self.send_action = Some("sendButton".to_string());
@@ -98,7 +93,7 @@ impl MeetingChatSendResult {
     }
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, specta::Type)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MeetingCapturedChatMessage {
     pub id: String,
@@ -111,7 +106,7 @@ pub struct MeetingCapturedChatMessage {
     pub links: Vec<String>,
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, specta::Type)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MeetingChatCaptureResult {
     pub app: Option<MeetingApp>,

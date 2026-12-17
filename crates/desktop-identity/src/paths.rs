@@ -7,23 +7,17 @@ use crate::channel::{NIGHTLY_IDENTIFIER, STABLE_IDENTIFIER};
 pub const DB_FILENAME: &str = "app.db";
 pub const DB_RESET_MARKER: &str = "app.db.reset-requested";
 pub const STORE_FILENAME: &str = "store.json";
-/// Held in the database directory from process start until startup finishes.
 pub const LAUNCH_LOCK_FILENAME: &str = "launch.lock";
 
-/// Held in the database directory for the process lifetime by channels that share it.
 pub fn channel_lock_filename(identifier: &str) -> String {
     format!("{identifier}.running.lock")
 }
 
-/// Every place one channel of the desktop app keeps its data.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Locations {
     pub identifier: String,
-    /// Settings, `store.json`, notes and recordings (the vault), and models.
     pub base: PathBuf,
-    /// `app.db`, its reset marker and the launch locks.
     pub database_dir: PathBuf,
-    /// Tauri's `app_local_data_dir`: the sign-in session.
     pub local_data_dir: PathBuf,
 }
 
@@ -55,18 +49,15 @@ impl Locations {
         self.database_dir.join(DB_FILENAME)
     }
 
-    /// Tauri's `app_data_dir`: `dirs::data_dir()/<identifier>`.
     pub fn app_data_dir(&self) -> Option<PathBuf> {
         app_data_dir(&self.identifier)
     }
 
-    /// Tauri's `app_cache_dir`: `dirs::cache_dir()/<identifier>`.
     pub fn app_cache_dir(&self) -> Option<PathBuf> {
         app_cache_dir(&self.identifier)
     }
 }
 
-/// Canonical OS app data directory (`dirs::data_dir()/<identifier>`), matching Tauri's `app_data_dir`.
 pub fn app_data_dir(identifier: &str) -> Option<PathBuf> {
     Some(app_data_dir_in(&dirs::data_dir()?, identifier))
 }
@@ -75,7 +66,6 @@ pub fn app_data_dir_in(data_dir: &Path, identifier: &str) -> PathBuf {
     data_dir.join(identifier)
 }
 
-/// Canonical OS app cache directory (`dirs::cache_dir()/<identifier>`), matching Tauri's `app_cache_dir`.
 pub fn app_cache_dir(identifier: &str) -> Option<PathBuf> {
     Some(app_cache_dir_in(&dirs::cache_dir()?, identifier))
 }
@@ -84,33 +74,12 @@ pub fn app_cache_dir_in(cache_dir: &Path, identifier: &str) -> PathBuf {
     cache_dir.join(identifier)
 }
 
-// Nightly previews run against the user's real notes, so it opens stable's
-// database while keeping its own settings, store, and sign-in. db-migrate keeps
-// the two builds compatible: stable tolerates the additive migrations a newer
-// Nightly applies and refuses the file after a "-- breaking" one until a stable
-// release includes that migration.
-pub fn shared_database_peer(identifier: &str) -> Option<&'static str> {
-    match identifier {
-        NIGHTLY_IDENTIFIER => Some(STABLE_IDENTIFIER),
-        STABLE_IDENTIFIER => Some(NIGHTLY_IDENTIFIER),
-        _ => None,
-    }
-}
-
 pub fn database_identifier(identifier: &str) -> &str {
     if identifier == NIGHTLY_IDENTIFIER {
         STABLE_IDENTIFIER
     } else {
         identifier
     }
-}
-
-pub fn desktop_db_dir(identifier: &str) -> Option<PathBuf> {
-    Some(desktop_db_dir_in(
-        &dirs::data_dir()?,
-        identifier,
-        cfg!(debug_assertions),
-    ))
 }
 
 fn desktop_db_dir_in(data_dir: &Path, identifier: &str, is_debug: bool) -> PathBuf {
@@ -125,7 +94,6 @@ fn desktop_db_dir_in(data_dir: &Path, identifier: &str, is_debug: bool) -> PathB
     }
 }
 
-/// Moves `app.db` and its WAL files aside once when the reset marker is present.
 pub fn apply_pending_database_reset(dir: &Path) -> Result<Option<PathBuf>, String> {
     let marker = dir.join(DB_RESET_MARKER);
     if !marker.is_file() {
@@ -180,39 +148,10 @@ mod tests {
         assert_eq!(apply_pending_database_reset(dir.path()).unwrap(), None);
     }
 
-    #[test]
-    fn only_nightly_and_stable_share_a_database_directory() {
-        let db_dir = desktop_db_dir("com.hyprnote.dev").unwrap();
-
-        assert!(db_dir.ends_with("com.hyprnote.dev"));
-
-        assert_eq!(
-            desktop_db_dir(NIGHTLY_IDENTIFIER),
-            desktop_db_dir(STABLE_IDENTIFIER)
-        );
-        assert!(
-            !desktop_db_dir(NIGHTLY_IDENTIFIER)
-                .unwrap()
-                .ends_with(NIGHTLY_IDENTIFIER)
-        );
-
-        assert_eq!(
-            shared_database_peer(NIGHTLY_IDENTIFIER),
-            Some(STABLE_IDENTIFIER)
-        );
-        assert_eq!(
-            shared_database_peer(STABLE_IDENTIFIER),
-            Some(NIGHTLY_IDENTIFIER)
-        );
-        assert_eq!(shared_database_peer("com.hyprnote.staging"), None);
-        assert_eq!(shared_database_peer("com.hyprnote.dev"), None);
-    }
-
     fn relative(root: &Path, path: &Path) -> String {
         path.strip_prefix(root).unwrap().display().to_string()
     }
 
-    /// Each channel as its shipping build resolves it: dev in debug, the others in release.
     #[test]
     fn channel_locations_golden() {
         let data = tempfile::tempdir().unwrap();

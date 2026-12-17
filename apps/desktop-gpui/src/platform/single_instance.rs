@@ -1,9 +1,3 @@
-//! Linux and Windows open a protocol link by starting the app with the URL as an argument, as
-//! they do for every launch. Like shipping's single-instance plugin, a later launch hands its
-//! links to the instance already serving this profile, which shows its main window, and exits
-//! before opening the database that instance holds. Each profile, and so each channel, has its
-//! own instance.
-
 use std::{io, path::Path, time::Duration};
 
 use sha2::{Digest, Sha256};
@@ -16,21 +10,15 @@ use tokio::{
 const MAX_REQUEST_BYTES: u32 = 256 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Serves this profile's later launches until dropped.
 pub struct Instance {
     _runtime: Runtime,
 }
 
-/// Serves later launches of the profile at `profile`, passing their links (none for a plain
-/// launch) to `open`, which says whether it took them. When another instance already serves the
-/// profile, hands it `urls` instead and returns `None`.
 pub fn claim(
     profile: &Path,
     urls: &[String],
     open: impl Fn(Vec<String>) -> bool + Send + Sync + 'static,
 ) -> io::Result<Option<Instance>> {
-    // Windows canonicalizes an existing folder to an extended-length path only, so the first
-    // launch of a profile creates it to name the same channel as every later one.
     std::fs::create_dir_all(profile)?;
     let profile = std::fs::canonicalize(profile)?;
     let digest: String = Sha256::digest(profile.as_os_str().as_encoded_bytes())
@@ -54,6 +42,12 @@ async fn forward(
     urls: &[String],
 ) -> io::Result<()> {
     let request = serde_json::to_vec(urls)?;
+    if request.len() > MAX_REQUEST_BYTES as usize {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "launch too long",
+        ));
+    }
     let answer = timeout(TIMEOUT, async {
         stream.write_u32(request.len() as u32).await?;
         stream.write_all(&request).await?;
@@ -91,7 +85,6 @@ async fn serve(mut listener: transport::Listener, open: impl Fn(Vec<String>) -> 
             let taken = serde_json::from_slice(&request).is_ok_and(&open);
             stream.write_u8(u8::from(taken)).await?;
             stream.flush().await?;
-            // Closing a Windows pipe discards what the launch hasn't read; wait for it to close.
             let _ = stream.read_u8().await;
             Ok(())
         })
@@ -104,46 +97,81 @@ async fn serve(mut listener: transport::Listener, open: impl Fn(Vec<String>) -> 
     }
 }
 
-/// An abstract socket per user and profile: it disappears with its process, so no stale file
-/// can block a launch. Both ends check the other is this user, since a sign-in callback carries
-/// credentials and any local user can reach the abstract namespace.
 #[cfg(target_os = "linux")]
 mod transport {
     use std::{
         io,
         os::{
             linux::net::SocketAddrExt,
-            unix::net::{SocketAddr, UnixListener as StdUnixListener, UnixStream as StdUnixStream},
+            unix::net::{SocketAddr, UnixListener as StdUnixListener},
         },
+        time::Duration,
     };
 
-    use tokio::net::{UnixListener, UnixStream};
+    use tokio::{
+        net::{UnixListener, UnixStream},
+        time::{Instant, sleep, timeout_at},
+    };
 
     pub struct Listener {
         socket: UnixListener,
         user: u32,
     }
 
+    fn name(digest: &str) -> String {
+        let user = nix::unistd::geteuid().as_raw();
+        format!("anarlog-gpui-{user}-{digest}")
+    }
+
+    pub fn address(digest: &str) -> io::Result<SocketAddr> {
+        SocketAddr::from_abstract_name(name(digest))
+    }
+
     pub async fn claim(digest: &str, urls: &[String]) -> io::Result<Option<Listener>> {
         let user = nix::unistd::geteuid().as_raw();
-        let address = SocketAddr::from_abstract_name(format!("anarlog-gpui-{user}-{digest}"))?;
-        match StdUnixListener::bind_addr(&address) {
-            Ok(socket) => {
-                socket.set_nonblocking(true)?;
-                Ok(Some(Listener {
-                    socket: UnixListener::from_std(socket)?,
-                    user,
-                }))
+        let address = address(digest)?;
+        let path = format!("\0{}", name(digest));
+        let deadline = Instant::now() + super::TIMEOUT;
+        loop {
+            match StdUnixListener::bind_addr(&address) {
+                Ok(socket) => {
+                    socket.set_nonblocking(true)?;
+                    return Ok(Some(Listener {
+                        socket: UnixListener::from_std(socket)?,
+                        user,
+                    }));
+                }
+                Err(error) if error.kind() == io::ErrorKind::AddrInUse => {}
+                Err(error) => return Err(error),
             }
-            Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
-                let stream = StdUnixStream::connect_addr(&address)?;
-                stream.set_nonblocking(true)?;
-                let stream = UnixStream::from_std(stream)?;
+            let handed = timeout_at(deadline, async {
+                let stream = UnixStream::connect(&path).await?;
                 same_user(&stream, user)?;
-                super::forward(stream, urls).await?;
-                Ok(None)
+                super::forward(stream, urls).await
+            })
+            .await
+            .unwrap_or_else(|_| {
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "The running app did not answer",
+                ))
+            });
+            match handed {
+                Ok(()) => return Ok(None),
+                Err(error)
+                    if (matches!(
+                        error.kind(),
+                        io::ErrorKind::ConnectionRefused
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::BrokenPipe
+                            | io::ErrorKind::WouldBlock
+                    ) || error.kind() == io::ErrorKind::UnexpectedEof && urls.is_empty())
+                        && Instant::now() < deadline =>
+                {
+                    sleep(Duration::from_millis(25)).await;
+                }
+                Err(error) => return Err(error),
             }
-            Err(error) => Err(error),
         }
     }
 
@@ -167,10 +195,6 @@ mod transport {
     }
 }
 
-/// A named pipe per profile. The first instance of the name serves; a launch that can't create
-/// it connects instead, retrying while the serving instance is between connections. Any local
-/// user can create the name first, so a launch checks the server is this user before handing it
-/// a sign-in callback; the pipe's default access already keeps other users from writing to it.
 #[cfg(target_os = "windows")]
 mod transport {
     use std::{io, os::windows::io::AsRawHandle, time::Duration};
@@ -222,7 +246,6 @@ mod transport {
     impl Listener {
         pub async fn accept(&mut self) -> io::Result<NamedPipeServer> {
             let connected = self.next.connect().await;
-            // Keep an instance open between launches, so a launch never finds the name free.
             let next = ServerOptions::new()
                 .reject_remote_clients(true)
                 .create(&self.name)?;
@@ -232,8 +255,6 @@ mod transport {
     }
 
     fn allow_foreground(server_pid: u32) {
-        // SAFETY: Grants the already-running instance permission to bring its main window to
-        // the foreground before this forwarding process exits.
         let _ = unsafe {
             windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(server_pid)
         };
@@ -252,12 +273,10 @@ mod transport {
             },
         };
 
-        // A TOKEN_USER and the SID it points into, in words so the struct is aligned.
         fn user(process: HANDLE) -> windows::core::Result<Vec<usize>> {
             let mut token = HANDLE::default();
             unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) }?;
             let mut size = 0;
-            // Fails with the size it needs.
             let _ = unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut size) };
             let mut user = vec![0usize; (size as usize).div_ceil(size_of::<usize>())];
             let read = unsafe {
@@ -354,5 +373,60 @@ mod tests {
             Some(NativeEvent::Action(TrayAction::Open))
         ));
         assert!(matches!(events.next(), Some(NativeEvent::DeepLink { raw, .. }) if raw == link));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_launch_racing_an_exiting_instance_serves_the_profile_once_it_is_gone() {
+        let digest = format!("exiting-{}", std::process::id());
+        let exiting =
+            std::os::unix::net::UnixListener::bind_addr(&transport::address(&digest).unwrap())
+                .unwrap();
+        let quitting = std::thread::spawn(move || drop(exiting.accept().unwrap()));
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let claimed = runtime.block_on(transport::claim(&digest, &[]));
+        quitting.join().unwrap();
+        assert!(
+            claimed.unwrap().is_some(),
+            "the launch serves the profile once the exiting instance is gone"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_launch_an_exiting_instance_read_never_resends_links_but_still_opens_a_window() {
+        use std::io::Read;
+
+        let claim_after_read = |name: &str, urls: &[String]| {
+            let digest = format!("{name}-{}", std::process::id());
+            let exiting =
+                std::os::unix::net::UnixListener::bind_addr(&transport::address(&digest).unwrap())
+                    .unwrap();
+            let quitting = std::thread::spawn(move || {
+                let (mut stream, _) = exiting.accept().unwrap();
+                let mut length = [0; 4];
+                stream.read_exact(&mut length).unwrap();
+                stream
+                    .read_exact(&mut vec![0; u32::from_be_bytes(length) as usize])
+                    .unwrap();
+            });
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let claimed = runtime
+                .block_on(transport::claim(&digest, urls))
+                .map(|listener| listener.is_some());
+            quitting.join().unwrap();
+            claimed
+        };
+
+        let link = "anarlog-staging://auth/callback?code=test".to_string();
+        assert!(
+            claim_after_read("links", &[link]).is_err(),
+            "a link the exiting instance may have opened is not opened again"
+        );
+        assert!(
+            claim_after_read("plain", &[]).unwrap(),
+            "a plain launch serves the profile once the exiting instance is gone"
+        );
     }
 }
