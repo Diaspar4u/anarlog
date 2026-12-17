@@ -581,6 +581,8 @@ pub fn matches(page: Page, query: &str, locale: &str) -> bool {
             || !matches!(
                 **term,
                 "Default sharing"
+                    | "Who can open new meeting notes"
+                    | "Sync finished"
                     | "Cloud sync complete"
                     | "CRM"
                     | "Cloud API & Connectors"
@@ -645,9 +647,10 @@ mod tests {
     #[test]
     fn maintained_settings_expose_local_controls_but_no_vendor_account() {
         let local = crate::platform::package::maintained_local();
-        assert_eq!(page("account").id, if local { "app" } else { "account" });
+        assert_eq!(page("account").id, if local { "app" } else { "profile" });
         assert_eq!(found("billing").is_empty(), local);
         assert_eq!(found("default sharing").is_empty(), local);
+        assert_eq!(found("who can open new meeting notes").is_empty(), local);
         assert_eq!(found("start when meeting begins"), ["meetings"]);
         assert_eq!(found("dictionary"), ["transcription"]);
         assert_eq!(
