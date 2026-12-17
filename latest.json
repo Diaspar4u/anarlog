@@ -1,11 +1,11 @@
 {
-  "version": "2.0.19-ads.1",
-  "notes": "- Start a new recording while the previous one is saving.\n- Anarlog stops only the intended recording when a call or capture ends, and surfaces recording and recovery failures that were previously silent.\n- Find voice and dictation settings more easily in the reorganized Settings.\n- The fork retains the macOS single-instance lock, your configured media vault, automatic transcript export, and account-free local features.",
-  "pub_date": "2026-12-17T21:35:09Z",
+  "version": "2.0.19-ads.2",
+  "notes": "- Removed the GitHub star banner and the floating Ask anything field. The recording button stays.\n- Disabled vendor usage analytics and crash reporting, including previously saved opt-ins, and removed their settings switches.",
+  "pub_date": "2026-12-17T22:09:42Z",
   "platforms": {
     "darwin-aarch64": {
-      "url": "https://github.com/Diaspar4u/anarlog/releases/download/anarlog-v2.0.19-ads.1/Anarlog-2.0.19-ads.1-macos-aarch64.app.tar.gz",
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHJzaWduIHNlY3JldCBrZXkKUlVTRHdPV0NlSnkrekF0S1RRcHp6KzJYSkdWSEJtWXVLWHJVUDU2R01RTDZDOXVZT0liTGlsS0lnczRqVE9hMG5JT1loQW80aWlPdlpMT0tZazB4cGoyU2pRNndFSTM1U0FRPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3NTQzMjk0CWZpbGU6QW5hcmxvZy5hcHAudGFyLmd6Ck5odXRjQmZ0NnR1Z0dvUlYyazM2RXZ2UXJYYjlZRDBPNVIrMHVmL1UwV0t0ZGZmYWFQV0VhUTRSSW1ZM2daQnRaRVBaeGtYRnVsWHVvU2FBYkR1akFBPT0K"
+      "url": "https://github.com/Diaspar4u/anarlog/releases/download/anarlog-v2.0.19-ads.2/Anarlog-2.0.19-ads.2-macos-aarch64.app.tar.gz",
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHJzaWduIHNlY3JldCBrZXkKUlVTRHdPV0NlSnkrekNRMFNPVFljb1FxMmhXbno2dkFJb20yNW94NVRhUFZaZ2tZa0NUVXprVFJoQXdBYitEMy9Uc0h4dUZpRlNTMkt5bk4vMjdaUlNZU1d1YU9SaVVPSXdFPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3NTQ1Mzc5CWZpbGU6QW5hcmxvZy5hcHAudGFyLmd6CnNZaXk5UmhGWDE0SnFYQ09lS05JZWRkUWFDTW9EYjlFUmxDMUJXUnFvb0V1ZG9yZWlQTVk5N3ZZNkZhMkxyeEM1amZ1UDZlR1R6S0dHcENwR0I0bUNnPT0K"
     }
   }
 }
