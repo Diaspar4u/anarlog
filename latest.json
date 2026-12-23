@@ -1,11 +1,11 @@
 {
-  "version": "2.0.19-ads.2",
-  "notes": "- Removed the GitHub star banner and the floating Ask anything field. The recording button stays.\n- Disabled vendor usage analytics and crash reporting, including previously saved opt-ins, and removed their settings switches.",
-  "pub_date": "2026-12-17T22:09:42Z",
+  "version": "2.0.20-ads.1",
+  "notes": "- Detect Microsoft Teams calls and incoming screen sharing more reliably on macOS.\n- Preserve speaker labels when editing transcripts and restore export of previously affected edits.",
+  "pub_date": "2026-12-23T13:56:10Z",
   "platforms": {
     "darwin-aarch64": {
-      "url": "https://github.com/Diaspar4u/anarlog/releases/download/anarlog-v2.0.19-ads.2/Anarlog-2.0.19-ads.2-macos-aarch64.app.tar.gz",
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHJzaWduIHNlY3JldCBrZXkKUlVTRHdPV0NlSnkrekNRMFNPVFljb1FxMmhXbno2dkFJb20yNW94NVRhUFZaZ2tZa0NUVXprVFJoQXdBYitEMy9Uc0h4dUZpRlNTMkt5bk4vMjdaUlNZU1d1YU9SaVVPSXdFPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3NTQ1Mzc5CWZpbGU6QW5hcmxvZy5hcHAudGFyLmd6CnNZaXk5UmhGWDE0SnFYQ09lS05JZWRkUWFDTW9EYjlFUmxDMUJXUnFvb0V1ZG9yZWlQTVk5N3ZZNkZhMkxyeEM1amZ1UDZlR1R6S0dHcENwR0I0bUNnPT0K"
+      "url": "https://github.com/Diaspar4u/anarlog/releases/download/anarlog-v2.0.20-ads.1/Anarlog-2.0.20-ads.1-macos-aarch64.app.tar.gz",
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHJzaWduIHNlY3JldCBrZXkKUlVTRHdPV0NlSnkrekRmZ2kyM29hS1JiVnJweVZaOTdMaWRLTDErMHRuQmVHVW9lalF1dXprSlAwbGp1YjBzWTNUeFhKUlNXcG1nS05weUtZNlJPTm83T2libzJkZU1zSWdVPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MDM0MDkwCWZpbGU6QW5hcmxvZy5hcHAudGFyLmd6CnVJTzMwOTA5VEo1TndjQWd0OE91OVJlaGZDUlVFdUJTVnRhVGU2R1VNWGhIUVVSRVFLZGdoamo3OERmOEJPWHMwR2NSNGtCaUx2dHV6bmZ0ZzFmZUJRPT0K"
     }
   }
 }
