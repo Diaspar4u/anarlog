@@ -24,7 +24,7 @@ use crate::{
 };
 
 use super::{
-    controls,
+    controls::{self, section_title as heading},
     provider_catalog::{self, ProviderInfo},
 };
 use crate::ui::a11y::Accessible;
@@ -253,6 +253,9 @@ async fn uses_hosted_llm(
     preferences: &crate::meeting::config::Preferences,
 ) -> bool {
     let provider = preferences.text("current_llm_provider");
+    if provider == "scaleway" {
+        return false;
+    }
     if provider.is_empty() || preferences.text("current_llm_model").is_empty() {
         return true;
     }
@@ -480,6 +483,9 @@ impl Snapshot {
         clear_inline_key: bool,
     ) -> Result<Value> {
         if !base.is_empty() {
+            if provider == "scaleway" && !owhisper_client::ScalewayAdapter::is_valid_base(base) {
+                return Err(failure("Use the HTTPS endpoint at api.scaleway.ai."));
+            }
             let url = reqwest::Url::parse(base).map_err(|_| failure("Invalid provider URL"))?;
             let allow_http =
                 is_private_network_url(&url) || (!api_key_required(kind, provider) && !has_api_key);
@@ -613,33 +619,6 @@ fn missing_field(
         Some("Enter an API key.")
     } else {
         None
-    }
-}
-
-/// Where the chosen provider's requests go, shown beside "Model". A provider whose
-/// endpoint is this computer, such as Ollama on its default port, runs on this device.
-fn runs_where(provider: &str, base_url: &str) -> Option<&'static str> {
-    let loopback = || {
-        reqwest::Url::parse(base_url).is_ok_and(|url| match url.host() {
-            Some(url::Host::Domain(host)) => {
-                let host = host.trim_end_matches('.').to_ascii_lowercase();
-                host == "localhost" || host.ends_with(".localhost")
-            }
-            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-            Some(url::Host::Ipv6(ip)) => {
-                ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|ip| ip.is_loopback())
-            }
-            None => false,
-        })
-    };
-    match provider {
-        "" => None,
-        "anarlog" => Some("Anarlog Cloud"),
-        "soniqo" | "apple_speech" | "local_file" | "local" | "apple_foundation" => {
-            Some("On this device")
-        }
-        _ if loopback() => Some("On this device"),
-        _ => Some("Your provider"),
     }
 }
 
@@ -1965,6 +1944,9 @@ impl ProviderView {
         } else {
             self.stored_base(&provider)
         };
+        if provider == "scaleway" && !owhisper_client::ScalewayAdapter::is_valid_base(&base_url) {
+            return;
+        }
         let saved_api_key = self
             .snapshot
             .as_ref()
@@ -3451,7 +3433,7 @@ impl ProviderView {
                                     .child(
                                         div()
                                             .text_sm()
-                                            .font_weight(crate::ui::theme::MEDIUM)
+                                            .font(crate::ui::theme::heading_font())
                                             .text_color(colors.foreground)
                                             .child(format!("{name} session expired")),
                                     )
@@ -4370,6 +4352,15 @@ impl ProviderView {
                         .when(info.subscription, |view| {
                             view.child(self.render_subscription_section(info, colors, cx))
                         })
+                        .when(id == "scaleway", |view| {
+                            view.child(controls::description(
+                                match self.kind {
+                                    ProviderKind::Stt => "Anarlog uses your API key to list models at api.scaleway.ai. During and after recording, Scaleway receives audio, language and hints such as the meeting title, participant names and dictionary terms.",
+                                    ProviderKind::Llm => "Anarlog uses your API key to list models at api.scaleway.ai. Scaleway receives chat or summary context, including messages, notes, transcripts, participants and dictionary terms. Chat tools can also send other meetings, contacts and calendar events.",
+                                },
+                                colors,
+                            ))
+                        })
                         .when(!info.subscription && self.card_managed(id), |view| {
                             view.child(controls::lock_note(
                                 SharedString::from(format!("lock:provider-{id}")),
@@ -4803,7 +4794,7 @@ impl ProviderView {
                                 .pt_2()
                                 .pb_1()
                                 .text_size(px(11.))
-                                .font_weight(crate::ui::theme::MEDIUM)
+                                .font(crate::ui::theme::heading_font())
                                 .text_color(muted)
                                 .child("RECOMMENDED"),
                         )
@@ -5052,13 +5043,6 @@ impl Render for ProviderView {
                 reauth_banner.as_ref().map(|(id, _)| *id) != Some(flow.provider_id)
                     && !self.subscription_card_visible_and_expanded(flow.provider_id, cx)
             });
-        let heading = |text: &'static str| {
-            div()
-                .text_base()
-                .line_height(px(24.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(text)
-        };
         let notice = |text: &'static str, cx: &mut Context<Self>| {
             let text = crate::i18n::t_resolved(text, cx);
             controls::lock_banner(text.text, &colors).a11y_language(text.locale)
@@ -5103,31 +5087,7 @@ impl Render for ProviderView {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(heading(crate::i18n::t("Model", cx)))
-                                    .children(
-                                        runs_where(&provider, &self.stored_base(&provider)).map(
-                                            |label| {
-                                                let label = crate::i18n::t_resolved(label, cx);
-                                                div()
-                                                    .id("runs-where")
-                                                    .a11y_text(label.text)
-                                                    .a11y_language(label.locale)
-                                                    .px_2()
-                                                    .rounded(radius::FULL)
-                                                    .border_1()
-                                                    .border_color(colors.border)
-                                                    .text_xs()
-                                                    .text_color(colors.muted_foreground)
-                                                    .child(label.text)
-                                            },
-                                        ),
-                                    ),
-                            )
+                            .child(heading(crate::i18n::t("Model", cx)))
                             .when(provider_locked, |view| {
                                 view.child(controls::lock_note(
                                     "lock:model-being-used",
@@ -5484,6 +5444,62 @@ mod tests {
         fn shutdown(self) {
             futures::executor::block_on(self.runtime.shutdown()).unwrap();
         }
+    }
+
+    #[gpui::test]
+    fn zoom_model_survives_reload_and_uses_its_own_language(cx: &mut TestAppContext) {
+        use crate::meeting::config::{preferences, transcription_languages};
+        use owhisper_client::{RealtimeSttAdapter, ZoomScribeAdapter};
+
+        let fixture = fixture(cx);
+        fixture.pick("zoom_scribe", cx);
+        assert_eq!(
+            fixture.setting("current_stt_model").unwrap(),
+            "zoom-scribe-multilingual"
+        );
+        fixture.view.update(cx, |view, cx| {
+            let models = view.models("zoom_scribe", cx);
+            assert!(models.iter().any(|(id, _, _)| id == "zoom-scribe-en"));
+            assert!(models.iter().any(|(id, _, _)| id == "zoom-scribe-zh"));
+            view.saved_from_catalog
+                .insert((ProviderKind::Stt, "zoom_scribe".into()), true);
+            view.model
+                .update(cx, |input, cx| input.set_text("zoom-scribe-zh".into(), cx));
+            view.save_choice(cx);
+        });
+        fixture.settle(cx);
+        assert_eq!(
+            fixture.setting("current_stt_model").unwrap(),
+            "zoom-scribe-zh"
+        );
+        fixture.view.update(cx, |view, cx| view.refresh(cx));
+        fixture.settle(cx);
+        fixture.view.read_with(cx, |view, cx| {
+            assert_eq!(view.model.read(cx).buffer.text, "zoom-scribe-zh");
+        });
+        let preferences = futures::executor::block_on(preferences(&fixture.runtime)).unwrap();
+        let params = owhisper_interface::ListenParams {
+            model: Some(preferences.text("current_stt_model")),
+            languages: transcription_languages(
+                &preferences.text("current_stt_provider"),
+                &preferences.text("current_stt_model"),
+                &["en".parse().unwrap(), "ru".parse().unwrap()],
+            ),
+            ..Default::default()
+        };
+        let message = ZoomScribeAdapter::default()
+            .initial_message(None, &params, 1)
+            .unwrap();
+        let request: Value = serde_json::from_str(&message.into_text().unwrap()).unwrap();
+        assert_eq!(request["config"]["model"], "zoom-scribe-zh");
+        assert_eq!(request["config"]["language"], "zh-CN");
+        fixture.pick("deepgram", cx);
+        fixture.pick("zoom_scribe", cx);
+        assert_eq!(
+            fixture.setting("current_stt_model").unwrap(),
+            "zoom-scribe-zh"
+        );
+        fixture.shutdown();
     }
 
     #[gpui::test]
@@ -6142,46 +6158,6 @@ mod tests {
         assert!(cx.debug_bounds("model-file").is_some());
         drop(view);
         fixture.shutdown();
-    }
-
-    #[test]
-    fn where_a_provider_runs_follows_its_endpoint() {
-        for (provider, base_url, expected) in [
-            ("", "", None),
-            ("anarlog", "", Some("Anarlog Cloud")),
-            ("soniqo", "", Some("On this device")),
-            ("apple_foundation", "", Some("On this device")),
-            (
-                "ollama",
-                "http://127.0.0.1:11434/v1",
-                Some("On this device"),
-            ),
-            ("custom", "http://[::1]:8000/v1", Some("On this device")),
-            ("custom", "http://localhost:8000/v1", Some("On this device")),
-            (
-                "custom",
-                "http://[::ffff:127.0.0.1]:8000/v1",
-                Some("On this device"),
-            ),
-            (
-                "custom",
-                "http://[::ffff:192.168.1.20]:8000/v1",
-                Some("Your provider"),
-            ),
-            (
-                "ollama",
-                "http://192.168.1.20:11434/v1",
-                Some("Your provider"),
-            ),
-            ("openai", "https://api.openai.com/v1", Some("Your provider")),
-            ("custom", "not a url", Some("Your provider")),
-        ] {
-            assert_eq!(
-                runs_where(provider, base_url),
-                expected,
-                "{provider} {base_url}"
-            );
-        }
     }
 
     #[gpui::test]
@@ -7237,6 +7213,37 @@ mod tests {
                 .statements(ProviderKind::Llm, "local", "fixture", "", false)
                 .is_err()
         );
+    }
+
+    #[gpui::test]
+    fn paid_defaults_keep_scaleway_when_the_keyring_is_unavailable(cx: &mut TestAppContext) {
+        let fixture = fixture(cx);
+        fixture.view.update(cx, |view, cx| {
+            view.select_kind(ProviderKind::Llm, cx);
+            view.draft = Some("scaleway");
+            view.model.update(cx, |input, cx| {
+                input.set_text("llama-3.3-70b-instruct".into(), cx);
+            });
+            view.save_choice(cx);
+        });
+        fixture.settle(cx);
+        let mut services = fixture.services.clone();
+        services.secret =
+            std::sync::Arc::new(|_, _| Box::pin(async { Err(failure("Keyring locked")) }));
+        futures::executor::block_on(configure_paid(&services, "account", false)).unwrap();
+        assert_eq!(
+            fixture.setting("current_stt_provider").as_deref(),
+            Some("anarlog")
+        );
+        assert_eq!(
+            fixture.setting("current_llm_provider").as_deref(),
+            Some("scaleway")
+        );
+        assert_eq!(
+            fixture.setting("current_llm_model").as_deref(),
+            Some("llama-3.3-70b-instruct")
+        );
+        fixture.shutdown();
     }
 
     #[gpui::test]

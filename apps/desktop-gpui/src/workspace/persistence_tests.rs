@@ -5852,6 +5852,15 @@ fn recorded_meeting_exports_transcript_to_the_configured_vault_without_a_second_
                 .map_or(true, |mut entries| entries.next().is_none())
         );
         let words = json!([{"id":"w1","text":"Vault intake sample","start_ms":0,"end_ms":1000,"channel":0}]);
+        if crate::platform::package::maintained_local() {
+            crate::meeting::schedule::capture::export_screen_snapshot(
+                &vault,
+                &session.0,
+                1798020000000,
+                b"screen fixture",
+            )
+            .unwrap();
+        }
         execute(
             &runtime,
             "INSERT INTO transcripts (id, session_id, started_at_ms, words_json) VALUES ('test-transcript', ?, 0, ?)",
@@ -5867,6 +5876,15 @@ fn recorded_meeting_exports_transcript_to_the_configured_vault_without_a_second_
         assert!(markdown.contains("## Transcript"));
         assert!(markdown.contains("Vault intake sample"));
         assert!(!markdown.contains("Do not export this summary"));
+        if crate::platform::package::maintained_local() {
+            assert!(markdown.contains("- Shared Screens: 1798020000000.jpg"));
+            let image = path
+                .parent()
+                .unwrap()
+                .join(session.0.as_ref())
+                .join("screenshots/1798020000000.jpg");
+            assert_eq!(std::fs::read(image).unwrap(), b"screen fixture");
+        }
         execute(&runtime,"INSERT INTO app_settings(id,value_json) VALUES ('automation_markdown_export_enabled','false')",vec![]).await;
         assert!(export().await.unwrap().is_empty());
         assert_eq!(std::fs::read_to_string(path).unwrap(), markdown);

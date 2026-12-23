@@ -840,6 +840,10 @@ msgstr "Apple Calendar access is off"
 msgid "Application menu"
 msgstr "Application menu"
 
+#: src/product/pages.rs
+msgid "Applies to recordings and imported audio or transcripts. You can still generate summaries manually."
+msgstr "Applies to recordings and imported audio or transcripts. You can still generate summaries manually."
+
 #: src/session/components/note-input/transcript/renderer/speaker-assign.tsx
 msgid "Apply to all"
 msgstr "Apply to all"
@@ -2411,10 +2415,6 @@ msgstr "Device authentication is not available on this computer."
 #: src/settings/sync/index.tsx
 msgid "Device limit reached"
 msgstr "Device limit reached"
-
-#: src/settings/sync/index.tsx
-msgid "Device name"
-msgstr "Device name"
 
 #: src/settings/sync/index.tsx
 #: src/settings/team/index.tsx
@@ -5158,10 +5158,6 @@ msgstr "Refresh calendars"
 msgid "Regenerate"
 msgstr "Regenerate"
 
-#: src/workspace/open_note.rs
-msgid "Regenerate brief"
-msgstr "Regenerate brief"
-
 #: src/chat/components/message/normal.tsx
 msgid "Regenerate message"
 msgstr "Regenerate message"
@@ -5254,17 +5250,9 @@ msgstr "Remove workspace logo"
 msgid "Rename"
 msgstr "Rename"
 
-#: src/settings/sync/index.tsx
-msgid "Rename device"
-msgstr "Rename device"
-
 #: src/sidebar/folder-materials.tsx
 msgid "Rename folder"
 msgstr "Rename folder"
-
-#: src/settings/sync/index.tsx
-msgid "Rename this device"
-msgstr "Rename this device"
 
 #: src/automations/starters.tsx
 msgid "Render canonical Markdown"
@@ -6452,6 +6440,10 @@ msgstr "Suggested from your corrections"
 msgid "Suggested templates"
 msgstr "Suggested templates"
 
+#: src/product/pages.rs
+msgid "Summarize meetings automatically"
+msgstr "Summarize meetings automatically"
+
 #: src/contacts/details.tsx
 #: src/edit/tab-content.tsx
 #: src/session/components/outer-header/overflow/export-modal.tsx
@@ -6722,10 +6714,6 @@ msgstr "This guest needs Team access"
 #: src/session/components/outer-header/index.tsx
 msgid "This is a prerecorded demo, so your camera stays off. Click Join & record to see Anarlog in action."
 msgstr "This is a prerecorded demo, so your camera stays off. Click Join & record to see Anarlog in action."
-
-#: src/settings/sync/index.tsx
-msgid "This name is synced to your other devices signed in to this account."
-msgstr "This name is synced to your other devices signed in to this account."
 
 #: src/calendar/components/event-chip.tsx
 msgid "This note"

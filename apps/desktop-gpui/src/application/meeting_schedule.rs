@@ -1253,6 +1253,8 @@ impl ApplicationView {
         cx: &mut Context<Self>,
     ) -> Task<()> {
         let runtime = self.runtime.clone();
+        let export_vault =
+            crate::platform::package::maintained_local().then(|| self.editor_vault.clone());
         let attachments =
             crate::editor::AttachmentService::new(runtime.clone(), self.editor_vault.clone());
         cx.spawn(async move |this, cx| {
@@ -1292,6 +1294,27 @@ impl ApplicationView {
                                     "shared-screen-{}.jpg",
                                     captured_at.replace([':', '.'], "-")
                                 );
+                                let captured_ms = now_ms();
+                                if let Some(vault) = &export_vault {
+                                    let vault = vault.clone();
+                                    let screen_session = session.clone();
+                                    let screen_jpeg = jpeg.clone();
+                                    if let Err(error) = cx
+                                        .background_executor()
+                                        .spawn(async move {
+                                            capture::export_screen_snapshot(
+                                                &vault,
+                                                &screen_session.0,
+                                                captured_ms,
+                                                &screen_jpeg,
+                                            )
+                                        })
+                                        .await
+                                    {
+                                        tracing::warn!(%error, "failed to export shared screen");
+                                        reset = true;
+                                    }
+                                }
                                 let saved =
                                     attachments.import_bytes(session.clone(), name, jpeg).await;
                                 let statement = saved.map(|saved| {

@@ -542,7 +542,12 @@ impl Render for CloudView {
                 .flex()
                 .flex_col()
                 .gap_4()
-                .child(div().text_lg().child(operation.label.to_string()));
+                .child(
+                    div()
+                        .text_lg()
+                        .font(crate::ui::theme::heading_font())
+                        .child(operation.label.to_string()),
+                );
             if let Some(confirmation) = &operation.confirmation {
                 dialog = dialog.child(confirmation.to_string());
             }
@@ -670,7 +675,7 @@ fn selection_allows(action: &Action, selected: Option<&str>) -> bool {
             matches!(selected, Some("invitation" | "share-invitation"))
         }
         Action::SetMemberRole | Action::TransferOwnership => selected == Some("member"),
-        Action::RenameDevice | Action::RemoveDevice => selected == Some("device"),
+        Action::RemoveDevice => selected == Some("device"),
         Action::ReplaceDevice => matches!(selected, None | Some("device")),
         Action::SetShareRole => selected == Some("share-grant"),
         Action::RespondShareRequest => selected == Some("share-request"),
@@ -693,7 +698,6 @@ fn fields_for(action: &Action) -> &'static [&'static str] {
             "require_sso",
         ],
         Action::SetSharingSlug => &["slug"],
-        Action::RenameDevice => &["device_name"],
         Action::SetShareScope => &["scope", "workspace"],
         Action::RespondShareRequest => &["decision", "role"],
         Action::AddComment => &["comment"],

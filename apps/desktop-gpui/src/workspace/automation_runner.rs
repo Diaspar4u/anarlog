@@ -1288,11 +1288,11 @@ fn run_starters_for(
             }
             let step = match (kind, destination) {
                 ("markdown_export", Value::String(directory)) if !directory.trim().is_empty() => {
-                    json!({"type": kind, "directory": directory.trim(), "options": {"include_summary": false}})
+                    json!({"type": kind, "directory": directory.trim(), "options": {"include_summary": false, "include_shared_screens": crate::platform::package::maintained_local()}})
                 }
                 ("markdown_export", _) => {
                     let Some(directory) = &custom_export else { continue };
-                    json!({"type": kind, "directory": directory, "options": {"include_summary": false}})
+                    json!({"type": kind, "directory": directory, "options": {"include_summary": false, "include_shared_screens": crate::platform::package::maintained_local()}})
                 }
                 _ => match nested(setting(target)) {
                     target if target["id"].is_string() && target["name"].is_string() => {
@@ -2113,8 +2113,43 @@ fn write_export(step: &Value, export: &MeetingExport) -> Result<String> {
         .prefix(".anlg-export-")
         .tempfile_in(&directory)
         .map_err(failure)?;
+    let mut markdown = filtered.to_markdown();
+    if options["include_shared_screens"] == true
+        && !id.contains(['/', '\\'])
+        && !id.starts_with('.')
+        && !id.is_empty()
+    {
+        let screens = directory.join(id).join("screenshots");
+        let mut names = Vec::new();
+        match std::fs::read_dir(screens) {
+            Ok(entries) => {
+                for entry in entries {
+                    let entry = entry.map_err(failure)?;
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if entry.file_type().map_err(failure)?.is_file()
+                        && name.strip_suffix(".jpg").is_some_and(|stamp| {
+                            stamp.len() == 13 && stamp.bytes().all(|byte| byte.is_ascii_digit())
+                        })
+                    {
+                        names.push(name);
+                    }
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(error) => return Err(failure(error)),
+        }
+        if !names.is_empty()
+            && let Some(position) = markdown.find("\n- Date:")
+        {
+            names.sort_unstable();
+            markdown.insert_str(
+                position,
+                &format!("\n- Shared Screens: {}", names.join(", ")),
+            );
+        }
+    }
     temporary
-        .write_all(format!("{}\n", filtered.to_markdown()).as_bytes())
+        .write_all(format!("{markdown}\n").as_bytes())
         .map_err(failure)?;
     temporary.as_file().sync_all().map_err(failure)?;
     let permissions = if exists {

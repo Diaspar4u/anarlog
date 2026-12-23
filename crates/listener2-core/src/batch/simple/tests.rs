@@ -321,6 +321,22 @@ fn merges_segment_transcripts_onto_a_single_timeline() {
     assert_eq!(alternative.words[1].start, 602.0);
     assert_eq!(alternative.words[1].end, 602.5);
     assert_eq!(merged.metadata["provider"], "openrouter");
+
+    let mut first = segment("first", 1.);
+    first.metadata = serde_json::json!({"provider":"scaleway","timing_source":"provider_word"});
+    let mut last = segment("last", 0.);
+    last.metadata = serde_json::json!({"provider":"scaleway","timing_source":"synthetic_text"});
+    let mixed = merge_segment_responses(vec![first, last], Duration::from_secs(600));
+    let merged = merge_channel_responses(vec![segment("mic", 0.), mixed]);
+    let words = &merged.results.channels[1].alternatives[0].words;
+    assert_eq!(words[1].start, 600.);
+    assert_eq!(
+        merged.metadata["timing_segments_by_channel"][1],
+        serde_json::json!([
+            {"start":0.0,"source":"provider_word"},
+            {"start":600.0,"source":"synthetic_text"}
+        ])
+    );
 }
 
 #[test]
@@ -901,6 +917,236 @@ fn collect_soniqo_channel_transcripts_errors_when_all_channels_fail() {
     assert_eq!(error, "Soniqo failed to transcribe all 2 audio channel(s).");
 }
 
+#[tokio::test]
+async fn zoom_scribe_compresses_unknown_containers_and_gateway_rejections() {
+    use axum::{
+        Json,
+        response::{Html, IntoResponse},
+        routing::post,
+    };
+    let app = Router::new().route(
+        "/transcribe",
+        post(|Json(payload): Json<serde_json::Value>| async move {
+            let audio = payload["file"].as_str().unwrap();
+            if audio.starts_with("data:audio/wav;base64,") {
+                return (StatusCode::PAYLOAD_TOO_LARGE, Html("<html>413</html>")).into_response();
+            }
+            assert!(audio.starts_with("data:audio/mpeg;base64,"));
+            assert_eq!(payload["config"]["channel_separation"], false);
+            Json(
+                serde_json::json!({"result":{"text_display":"Converted recording.","segments":[
+                    {"start":0.0,"end":1.0,"text":"Converted recording.","speaker":"Speaker 1"}
+                ]}}),
+            )
+            .into_response()
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    for suffix in ["", ".wav"] {
+        let source = tempfile::Builder::new().suffix(suffix).tempfile().unwrap();
+        write_test_wav_samples(source.path(), TARGET_SAMPLE_RATE as usize);
+        let output = run_direct_batch_for_adapter_kind(
+            Arc::new(super::super::test_fixtures::NeverCancelled),
+            owhisper_client::AdapterKind::ZoomScribe,
+            BatchParams {
+                session_id: "zoom-conversion".into(),
+                provider: super::super::BatchProvider::ZoomScribe,
+                file_path: source.path().to_string_lossy().into_owned(),
+                model: Some("zoom-scribe-multilingual".into()),
+                base_url: format!("http://{address}"),
+                api_key: "test-key".into(),
+                languages: vec![],
+                keywords: vec![],
+                num_speakers: None,
+                min_speakers: None,
+                max_speakers: None,
+                known_speakers: vec![],
+            },
+            owhisper_interface::ListenParams::default(),
+        )
+        .await
+        .unwrap();
+        let alternative = &output.response.results.channels[0].alternatives[0];
+        assert_eq!(alternative.transcript, "Converted recording.");
+        assert_eq!(alternative.words[0].channel, 2);
+        assert!(source.path().exists());
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn zoom_scribe_compression_retry_keeps_the_usage_data_opt_out() {
+    use axum::{Json, http::HeaderMap, response::IntoResponse, routing::post};
+    let opt_outs = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = opt_outs.clone();
+    let app = Router::new().route(
+        "/transcribe",
+        post(
+            move |headers: HeaderMap, Json(payload): Json<serde_json::Value>| async move {
+                seen.lock().unwrap().push(
+                    headers
+                        .get("x-anarlog-usage-data")
+                        .map(|value| value.to_str().unwrap().to_owned()),
+                );
+                if payload["file"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("data:audio/wav;")
+                {
+                    return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+                }
+                Json(serde_json::json!({"result":{"segments":[
+                    {"start":0.0,"end":1.0,"text":"Retried.","speaker":"Speaker 1"}
+                ]}}))
+                .into_response()
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    anlg_host::set_first_party_api(&format!("http://{address}"));
+    anlg_host::set_usage_data_shared(false);
+    let source = tempfile::Builder::new().suffix(".wav").tempfile().unwrap();
+    write_test_wav_samples(source.path(), TARGET_SAMPLE_RATE as usize);
+    let output = run_direct_batch_for_adapter_kind(
+        Arc::new(super::super::test_fixtures::NeverCancelled),
+        owhisper_client::AdapterKind::ZoomScribe,
+        BatchParams {
+            session_id: "zoom-usage-data".into(),
+            provider: super::super::BatchProvider::ZoomScribe,
+            file_path: source.path().to_string_lossy().into_owned(),
+            model: Some("zoom-scribe-multilingual".into()),
+            base_url: format!("http://{address}"),
+            api_key: "test-key".into(),
+            languages: vec![],
+            keywords: vec![],
+            num_speakers: None,
+            min_speakers: None,
+            max_speakers: None,
+            known_speakers: vec![],
+        },
+        owhisper_interface::ListenParams::default(),
+    )
+    .await
+    .unwrap();
+    anlg_host::set_first_party_api("");
+    server.abort();
+    assert_eq!(
+        output.response.results.channels[0].alternatives[0].transcript,
+        "Retried."
+    );
+    assert_eq!(
+        *opt_outs.lock().unwrap(),
+        [Some("off".to_owned()), Some("off".to_owned())]
+    );
+}
+
+#[tokio::test]
+async fn zoom_scribe_preserves_stereo_through_conversion_and_413_415_retry() {
+    use anlg_audio_utils::Source;
+    use axum::{Json, routing::post};
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    for rejection in [
+        StatusCode::PAYLOAD_TOO_LARGE,
+        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+    ] {
+        let app = Router::new().route(
+            "/transcribe",
+            post(move |body: axum::body::Bytes| async move {
+                use axum::response::IntoResponse;
+                assert!(body.len() <= 2_000_000);
+                let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let audio = payload["file"].as_str().unwrap();
+                if audio.starts_with("data:audio/wav;") {
+                    return rejection.into_response();
+                }
+                assert_eq!(payload["config"]["channel_separation"], true);
+                let bytes = STANDARD.decode(audio.split_once(',').unwrap().1).unwrap();
+                let compressed = tempfile::Builder::new().suffix(".mp3").tempfile().unwrap();
+                std::fs::write(compressed.path(), bytes).unwrap();
+                let decoded = anlg_audio_utils::source_from_path(compressed.path()).unwrap();
+                assert_eq!(u16::from(decoded.channels()), 2);
+                Json(serde_json::json!({"result":{"segments":[
+                    {"start":0.1,"end":0.4,"text":"microphone", "channel":0,"speaker":"Speaker 1"},
+                    {"start":0.5,"end":0.9,"text":"system", "channel":1,"speaker":"Speaker 2"}
+                ]}}))
+                .into_response()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        for (suffix, seconds) in [(".unknown", 1), (".wav", 1), (".wav", 81)] {
+            let source = tempfile::Builder::new().suffix(suffix).tempfile().unwrap();
+            let mut wav = hound::WavWriter::create(
+                source.path(),
+                hound::WavSpec {
+                    channels: 2,
+                    sample_rate: 16000,
+                    bits_per_sample: 16,
+                    sample_format: hound::SampleFormat::Int,
+                },
+            )
+            .unwrap();
+            for i in 0..16000 * seconds {
+                wav.write_sample((i % 1000) as i16).unwrap();
+                wav.write_sample(-(i % 1700) as i16).unwrap();
+            }
+            wav.finalize().unwrap();
+            let output = run_direct_batch_for_adapter_kind(
+                Arc::new(super::super::test_fixtures::NeverCancelled),
+                owhisper_client::AdapterKind::ZoomScribe,
+                BatchParams {
+                    session_id: "stereo-review".into(),
+                    provider: super::super::BatchProvider::ZoomScribe,
+                    file_path: source.path().to_string_lossy().into_owned(),
+                    model: Some("zoom-scribe-multilingual".into()),
+                    base_url: format!("http://{address}"),
+                    api_key: "test-key".into(),
+                    languages: vec![],
+                    keywords: vec![],
+                    num_speakers: None,
+                    min_speakers: None,
+                    max_speakers: None,
+                    known_speakers: vec![],
+                },
+                owhisper_interface::ListenParams {
+                    channels: 2,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(output.response.results.channels.len(), 2);
+            for (i, text) in ["microphone", "system"].iter().enumerate() {
+                let alternative = &output.response.results.channels[i].alternatives[0];
+                if seconds == 81 {
+                    assert_eq!(alternative.transcript, format!("{text} {text}"));
+                    assert_eq!(
+                        alternative.words[1].start,
+                        80.0 + alternative.words[0].start
+                    );
+                    assert_eq!(alternative.words[1].channel, i as i32);
+                } else {
+                    assert_eq!(&alternative.transcript, text);
+                }
+                assert_eq!(alternative.words[0].channel, i as i32);
+            }
+            assert!(source.path().exists());
+        }
+        server.abort();
+    }
+}
+
 static CHANNEL_UPLOADS: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
@@ -1001,7 +1247,11 @@ fn write_stereo_test_wav(path: &Path, samples: usize, mic: f32, system: f32) {
 fn only_downmixing_providers_upload_channels_separately() {
     use owhisper_client::AdapterKind;
 
-    for kind in [AdapterKind::Groq, AdapterKind::Together] {
+    for kind in [
+        AdapterKind::Groq,
+        AdapterKind::Scaleway,
+        AdapterKind::Together,
+    ] {
         assert!(uploads_channels_separately(kind, 2), "{kind} should split");
         assert!(
             !uploads_channels_separately(kind, 1),
@@ -1158,12 +1408,16 @@ fn merges_channel_responses_onto_their_recorded_channels() {
         },
     };
 
-    let merged = merge_channel_responses(vec![
-        response("mic", None, 0),
-        // A diarizing provider reports the mixed-capture channel.
-        response("system", Some(1), 2),
-    ]);
+    let mut mic = response("mic", None, 0);
+    mic.metadata["timing_source"] = "provider_word".into();
+    let mut system = response("system", Some(1), 2);
+    system.metadata["timing_source"] = "provider_segment_interpolated".into();
+    let merged = merge_channel_responses(vec![mic, system]);
 
+    assert_eq!(
+        merged.metadata["timing_sources_by_channel"],
+        serde_json::json!(["provider_word", "provider_segment_interpolated"])
+    );
     assert_eq!(merged.results.channels.len(), 2);
     assert_eq!(merged.metadata["provider"], "groq");
     assert_eq!(merged.metadata[CHANNEL_SPLIT_METADATA_KEY], true);
@@ -1232,6 +1486,58 @@ async fn stereo_recording_is_uploaded_one_channel_at_a_time() {
     assert_eq!(channels[1].alternatives[0].transcript, "system");
     assert_eq!(channels[1].alternatives[0].words[0].channel, 1);
     assert!(source.path().exists());
+}
+
+#[tokio::test]
+async fn channel_split_skips_a_digitally_silent_channel() {
+    use super::super::{BatchProvider, test_fixtures};
+
+    let upload_key = "channel-split-skips-silent-channel";
+    for (mic, system, uploads, expected) in [
+        (0.0, -0.5, 1, &["", "system"][..]),
+        (0.25, 0.0, 1, &["mic", ""]),
+        (0.0001, -0.0001, 2, &["mic", "system"]),
+        (0.0, 0.0, 0, &[""]),
+        (0.0, -0.00005, 0, &["", ""]),
+    ] {
+        let source = tempfile::Builder::new().suffix(".wav").tempfile().unwrap();
+        write_stereo_test_wav(source.path(), TARGET_SAMPLE_RATE as usize, mic, system);
+        let mut params = test_fixtures::params(
+            BatchProvider::Groq,
+            "https://api.groq.com/openai/v1",
+            source.path().to_str().unwrap(),
+        );
+        params.api_key = upload_key.to_string();
+        let output = run_channel_split_batch::<ChannelLevelAdapter>(
+            Arc::new(test_fixtures::NeverCancelled),
+            "channel-level",
+            params,
+            owhisper_interface::ListenParams {
+                channels: 2,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            take_channel_uploads(upload_key).len(),
+            uploads,
+            "mic={mic}, system={system}"
+        );
+        let channels = &output.response.results.channels;
+        assert_eq!(channels.len(), expected.len());
+        for (index, &text) in expected.iter().enumerate() {
+            let alternative = &channels[index].alternatives[0];
+            assert_eq!(alternative.transcript, text);
+            if text.is_empty() {
+                assert!(alternative.words.is_empty());
+            } else {
+                assert_eq!(alternative.words[0].channel, index as i32);
+            }
+        }
+    }
 }
 
 #[tokio::test]

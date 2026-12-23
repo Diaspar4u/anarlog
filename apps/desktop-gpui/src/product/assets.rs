@@ -44,7 +44,6 @@ icons!(
     "Mic01Icon",
     "MoreHorizontalIcon",
     "PencilEdit01Icon",
-    "Plug01Icon",
     "PlusIcon",
     "RadioButtonIcon",
     "RefreshIcon",
@@ -183,12 +182,14 @@ macro_rules! brand_images {
 }
 
 brand_images!(
+    ("zoom_scribe", "zoom-scribe.png"),
     ("deepgram", "deepgram-mark.svg"),
     ("gradium", "gradium-icon.svg"),
     ("revai", "revai-mark.svg"),
     ("cartesia", "cartesia-mark.svg"),
     ("gladia", "gladia-mark.svg"),
     ("smallestai", "smallestai-mark.svg"),
+    ("scaleway", "scaleway-mark.svg"),
     ("speechmatics", "speechmatics-mark.svg"),
     ("alebex", "alebex-icon.svg"),
     ("meta", "model-icons/meta-logo.svg"),

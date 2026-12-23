@@ -37,6 +37,7 @@ mod openrouter;
 mod owhisper;
 mod pyannote;
 mod revai;
+mod scaleway;
 mod siliconflow;
 pub(crate) mod smallestai;
 pub(crate) mod soniox;
@@ -46,6 +47,7 @@ mod whispercpp;
 mod wisprflow;
 mod xai;
 mod zai;
+mod zoom_scribe;
 
 pub use alebex::*;
 pub use amazon_bedrock::*;
@@ -78,6 +80,7 @@ pub use openai::*;
 pub use openrouter::*;
 pub use pyannote::*;
 pub use revai::*;
+pub use scaleway::*;
 pub use siliconflow::*;
 pub use smallestai::*;
 pub use soniox::*;
@@ -87,6 +90,7 @@ pub use whispercpp::*;
 pub use wisprflow::*;
 pub use xai::*;
 pub use zai::*;
+pub use zoom_scribe::*;
 
 use std::collections::{BTreeSet, HashSet};
 use std::future::Future;
@@ -182,6 +186,16 @@ pub fn documented_language_codes_batch() -> Vec<String> {
 }
 
 pub trait RealtimeSttAdapter: Clone + Default + Send + Sync + 'static {
+    fn validate_configuration(
+        &self,
+        _api_base: &str,
+        _api_key: Option<&str>,
+        _params: &ListenParams,
+        _channels: u8,
+    ) -> Result<(), Error> {
+        Ok(())
+    }
+
     fn fork_session(&self) -> Self {
         self.clone()
     }
@@ -194,6 +208,14 @@ pub trait RealtimeSttAdapter: Clone + Default + Send + Sync + 'static {
 
     fn initial_response_field(&self) -> &'static str {
         "type"
+    }
+
+    fn initial_response_ignored_types(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    fn websocket_subprotocol(&self) -> Option<&'static str> {
+        None
     }
 
     fn required_sample_rate(&self) -> Option<u32> {
@@ -223,6 +245,10 @@ pub trait RealtimeSttAdapter: Clone + Default + Send + Sync + 'static {
 
     fn build_auth_header(&self, api_key: Option<&str>) -> Option<(&'static str, String)>;
 
+    fn extra_headers(&self) -> Vec<(&'static str, String)> {
+        Vec::new()
+    }
+
     fn keep_alive_message(&self) -> Option<Message>;
 
     fn finalize_message(&self) -> Message;
@@ -248,6 +274,17 @@ pub trait RealtimeSttAdapter: Clone + Default + Send + Sync + 'static {
 }
 
 pub trait BatchSttAdapter: Clone + Default + Send + Sync + 'static {
+    fn accepted_audio_extensions(&self) -> Option<&'static [&'static str]> {
+        None
+    }
+    fn compression_retry_duration(&self) -> Option<std::time::Duration> {
+        None
+    }
+    fn preserve_upload_channels(&self) -> bool {
+        false
+    }
+    fn normalize_batch_response(&self, _response: &mut owhisper_interface::batch::Response) {}
+
     fn provider_name(&self) -> &'static str {
         "unknown"
     }
@@ -534,6 +571,8 @@ pub enum AdapterKind {
     OpenRouter,
     #[strum(serialize = "siliconflow")]
     SiliconFlow,
+    #[strum(serialize = "scaleway")]
+    Scaleway,
     #[strum(serialize = "zai")]
     Zai,
     #[strum(serialize = "gladia")]
@@ -544,6 +583,8 @@ pub enum AdapterKind {
     DashScope,
     #[strum(serialize = "mistral")]
     Mistral,
+    #[strum(serialize = "zoom_scribe")]
+    ZoomScribe,
     #[strum(serialize = "meta")]
     Meta,
     #[strum(serialize = "pyannote")]
@@ -599,10 +640,18 @@ impl AdapterKind {
                             | Self::Alebex
                             | Self::Nvidia
                             | Self::AmazonBedrock
+                            | Self::ZoomScribe
                     )
                 })
         {
             return kind;
+        }
+        if url::Url::parse(base_url).ok().is_some_and(|url| {
+            url.host_str() == Some("api.zoom.us")
+                && (url.path() == "/v2/aiservices/scribe"
+                    || url.path().starts_with("/v2/aiservices/scribe/"))
+        }) {
+            return Self::ZoomScribe;
         }
         if host_matches(base_url, |host| {
             host == "inworld.ai" || host.ends_with(".inworld.ai")
@@ -654,6 +703,10 @@ impl AdapterKind {
             return Self::Zai;
         }
 
+        if host_matches(base_url, |host| host == "api.scaleway.ai") {
+            return Self::Scaleway;
+        }
+
         if host_matches(base_url, |host| {
             host == "generativelanguage.googleapis.com"
                 || host.ends_with(".generativelanguage.googleapis.com")
@@ -681,13 +734,17 @@ impl AdapterKind {
                 OPENAI_COMPATIBLE_MAX_UPLOAD_BYTES,
                 openai_batch_max_duration(model),
             ),
-            Self::Groq | Self::Together | Self::Xai | Self::AmazonBedrock => (
+            Self::Groq | Self::Scaleway | Self::Together | Self::Xai | Self::AmazonBedrock => (
                 OPENAI_COMPATIBLE_MAX_UPLOAD_BYTES,
                 OPENAI_COMPATIBLE_MAX_DURATION,
             ),
             Self::GoogleGenerativeAi => (20 * 1024 * 1024, Duration::from_secs(15 * 60)),
             Self::Zai => (OPENAI_COMPATIBLE_MAX_UPLOAD_BYTES, Duration::from_secs(25)),
             Self::SiliconFlow => (50 * 1024 * 1024, Duration::from_secs(50 * 60)),
+            Self::ZoomScribe => (
+                ZoomScribeAdapter::MAX_AUDIO_BYTES as u64,
+                Duration::from_secs(2 * 60 * 60),
+            ),
             // Pro models cap requests at 60 minutes. The body cap is undocumented
             // beyond an hour of 128 kbps MP3 (~55 MiB) fitting; a 55-minute mono
             // 64 kbps MP3 segment is ~26 MB.
@@ -722,6 +779,7 @@ impl AdapterKind {
             | Self::GoogleCloud
             | Self::Groq
             | Self::OpenRouter
+            | Self::Scaleway
             | Self::SiliconFlow
             | Self::Zai
             | Self::RevAi
@@ -742,6 +800,7 @@ impl AdapterKind {
             | Self::ElevenLabs
             | Self::DashScope
             | Self::Mistral
+            | Self::ZoomScribe
             | Self::Meta
             | Self::Xai
             | Self::Nari
@@ -782,6 +841,7 @@ impl AdapterKind {
             Self::DashScope => DashScopeAdapter::language_support_live(languages),
             Self::Argmax => ArgmaxAdapter::language_support_live(languages, model),
             Self::Mistral => MistralAdapter::language_support_live(languages),
+            Self::ZoomScribe => ZoomScribeAdapter::language_support_live(languages, model),
             Self::Meta => MetaAdapter::language_support_live(languages),
             Self::Pyannote => LanguageSupport::NotSupported,
             Self::Cohere => LanguageSupport::NotSupported,
@@ -790,6 +850,7 @@ impl AdapterKind {
             | Self::GoogleCloud
             | Self::Groq
             | Self::RevAi
+            | Self::Scaleway
             | Self::Speechmatics
             | Self::Together => LanguageSupport::NotSupported,
             Self::Xai => XaiAdapter::language_support_live(languages),
@@ -830,6 +891,7 @@ impl AdapterKind {
             Self::DashScope => DashScopeAdapter::language_support_batch(languages),
             Self::Argmax => ArgmaxAdapter::language_support_batch(languages, model),
             Self::Mistral => MistralAdapter::language_support_batch(languages, model),
+            Self::ZoomScribe => ZoomScribeAdapter::language_support_batch(languages, model),
             Self::Meta => MetaAdapter::language_support_batch(languages),
             Self::Pyannote => PyannoteAdapter::language_support_batch(languages, model),
             Self::Cohere => CohereAdapter::language_support_batch(languages, model),
@@ -838,6 +900,7 @@ impl AdapterKind {
             Self::GoogleCloud => GoogleCloudAdapter::language_support_batch(languages),
             Self::Groq => GroqAdapter::language_support_batch(languages),
             Self::RevAi => RevAiAdapter::language_support_batch(languages),
+            Self::Scaleway => ScalewayAdapter::language_support_batch(languages),
             Self::Speechmatics => SpeechmaticsAdapter::language_support_batch(languages),
             Self::Together => TogetherAdapter::language_support_batch(languages),
             Self::Xai => XaiAdapter::language_support_batch(languages),

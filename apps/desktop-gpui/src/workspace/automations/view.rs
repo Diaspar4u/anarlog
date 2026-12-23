@@ -1071,7 +1071,7 @@ impl AutomationsView {
                             .mt_4()
                             .text_sm()
                             .line_height(px(20.))
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .font(crate::ui::theme::heading_font())
                             .child(crate::i18n::t("No automation draft yet", cx)),
                     )
                     .child(
@@ -1137,7 +1137,7 @@ impl AutomationsView {
                                     .truncate()
                                     .text_sm()
                                     .line_height(px(20.))
-                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .font(crate::ui::theme::heading_font())
                                     .child(title),
                             )
                             .children(crate::platform::windows::title_bar_space()),
@@ -1441,7 +1441,7 @@ impl AutomationsView {
                                     .truncate()
                                     .text_sm()
                                     .line_height(px(20.))
-                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .font(crate::ui::theme::heading_font())
                                     .child(crate::i18n::t("Workflow", cx)),
                             )
                             .child(badge(
@@ -1518,7 +1518,7 @@ impl AutomationsView {
                         div()
                             .text_sm()
                             .line_height(px(20.))
-                            .font_weight(crate::ui::theme::MEDIUM)
+                            .font(crate::ui::theme::heading_font())
                             .child(crate::i18n::t("Add an action", cx)),
                     )
                     .child(
@@ -2910,7 +2910,7 @@ impl AutomationsView {
                                     .truncate()
                                     .text_sm()
                                     .line_height(px(20.))
-                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .font(crate::ui::theme::heading_font())
                                     .child(crate::i18n::t(starter.title, cx)),
                             )
                             .child(badge(
@@ -3069,7 +3069,7 @@ impl AutomationsView {
                                         div()
                                             .text_sm()
                                             .line_height(px(20.))
-                                            .font_weight(crate::ui::theme::MEDIUM)
+                                            .font(crate::ui::theme::heading_font())
                                             .child(crate::i18n::t(title, cx)),
                                     )
                                     .child(badge(
@@ -3185,7 +3185,7 @@ impl AutomationsView {
                                             div()
                                                 .text_xs()
                                                 .line_height(px(16.))
-                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .font(crate::ui::theme::heading_font())
                                                 .child(crate::i18n::t("Expected output", cx)),
                                         )
                                         .child(
@@ -3574,7 +3574,7 @@ fn page_title(title: &'static str) -> Div {
     div()
         .text_size(px(28.))
         .line_height(px(34.))
-        .font_weight(FontWeight::SEMIBOLD)
+        .font(crate::ui::theme::heading_font())
         .child(title)
 }
 
@@ -3731,7 +3731,7 @@ fn workflow_card(
                             div()
                                 .text_sm()
                                 .line_height(px(20.))
-                                .font_weight(crate::ui::theme::MEDIUM)
+                                .font(crate::ui::theme::heading_font())
                                 .child(title),
                         )
                         .child(badge(label, true, colors))

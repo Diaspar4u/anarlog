@@ -63,6 +63,16 @@ pub const STT: &[ProviderInfo] = &[
         built_in: true,
     },
     ProviderInfo {
+        id: "zoom_scribe",
+        name: "Zoom Scribe",
+        badge: None,
+        base_url: "https://api.zoom.us/v2/aiservices/scribe",
+        needs_base_url: false,
+        needs_api_key: true,
+        subscription: false,
+        built_in: false,
+    },
+    ProviderInfo {
         id: "deepgram",
         name: "Deepgram",
         badge: None,
@@ -423,6 +433,16 @@ pub const STT: &[ProviderInfo] = &[
         built_in: false,
     },
     ProviderInfo {
+        id: "scaleway",
+        name: "Scaleway",
+        badge: Some("After recording"),
+        base_url: owhisper_client::ScalewayAdapter::API_BASE,
+        needs_base_url: false,
+        needs_api_key: true,
+        subscription: false,
+        built_in: false,
+    },
+    ProviderInfo {
         id: "custom",
         name: "Custom",
         badge: None,
@@ -746,6 +766,16 @@ pub const LLM: &[ProviderInfo] = &[
         built_in: false,
     },
     ProviderInfo {
+        id: "scaleway",
+        name: "Scaleway",
+        badge: None,
+        base_url: owhisper_client::ScalewayAdapter::API_BASE,
+        needs_base_url: false,
+        needs_api_key: true,
+        subscription: false,
+        built_in: false,
+    },
+    ProviderInfo {
         id: "lmstudio",
         name: "LM Studio",
         badge: None,
@@ -793,6 +823,19 @@ pub const APPLE_FOUNDATION_MODEL: &str = "System Language Model";
 /// NVIDIA take a typed model identifier instead.
 pub fn stt_models(provider: &str) -> &'static [&'static str] {
     match provider {
+        "zoom_scribe" => &[
+            "zoom-scribe-multilingual",
+            "zoom-scribe-en",
+            "zoom-scribe-en-pro",
+            "zoom-scribe-ar",
+            "zoom-scribe-zh",
+            "zoom-scribe-fr",
+            "zoom-scribe-de",
+            "zoom-scribe-it",
+            "zoom-scribe-ja",
+            "zoom-scribe-pt",
+            "zoom-scribe-es",
+        ],
         "anarlog" => &["cloud"],
         "soniqo" => &["soniqo-parakeet-streaming", "soniqo-parakeet-batch"],
         "apple_speech" => &["apple-speech"],
@@ -856,6 +899,7 @@ pub fn stt_models(provider: &str) -> &'static [&'static str] {
         "zai" => &["glm-asr-2512"],
         "siliconflow" => &["FunAudioLLM/SenseVoiceSmall", "TeleAI/TeleSpeechASR"],
         "groq" => &["whisper-large-v3-turbo", "whisper-large-v3"],
+        "scaleway" => &["whisper-large-v3"],
         "xai" => &["xai-stt"],
         "inworld" => &["inworld/inworld-stt-1"],
         "gradium" => &["default"],
@@ -914,6 +958,17 @@ pub fn stt_models(provider: &str) -> &'static [&'static str] {
 /// `displayModelId` (`settings/ai/stt/shared.tsx`): how the model menu names a model.
 pub fn stt_model_label(model: &str) -> &str {
     match model {
+        "zoom-scribe-multilingual" => "Zoom Scribe Multilingual",
+        "zoom-scribe-en" => "Zoom Scribe English",
+        "zoom-scribe-en-pro" => "Zoom Scribe English Pro",
+        "zoom-scribe-ar" => "Zoom Scribe Arabic",
+        "zoom-scribe-zh" => "Zoom Scribe Chinese",
+        "zoom-scribe-fr" => "Zoom Scribe French",
+        "zoom-scribe-de" => "Zoom Scribe German",
+        "zoom-scribe-it" => "Zoom Scribe Italian",
+        "zoom-scribe-ja" => "Zoom Scribe Japanese",
+        "zoom-scribe-pt" => "Zoom Scribe Portuguese",
+        "zoom-scribe-es" => "Zoom Scribe Spanish",
         "qwen3-asr-fast" => "Qwen3 ASR Fast",
         "qwen3-asr" => "Qwen3 ASR",
         "cloud" => "Pro (Cloud)",
@@ -1051,6 +1106,7 @@ pub fn stt_model<'a>(provider: &str, model: &'a str) -> &'a str {
 pub fn default_stt_model(provider: &str) -> Option<&'static str> {
     Some(match provider {
         "anarlog" => "cloud",
+        "zoom_scribe" => "zoom-scribe-multilingual",
         "soniqo" => "soniqo-parakeet-streaming",
         "apple_speech" => "apple-speech",
         "local_file" => "local-file",
@@ -1075,6 +1131,7 @@ pub fn default_stt_model(provider: &str) -> Option<&'static str> {
         "siliconflow" => "FunAudioLLM/SenseVoiceSmall",
         "fireworks" => "whisper-v3-turbo",
         "groq" => "whisper-large-v3-turbo",
+        "scaleway" => "whisper-large-v3",
         "xai" => "xai-stt",
         "smallestai" => "pulse",
         "inworld" => "inworld/inworld-stt-1",

@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, sync::Arc};
 
-use gpui::{Context, EventEmitter, FontWeight, Render, SharedString, Window, div, prelude::*, px};
+use gpui::{Context, EventEmitter, Render, SharedString, Window, div, prelude::*, px};
 
 use crate::i18n;
 use crate::ui::a11y::Accessible;
@@ -483,7 +483,7 @@ impl LocalSettingsView {
                         .mb_3()
                         .text_xs()
                         .line_height(px(16.))
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .font(crate::ui::theme::heading_font())
                         .text_color(colors.muted_foreground)
                         .child(title),
                 )
@@ -571,13 +571,7 @@ impl Render for LocalSettingsView {
                 .cloned()
                 .collect();
             if self.model_tab.is_some() && !rows.is_empty() {
-                view = view.child(
-                    div()
-                        .text_base()
-                        .line_height(px(24.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(i18n::t("On-device models", cx)),
-                );
+                view = view.child(controls::section_title(i18n::t("On-device models", cx)));
             }
             for row in rows.iter() {
                 let draft = self

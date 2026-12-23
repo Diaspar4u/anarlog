@@ -1862,10 +1862,6 @@ msgid "Device limit reached"
 msgstr ""
 
 #: src/settings/sync/index.tsx
-msgid "Device name"
-msgstr ""
-
-#: src/settings/sync/index.tsx
 #: src/settings/team/index.tsx
 #: src/sidebar/settings-nav-groups.ts
 msgid "Devices"
@@ -4011,10 +4007,6 @@ msgstr ""
 msgid "Regenerate"
 msgstr ""
 
-#: src/workspace/open_note.rs
-msgid "Regenerate brief"
-msgstr ""
-
 #: src/chat/components/message/normal.tsx
 msgid "Regenerate message"
 msgstr ""
@@ -4075,14 +4067,6 @@ msgstr "Odstranim člana?"
 #: src/contacts/contact-page-header.tsx
 #: src/contacts/profile-photo.tsx
 msgid "Remove photo"
-msgstr ""
-
-#: src/settings/sync/index.tsx
-msgid "Rename device"
-msgstr ""
-
-#: src/settings/sync/index.tsx
-msgid "Rename this device"
 msgstr ""
 
 #: src/automations/starters.tsx
@@ -5219,10 +5203,6 @@ msgstr ""
 
 #: src/resource-sharing/share-dialog.tsx
 msgid "This guest needs Team access"
-msgstr ""
-
-#: src/settings/sync/index.tsx
-msgid "This name is synced to your other devices signed in to this account."
 msgstr ""
 
 #: src/calendar/components/event-chip.tsx

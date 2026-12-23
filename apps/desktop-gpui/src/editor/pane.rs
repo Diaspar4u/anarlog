@@ -1243,10 +1243,13 @@ impl EditorPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self
-            .model
-            .as_ref()
-            .is_some_and(|model| Arc::ptr_eq(&model.document.root, root))
+        use crate::application::lock;
+
+        if lock::note_access(&self.init.session_id, cx) != lock::NoteAccess::Open
+            || !self
+                .model
+                .as_ref()
+                .is_some_and(|model| Arc::ptr_eq(&model.document.root, root))
         {
             return;
         }
@@ -2227,10 +2230,6 @@ impl EditorPane {
             .as_ref()
             .and_then(|model| model.document.serialize().ok())
             .map(|body| body.to_string())
-    }
-
-    pub fn base_body(&self) -> &str {
-        &self.init.document.body
     }
 
     pub fn saved_snapshot(&self) -> Option<(u64, DocumentSnapshot)> {

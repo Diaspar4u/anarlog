@@ -12,13 +12,22 @@ import {
   providersFor,
 } from "./providers-model.ts";
 
+const scalewayBase = readFileSync(
+  new URL(
+    "../../../../crates/owhisper-client/src/adapter/scaleway/mod.rs",
+    import.meta.url,
+  ),
+  "utf8",
+).match(/pub const API_BASE: &'static str = ("[^"]+");/);
+assert.ok(scalewayBase, "missing Scaleway API_BASE");
+
 const desktopCatalogSource = readFileSync(
   new URL(
     "../../../desktop-gpui/src/product/provider_catalog.rs",
     import.meta.url,
   ),
   "utf8",
-);
+).replaceAll("owhisper_client::ScalewayAdapter::API_BASE", scalewayBase[1]);
 
 function desktopSttModels() {
   const start = desktopCatalogSource.indexOf("pub fn stt_models(");
@@ -78,6 +87,7 @@ function desktopProviders(kind) {
     (provider) =>
       provider.id === "custom" ||
       (provider.needsApiKey &&
+        provider.id !== "zoom_scribe" &&
         !provider.subscription &&
         !provider.builtIn &&
         !provider.baseUrl.startsWith("http://")),

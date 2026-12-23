@@ -245,7 +245,7 @@ fn offer_card(
                         .flex()
                         .items_center()
                         .gap(px(6.))
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .font(crate::ui::theme::heading_font())
                         .text_color(colors.foreground)
                         .when_some(icon_path, |row, path| {
                             row.child(icon(path, 16., rgb(EMERALD_600).into()))
@@ -320,11 +320,12 @@ impl OnboardingView {
                             .gap_2()
                             .child(if active {
                                 text(20., 28.)
-                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .font(crate::ui::theme::heading_font())
                                     .text_color(colors.foreground)
                                     .child(heading_text.text)
                             } else {
                                 text(12., 16.)
+                                    .font(crate::ui::theme::heading_font())
                                     .text_color(colors.muted_foreground.opacity(0.7))
                                     .child(heading_text.text)
                             })
@@ -946,7 +947,7 @@ impl OnboardingView {
             for group in calendar_sidebar::groups(*provider, &self.state.calendars) {
                 list = list.child(
                     text(13., 18.)
-                        .font_weight(FontWeight::MEDIUM)
+                        .font(crate::ui::theme::heading_font())
                         .text_color(colors.muted_foreground)
                         .child(group.source.to_string()),
                 );
@@ -992,7 +993,7 @@ impl OnboardingView {
                                             gpui::svg()
                                                 .path("workspace/CheckIcon.svg")
                                                 .size(px(12.))
-                                                .text_color(colors.primary_foreground),
+                                                .text_color(Theme::light().primary_foreground),
                                         )
                                     }),
                             )
@@ -1116,7 +1117,7 @@ impl OnboardingView {
                     .font_weight(crate::ui::theme::MEDIUM)
                     .text_color(text_color)
                     .cursor_pointer()
-                    .map(|button| {
+                    .when(!self.state.signing_in, |button| {
                         if signed_in {
                             button.hover(move |style| style.bg(primary_foreground.opacity(0.1)))
                         } else {
@@ -1628,7 +1629,7 @@ impl Render for OnboardingView {
                     .pb_8()
                     .child(
                         text(30., 36.)
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .font(crate::ui::theme::heading_font())
                             .text_color(colors.foreground)
                             .child(i18n::t("Welcome to Anarlog", cx)),
                     ),

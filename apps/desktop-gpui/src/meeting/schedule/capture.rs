@@ -1,4 +1,10 @@
-use std::{collections::VecDeque, sync::LazyLock, time::Duration};
+use std::{
+    collections::VecDeque,
+    io::{self, Write},
+    path::Path,
+    sync::LazyLock,
+    time::Duration,
+};
 
 use anlg_db_execute::TransactionStatement;
 use regex::Regex;
@@ -23,6 +29,44 @@ pub const PARTICIPANT_DECLINED: &str =
     "A participant declined recording. Anarlog stopped listening.";
 pub const SCREEN_PERMISSION: &str =
     "Shared screen capture needs Screen Recording permission in Settings";
+
+pub fn export_screen_snapshot(
+    vault: &Path,
+    session: &str,
+    captured_ms: i64,
+    jpeg: &[u8],
+) -> io::Result<()> {
+    if !session
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_alphanumeric)
+        || !session
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid screen export identity",
+        ));
+    }
+    let vault = vault.canonicalize()?;
+    let directory = vault.join("sessions").join(session).join("screenshots");
+    std::fs::create_dir_all(&directory)?;
+    let directory = directory.canonicalize()?;
+    if !directory.starts_with(&vault) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "screen export is outside the vault",
+        ));
+    }
+    let mut temporary = tempfile::Builder::new()
+        .prefix(".screen-")
+        .suffix(".tmp")
+        .tempfile_in(&directory)?;
+    temporary.write_all(jpeg)?;
+    temporary.persist_noclobber(directory.join(format!("{captured_ms}.jpg")))?;
+    Ok(())
+}
 
 fn normalize(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")

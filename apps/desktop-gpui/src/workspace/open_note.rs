@@ -283,7 +283,6 @@ struct Details {
     folder_path: Arc<str>,
     folder_id: Option<Arc<str>>,
     memo: (String, String),
-    memo_brief: Option<String>,
     event_ended: bool,
     has_transcript: bool,
     summaries: Vec<DocumentSnapshot>,
@@ -479,7 +478,6 @@ fn summary_document_has_body(mut document: Value, title: &str) -> bool {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum MenuAction {
     MeetingInfo,
-    RegenerateBrief,
     MoveTo,
     VersionHistory,
     Listen { start: bool },
@@ -1704,8 +1702,7 @@ impl NoteView {
                EXISTS (SELECT 1 FROM transcripts t WHERE t.session_id = s.id AND t.deleted_at IS NULL
                  AND CASE WHEN json_valid(t.words_json) THEN json_array_length(t.words_json) ELSE 0 END > 0
                ) AS has_transcript,
-               (SELECT json_object('body', m.body, 'body_format', m.body_format,
-                  'generation_metadata_json', m.generation_metadata_json)
+               (SELECT json_object('body', m.body, 'body_format', m.body_format)
                 FROM session_documents m WHERE m.session_id = s.id AND m.kind = 'note'
                   AND m.deleted_at IS NULL
                 ORDER BY m.id = m.session_id DESC, m.created_at, m.id LIMIT 1
@@ -1815,10 +1812,6 @@ impl NoteView {
                 memo["body"].as_str().unwrap_or_default().to_owned(),
                 memo["body_format"].as_str().unwrap_or_default().to_owned(),
             ),
-            memo_brief: memo["generation_metadata_json"]
-                .as_str()
-                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-                .and_then(|metadata| metadata["pre_meeting_brief"].as_str().map(str::to_owned)),
             summary_meta,
             event_text: format!(
                 "{} {}",
@@ -2187,20 +2180,12 @@ impl NoteView {
         .disabled(self.always_on_top.is_none());
         always_on_top.checked = self.always_on_top == Some(true);
         menu_rows(vec![
-            std::iter::once(MenuItem::new(
-                MeetingInfo,
-                "editor/Calendar04Icon.svg",
-                crate::i18n::t("Meeting info", cx),
-            ))
-            .chain(self.regenerate_brief_row(cx).map(|disabled| {
+            vec![
                 MenuItem::new(
-                    RegenerateBrief,
-                    "editor/SparkleIcon.svg",
-                    crate::i18n::t("Regenerate brief", cx),
-                )
-                .disabled(disabled)
-            }))
-            .chain([
+                    MeetingInfo,
+                    "editor/Calendar04Icon.svg",
+                    crate::i18n::t("Meeting info", cx),
+                ),
                 MenuItem::new(
                     MoveTo,
                     "workspace/Folder01Icon.svg",
@@ -2211,8 +2196,7 @@ impl NoteView {
                     "editor/HistoryIcon.svg",
                     crate::i18n::t("Version history", cx),
                 ),
-            ])
-            .collect(),
+            ],
             std::iter::once(
                 MenuItem::new(Listen { start: !live }, listen_icon, listen_label)
                     .disabled(self.mode == SessionMode::Finalizing),
@@ -2435,7 +2419,7 @@ impl NoteView {
         cx.notify();
     }
 
-    fn open_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = self.current.clone() else {
             return;
         };
@@ -2553,6 +2537,9 @@ impl NoteView {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(session) = self.session_id().cloned() else {
+            return;
+        };
         let rows = self.tab_menu_items(&menu, cx);
         let items: Vec<_> = rows
             .iter()
@@ -2573,14 +2560,48 @@ impl NoteView {
             window,
             cx,
             move |this, index, _, cx| {
-                if let Some((msgid, ..)) = rows.get(index) {
-                    this.choose_tab_menu(chosen, msgid, cx);
+                if let Some((msgid, false, _)) = rows.get(index) {
+                    this.choose_native_tab_menu(&session, chosen, msgid, cx);
                 }
             },
         ) {
             self.tab_menu = Some((position, menu));
         }
         cx.notify();
+    }
+
+    fn choose_native_tab_menu(
+        &mut self,
+        session: &SessionId,
+        menu: TabMenu,
+        label: &str,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::application::lock;
+
+        if self.session_id() != Some(session)
+            || self.load_phase.is_opening()
+            || lock::note_access(session, cx) != lock::NoteAccess::Open
+        {
+            return;
+        }
+        let target = match &menu {
+            TabMenu::Memo => NoteTab::Memos,
+            TabMenu::Summary(id) => NoteTab::Summary(id.clone()),
+        };
+        let active = current_tab(
+            self.view.as_ref(),
+            self.mode == SessionMode::Active,
+            &self.tabs(),
+        );
+        if active == target
+            && self
+                .tab_menu_items(&menu, cx)
+                .iter()
+                .any(|&(action, disabled, _)| action == label && !disabled)
+        {
+            self.choose_tab_menu(menu, label, cx);
+        }
     }
 
     fn choose_tab_menu(&mut self, menu: TabMenu, label: &str, cx: &mut Context<Self>) {
@@ -2797,7 +2818,6 @@ impl NoteView {
             MenuAction::OpenWindow => cx.emit(NoteEvent::Request(OpenNote::Window(id))),
             MenuAction::FloatingPanel => cx.emit(NoteEvent::OpenFloatingPanel),
             MenuAction::VersionHistory => self.open_history(window, cx),
-            MenuAction::RegenerateBrief => self.regenerate_brief(cx),
             MenuAction::Delete => {
                 if self.versions.is_busy() {
                     self.message =
@@ -5774,6 +5794,34 @@ mod tests {
             _directory: directory,
         };
         (fixture, cx)
+    }
+
+    #[gpui::test]
+    fn native_memo_copy_does_not_read_a_different_note(cx: &mut gpui::TestAppContext) {
+        let (fixture, cx) = summary_fixture(cx, "New note", &["summary"]);
+        fixture.note.update(cx, |note, cx| {
+            let session = &fixture.open.summary.id;
+            note.view = Some(NoteTab::Memos);
+            note.details.memo = ("Private memo".into(), "markdown".into());
+            note.choose_native_tab_menu(session, TabMenu::Memo, "Copy", cx);
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|item| item.text()),
+                Some("Private memo".into())
+            );
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string("unchanged".into()));
+            note.choose_native_tab_menu(&SessionId("previous".into()), TabMenu::Memo, "Copy", cx);
+            crate::application::lock::install_for_test(
+                fixture.runtime.clone(),
+                [session.clone()].into(),
+                cx,
+            );
+            note.choose_native_tab_menu(session, TabMenu::Memo, "Copy", cx);
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|item| item.text()),
+                Some("unchanged".into())
+            );
+        });
+        futures::executor::block_on(fixture.runtime.shutdown()).unwrap();
     }
 
     fn summary_editor(

@@ -293,16 +293,10 @@ impl PreferencesView {
                             ),
                             &colors,
                         )),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .child(self.advanced_toggle(&colors, cx))
-                    .when(self.advanced_open(), |view| {
-                        view.child(
+                    )
+                    .child(controls::disclosure_section(
+                        self.advanced_toggle(&colors, cx),
+                        self.advanced_open().then(|| {
                             div()
                                 .flex()
                                 .flex_col()
@@ -323,12 +317,12 @@ impl PreferencesView {
                                     true,
                                     &colors,
                                     cx,
-                                )),
-                        )
-                        .when(macos, |view| {
-                            view.child(self.app_icons(&colors, window, cx))
-                        })
-                    }),
+                                ))
+                                .when(macos, |view| {
+                                    view.child(self.app_icons(&colors, window, cx))
+                                })
+                        }),
+                    )),
             )
             .child({
                 let whats_new = i18n::t_resolved("What's new", cx);
@@ -583,7 +577,7 @@ impl PreferencesView {
                     .mb_3()
                     .text_sm()
                     .line_height(px(20.))
-                    .font_weight(crate::ui::theme::MEDIUM)
+                    .font(crate::ui::theme::heading_font())
                     .child(additional_spoken.text),
             )
             .child(div().relative().child(field).children(options))
@@ -1085,7 +1079,7 @@ impl PreferencesView {
         };
         let bounce = !cfg!(target_os = "macos") || self.flag("show_app_in_dock");
         let detect = self.flag("notification_detect");
-        page(24.)
+        div()
             .child(
                 div()
                     .flex()
@@ -1216,14 +1210,14 @@ impl PreferencesView {
                             }),
                     ),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_6()
-                    .child(self.advanced_toggle(&colors, cx))
-                    .when(self.advanced_open(), |view| {
-                        view.child(self.switch_row(
+            .child(controls::disclosure_section(
+                self.advanced_toggle(&colors, cx),
+                self.advanced_open().then(|| {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_6()
+                        .child(self.switch_row(
                             "notification_cloudsync_complete",
                             i18n::t_resolved("Sync finished", cx),
                             None,
@@ -1251,8 +1245,8 @@ impl PreferencesView {
                                 cx,
                             ))
                         })
-                    }),
-            )
+                }),
+            ))
             .into_any_element()
     }
 
@@ -1556,6 +1550,7 @@ impl PreferencesView {
     }
 
     pub(super) fn meetings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        const ACCESS_WIDTH: f32 = 240.;
         let colors = theme(window);
         let pro = super::account::local_features(cx);
         let macos = cfg!(target_os = "macos");
@@ -1564,6 +1559,44 @@ impl PreferencesView {
         let only_me = i18n::t_resolved("Only me", cx);
         let notify = !self.flag("notification_disabled");
         let detect = self.flag("notification_detect");
+        let automatic = self.flag("auto_start_scheduled_meetings");
+        let reminders = detect && notify && self.flag("notification_recording");
+        let countdown_detail = if !automatic {
+            i18n::t("Inactive because automatic recording is disabled.", cx)
+        } else if !reminders {
+            i18n::t(
+                "Inactive because call detection or recording notifications are off.",
+                cx,
+            )
+        } else {
+            i18n::t(
+                "When another app uses the microphone, you have 5 seconds to cancel before recording starts.",
+                cx,
+            )
+        };
+        let section = |title| div().flex().flex_col().gap_4().child(section_title(title));
+        let access = self.dropdown_select(
+            "default_meeting_share_access",
+            vec![
+                SelectOption::localized("me", only_me),
+                SelectOption::localized(
+                    "participants",
+                    i18n::t_resolved("People in the meeting", cx),
+                ),
+                SelectOption::localized(
+                    "workspace",
+                    i18n::t_resolved("Everyone in the workspace", cx),
+                ),
+            ],
+            &share,
+            only_me,
+            self.writable("default_meeting_share_access"),
+            false,
+            ACCESS_WIDTH,
+            |this, value, cx| this.set("default_meeting_share_access", json!(value), cx),
+            window,
+            cx,
+        );
         page(32.)
             .children(self.lock_banner(
                 &["auto_start_scheduled_meetings", "auto_pre_meeting_brief"],
@@ -1571,40 +1604,34 @@ impl PreferencesView {
                 cx,
             ))
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .when(!crate::platform::package::maintained_local(), |view| view.child(setting_row(
-                        i18n::t_resolved("Who can open new meeting notes", cx),
-                        None,
-                        true,
-                        self.dropdown_select(
-                            "default_meeting_share_access",
-                            vec![
-                                SelectOption::localized("me", only_me),
-                                SelectOption::localized(
-                                    "participants",
-                                    i18n::t_resolved("People in the meeting", cx),
-                                ),
-                                SelectOption::localized(
-                                    "workspace",
-                                    i18n::t_resolved("Everyone in the workspace", cx),
-                                ),
-                            ],
-                            &share,
-                            only_me,
-                            self.writable("default_meeting_share_access"),
-                            false,
-                            controls::CONTROL_WIDTH,
-                            |this, value, cx| {
-                                this.set("default_meeting_share_access", json!(value), cx)
-                            },
-                            window,
+                section(i18n::t_resolved("Privacy", cx))
+                    .when(!crate::platform::package::maintained_local(), |view| {
+                        view.child(
+                            setting_row(
+                                i18n::t_resolved("Who can open new meeting notes", cx),
+                                None,
+                                false,
+                                div().w(px(ACCESS_WIDTH)).child(access),
+                                &colors,
+                            )
+                            .when(window.viewport_size().width < px(640.), |row| {
+                                row.flex_col().items_start().gap_2()
+                            }),
+                        )
+                    })
+                    .when(!windows, |view| {
+                        view.child(self.switch_row(
+                            "consent_auto_send_chat",
+                            i18n::t_resolved("Post a recording notice in the meeting chat", cx),
+                            None,
+                            true,
+                            &colors,
                             cx,
-                        ),
-                        &colors,
-                    )))
+                        ))
+                    }),
+            )
+            .child(
+                section(i18n::t_resolved("Upcoming meetings", cx))
                     .child(self.switch_row(
                         "auto_pre_meeting_brief",
                         i18n::t_resolved("Prepare a brief before meetings", cx),
@@ -1641,17 +1668,12 @@ impl PreferencesView {
                                 cx,
                             )),
                         cx,
-                    ))
+                    )),
+            )
+            .child(
+                section(i18n::t_resolved("Recording", cx))
                     .when(!windows, |view| {
                         view.child(self.switch_row(
-                            "auto_stop_meetings",
-                            i18n::t_resolved("Stop recording when the meeting ends", cx),
-                            None,
-                            true,
-                            &colors,
-                            cx,
-                        ))
-                        .child(self.switch_row(
                             "notification_detect",
                             i18n::t_resolved("Ask to record when a call starts", cx),
                             (!notify).then(|| {
@@ -1665,16 +1687,37 @@ impl PreferencesView {
                             cx,
                         ))
                     })
+                    .child(self.switch_row(
+                        "auto_start_open_note",
+                        i18n::t_resolved("Record calls automatically in new notes", cx),
+                        Some(countdown_detail),
+                        self.flag("auto_start_open_note") || (reminders && automatic),
+                        &colors,
+                        cx,
+                    ))
                     .when(!windows, |view| {
                         view.child(self.switch_row(
-                            "consent_auto_send_chat",
-                            i18n::t_resolved("Post a recording notice in the meeting chat", cx),
+                            "auto_stop_meetings",
+                            i18n::t_resolved("Stop recording when the meeting ends", cx),
                             None,
                             true,
                             &colors,
                             cx,
                         ))
-                        .child(self.switch_row(
+                    })
+                    .child(self.switch_row(
+                        "floating_bar_enabled",
+                        i18n::t_resolved("Show the floating recording bar", cx),
+                        None,
+                        true,
+                        &colors,
+                        cx,
+                    )),
+            )
+            .child(
+                section(i18n::t_resolved("Memos", cx))
+                    .when(!windows, |view| {
+                        view.child(self.switch_row(
                             "capture_meeting_chat",
                             i18n::t_resolved("Save the meeting chat to Memos", cx),
                             None,
@@ -1692,15 +1735,20 @@ impl PreferencesView {
                             &colors,
                             cx,
                         ))
-                    })
-                    .child(self.switch_row(
-                        "floating_bar_enabled",
-                        i18n::t_resolved("Show the floating recording bar", cx),
-                        None,
-                        true,
-                        &colors,
+                    }),
+            )
+            .child(
+                section(i18n::t_resolved("Summary", cx)).child(self.switch_row(
+                    "auto_summarize_meetings",
+                    i18n::t_resolved("Summarize meetings automatically", cx),
+                    Some(i18n::t(
+                        "Applies to recordings and imported audio or transcripts. You can still generate summaries manually.",
                         cx,
                     )),
+                    true,
+                    &colors,
+                    cx,
+                )),
             )
             .child(
                 div()
@@ -1709,26 +1757,17 @@ impl PreferencesView {
                         "Also used for dictation.",
                         window,
                         cx,
-                    ))),
+                    )))
+                    .when(!windows, |view| {
+                        view.child(controls::disclosure_section(
+                            self.advanced_toggle(&colors, cx),
+                            self.advanced_open().then(|| {
+                                self.detection_settings(detect && notify, &colors, window, cx)
+                                    .children(self.camera_section(window, cx))
+                            }),
+                        ))
+                    }),
             )
-            .when(!windows, |view| {
-                view.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_4()
-                        .child(self.advanced_toggle(&colors, cx))
-                        .when(self.advanced_open(), |view| {
-                            view.child(self.detection_settings(
-                                detect && notify,
-                                &colors,
-                                window,
-                                cx,
-                            ))
-                            .children(self.camera_section(window, cx))
-                        }),
-                )
-            })
             .into_any_element()
     }
 
@@ -2606,10 +2645,6 @@ impl PreferencesView {
                                 .flex_col()
                                 .items_center()
                                 .justify_center()
-                                .rounded(radius::LG)
-                                .border_1()
-                                .border_color(colors.border)
-                                .bg(colors.card)
                                 .text_center()
                                 .child(
                                     controls::icon(
@@ -2625,7 +2660,7 @@ impl PreferencesView {
                                         .a11y_text(empty_title.text)
                                         .a11y_language(empty_title.locale)
                                         .text_sm()
-                                        .font_weight(crate::ui::theme::MEDIUM)
+                                        .font(crate::ui::theme::heading_font())
                                         .child(empty_title.text),
                                 )
                                 .child(
@@ -2634,7 +2669,7 @@ impl PreferencesView {
                                         .a11y_text(empty_tip.text)
                                         .a11y_language(empty_tip.locale)
                                         .mt_1()
-                                        .max_w(px(384.))
+                                        .w_full()
                                         .text_xs()
                                         .text_color(colors.muted_foreground)
                                         .child(empty_tip.text),
